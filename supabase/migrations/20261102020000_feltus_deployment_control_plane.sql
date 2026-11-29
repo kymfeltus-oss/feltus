@@ -170,6 +170,10 @@ CREATE TABLE IF NOT EXISTS public.feltus_organization_memberships (
         DEFERRABLE INITIALLY DEFERRED
 );
 
+CREATE INDEX IF NOT EXISTS feltus_organization_memberships_user_idx
+    ON public.feltus_organization_memberships (user_id, organization_id)
+    WHERE status = 'active';
+
 -- Add a concrete scope key to the existing project memberships so the role FK
 -- prevents an organization role from being assigned to a project membership.
 ALTER TABLE public.feltus_applications
@@ -179,6 +183,10 @@ ALTER TABLE public.feltus_project_memberships
     ADD COLUMN IF NOT EXISTS organization_id UUID,
     ADD COLUMN IF NOT EXISTS role_id UUID,
     ADD COLUMN IF NOT EXISTS scope_key TEXT NOT NULL DEFAULT 'project';
+
+CREATE INDEX IF NOT EXISTS feltus_project_memberships_org_user_idx
+    ON public.feltus_project_memberships (organization_id, user_id)
+    WHERE disabled_at IS NULL;
 
 ALTER TABLE public.feltus_project_memberships
     DROP CONSTRAINT IF EXISTS feltus_project_memberships_scope_key_check;
@@ -317,13 +325,6 @@ $$;
 -- tables. PostgreSQL rejects CREATE INDEX or ALTER TABLE while deferred
 -- trigger events remain queued in the migration transaction.
 SET CONSTRAINTS feltus_organization_memberships_role_id_scope_key_fkey IMMEDIATE;
-
-CREATE INDEX IF NOT EXISTS feltus_organization_memberships_user_idx
-    ON public.feltus_organization_memberships (user_id, organization_id)
-    WHERE status = 'active';
-CREATE INDEX IF NOT EXISTS feltus_project_memberships_org_user_idx
-    ON public.feltus_project_memberships (organization_id, user_id)
-    WHERE disabled_at IS NULL;
 
 CREATE OR REPLACE FUNCTION public.feltus_sync_project_membership()
 RETURNS trigger
@@ -600,10 +601,21 @@ CREATE TABLE IF NOT EXISTS public.feltus_project_repositories (
         REFERENCES public.feltus_repositories(id, organization_id) ON DELETE CASCADE
 );
 
-ALTER TABLE public.feltus_preview_environments
-    ADD CONSTRAINT feltus_preview_repository_scope_fkey
-    FOREIGN KEY (repository_id, app_id, organization_id)
-    REFERENCES public.feltus_project_repositories(repository_id, app_id, organization_id) ON DELETE RESTRICT;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'feltus_preview_repository_scope_fkey'
+          AND conrelid = 'public.feltus_preview_environments'::regclass
+    ) THEN
+        ALTER TABLE public.feltus_preview_environments
+            ADD CONSTRAINT feltus_preview_repository_scope_fkey
+            FOREIGN KEY (repository_id, app_id, organization_id)
+            REFERENCES public.feltus_project_repositories(repository_id, app_id, organization_id) ON DELETE RESTRICT;
+    END IF;
+END
+$$;
 
 CREATE TABLE IF NOT EXISTS public.feltus_repository_branches (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
