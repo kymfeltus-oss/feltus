@@ -47,3 +47,10 @@ index.before-*.html
 .vscode/
 output/
 tmp/
+
+.feltus-build-studio-*/
+.vscode/
+developer-audit-context/
+landing/
+output/
+tmp/
