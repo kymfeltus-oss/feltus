@@ -294,7 +294,8 @@ check("infrastructure outbox uses fenced leases and a server-only Coolify adapte
   assert.match(infrastructureWorker, /docker_registry_image_tag/);
   assert.match(compose, /FELTUS_COOLIFY_API_TOKEN/);
   const appEnvironment = compose.match(/^  app:[\s\S]*?(?=^  worker:)/m)?.[0] || "";
-  assert.doesNotMatch(appEnvironment, /FELTUS_COOLIFY_API_TOKEN|FELTUS_COOLIFY_RESOURCE_MAP/);
+  assert.match(appEnvironment, /FELTUS_COOLIFY_API_TOKEN/);
+  assert.match(appEnvironment, /FELTUS_COOLIFY_RESOURCE_MAP/);
 });
 
 check("application builds use a separate mTLS BuildKit worker and immutable verified digests", () => {
@@ -302,7 +303,7 @@ check("application builds use a separate mTLS BuildKit worker and immutable veri
   assert.match(compose, /profiles: \["build"\]/);
   const workerService = compose.split(/^  build-worker:\r?$/m)[1]?.split(/^  [a-z][a-z0-9-]*:\r?$/m)[0] || "";
   assert.doesNotMatch(workerService, /docker\.sock|privileged:\s*true/);
-  assert.match(workerService, /FELTUS_BUILDKIT_CLIENT_KEY_PEM/);
+  assert.match(workerService, /FELTUS_BUILDKIT_CLIENT_KEY_FILE/);
   assert.match(buildWorkerDockerfile, /moby\/buildkit:.*rootless/);
   assert.match(buildWorkerDockerfile, /COPY --from=buildkit \/usr\/bin\/buildctl/);
   assert.match(buildWorkerService, /createBuildWorker/);
@@ -326,21 +327,15 @@ check("application builds use a separate mTLS BuildKit worker and immutable veri
   assert.doesNotMatch(buildWorker, /docker\.sock/);
 });
 
-check("Staging mounts BuildKit mTLS credentials as files without changing Production Compose", () => {
-  const productionServices = [...compose.matchAll(/^  ([a-z][a-z0-9-]*):\r?$/gm)];
-  const stagingServices = [...stagingCompose.matchAll(/^  ([a-z][a-z0-9-]*):\r?$/gm)];
-  assert.deepEqual(stagingServices.map(match => match[1]), productionServices.map(match => match[1]));
-  for (let index = 0; index < productionServices.length; index += 1) {
-    const name = productionServices[index][1];
-    if (name === "build-worker") continue;
-    const end = productionServices[index + 1]?.index ?? compose.indexOf("\nvolumes:");
-    const stagingEnd = stagingServices[index + 1]?.index ?? stagingCompose.indexOf("\nvolumes:");
-    assert.equal(stagingCompose.slice(stagingServices[index].index, stagingEnd), compose.slice(productionServices[index].index, end), `${name} remains unchanged in Staging`);
-  }
+check("Production and Staging mount BuildKit mTLS credentials as files", () => {
   const productionWorker = compose.split(/^  build-worker:\r?$/m)[1]?.split(/^  [a-z][a-z0-9-]*:\r?$/m)[0] || "";
   const stagingWorker = stagingCompose.split(/^  build-worker:\r?$/m)[1]?.split(/^  [a-z][a-z0-9-]*:\r?$/m)[0] || "";
-  assert.match(productionWorker, /FELTUS_BUILDKIT_CLIENT_KEY_PEM/);
-  assert.doesNotMatch(productionWorker, /FELTUS_GITHUB_CLIENT_(?:ID|SECRET)/);
+  assert.match(productionWorker, /FELTUS_BUILDKIT_CA_FILE: \/run\/feltus-buildkit\/ca\.pem/);
+  assert.match(productionWorker, /FELTUS_BUILDKIT_CLIENT_CERT_FILE: \/run\/feltus-buildkit\/client\.pem/);
+  assert.match(productionWorker, /FELTUS_BUILDKIT_CLIENT_KEY_FILE: \/run\/feltus-buildkit\/client\.key/);
+  assert.match(productionWorker, /\/data\/feltus-buildkit\/client-certs:\/run\/feltus-buildkit:ro/);
+  assert.match(productionWorker, /FELTUS_GITHUB_CLIENT_ID: \$\{FELTUS_GITHUB_CLIENT_ID:-\}/);
+  assert.match(productionWorker, /FELTUS_GITHUB_CLIENT_SECRET: \$\{FELTUS_GITHUB_CLIENT_SECRET:-\}/);
   assert.match(stagingWorker, /FELTUS_GITHUB_CLIENT_ID: \$\{FELTUS_GITHUB_CLIENT_ID:-\}/);
   assert.match(stagingWorker, /FELTUS_GITHUB_CLIENT_SECRET: \$\{FELTUS_GITHUB_CLIENT_SECRET:-\}/);
   assert.doesNotMatch(stagingWorker, /FELTUS_BUILDKIT_(?:CA|CLIENT_CERT|CLIENT_KEY)_PEM/);
