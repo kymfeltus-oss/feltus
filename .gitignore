@@ -42,3 +42,8 @@ index.before-*.html
 *.dump
 *.tar.gz
 .feltus-backups/
+
+.feltus-build-studio-*/
+.vscode/
+output/
+tmp/
