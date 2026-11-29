@@ -406,3 +406,60 @@ html, body {
     grid-template-columns: 196px minmax(0, 1fr);
   }
 }
+
+/* Unified button heights, safe wrapping, and vertical/horizontal rhythm */
+.button,
+.topbar-right .button-primary {
+  min-height: 40px;
+  padding: 8px 16px;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+@media (max-width: 480px) {
+  .button,
+  .topbar-right .button-primary {
+    height: auto;
+    white-space: normal;
+    text-align: center;
+  }
+}
+
+.workspace-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.overview-card h1,
+.overview-card h2,
+.workspace-content h1,
+.workspace-content h2,
+.section-title {
+  margin-bottom: 8px;
+  line-height: 1.2;
+}
+
+.overview-identity {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.overview-identity h1 {
+  margin: 0 0 4px;
+}
+
+.overview-identity p {
+  margin: 0;
+}
+
+.overview-card .action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 16px;
+}
