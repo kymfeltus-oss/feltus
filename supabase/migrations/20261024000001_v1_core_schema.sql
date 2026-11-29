@@ -26,9 +26,11 @@ ALTER TABLE public.user_assets ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.feltus_applications FROM anon;
 REVOKE ALL ON public.user_assets FROM anon;
 
+DROP POLICY IF EXISTS app_owner_isolation_policy ON public.feltus_applications;
 CREATE POLICY app_owner_isolation_policy ON public.feltus_applications
     FOR ALL TO authenticated USING (auth.uid() = owner_id) WITH CHECK (auth.uid() = owner_id);
 
+DROP POLICY IF EXISTS asset_user_isolation_policy ON public.user_assets;
 CREATE POLICY asset_user_isolation_policy ON public.user_assets
     FOR ALL TO authenticated USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
 

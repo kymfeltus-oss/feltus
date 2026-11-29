@@ -446,6 +446,8 @@ services:
         condition: service_healthy
       auth:
         condition: service_healthy
+      storage:
+        condition: service_healthy
     security_opt:
       - no-new-privileges:true
 
