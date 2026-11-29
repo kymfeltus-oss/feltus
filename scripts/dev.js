@@ -51,8 +51,9 @@ process.env.FELTUS_AI_MAX_HISTORY_MESSAGES =
   "20";
 
 let localPublishableKey = process.env.FELTUS_LOCAL_PUBLISHABLE_KEY || "";
+let localServiceRoleKey = process.env.FELTUS_LOCAL_SERVICE_ROLE_KEY || "";
 
-if (!localPublishableKey) {
+if (!localPublishableKey || !localServiceRoleKey) {
   const status = spawnSync(
     "supabase",
     ["status", "-o", "env"],
@@ -63,15 +64,20 @@ if (!localPublishableKey) {
   );
 
   if (status.status === 0) {
-    const match = status.stdout.match(
+    const publishableMatch = status.stdout.match(
       /^(?:PUBLISHABLE_KEY|ANON_KEY)=(?:"([^"]+)"|'([^']+)'|([^\r\n]+))/m
     );
+    const serviceRoleMatch = status.stdout.match(
+      /^SERVICE_ROLE_KEY=(?:"([^"]+)"|'([^']+)'|([^\r\n]+))/m
+    );
 
-    localPublishableKey = match?.[1] || match?.[2] || match?.[3]?.trim() || "";
+    localPublishableKey ||= publishableMatch?.[1] || publishableMatch?.[2] || publishableMatch?.[3]?.trim() || "";
+    localServiceRoleKey ||= serviceRoleMatch?.[1] || serviceRoleMatch?.[2] || serviceRoleMatch?.[3]?.trim() || "";
   }
 }
 
 process.env.FELTUS_PUBLISHABLE_KEY = localPublishableKey;
+process.env.FELTUS_SERVICE_ROLE_KEY = localServiceRoleKey;
 process.env.FELTUS_API_KEY = "";
 
 await import("../src/server.js");

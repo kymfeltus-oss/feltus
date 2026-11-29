@@ -38,6 +38,10 @@ Start from `.env.example` and replace every placeholder. Set the values in Cooli
 
 Generate unique values from the upstream [self-hosted key generator](https://github.com/supabase/supabase/blob/master/docker/utils/generate-keys.sh) or a trusted password manager, then copy only the required values into Coolify's secret fields. Create the anon and service role JWTs from the same JWT secret. Do not reuse keys from a hosted Supabase project. Use URL-safe, alphanumeric characters for `POSTGRES_PASSWORD` because internal service URLs embed it. Realtime's encryption key must be exactly 16 characters.
 
+The anon and service-role JWT `iss` claim must match `FELTUS_PUBLIC_URL`, and
+their `aud` claim must be `authenticated`. If the public URL changes after
+signing, regenerate both JWTs with the final issuer before deploying.
+
 The optional `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, and `SMTP_SENDER_NAME` enable Auth email delivery and password recovery. Without SMTP, owner password sign-in still works, but email-based password recovery is unavailable. The sign-in screen's recovery action always targets the configured owner mailbox, returns a generic response, and is rate-limited. Verify the recovery email, reset password, then sign in again before treating recovery as production-ready. The signup endpoint is disabled, and owner sign-in requests are throttled.
 
 Configure the AI endpoint separately from the Windows-local baseline. `FELTUS_AI_PROVIDER` supports `ollama`, `openai_compatible`, `vllm`, and `llama_cpp`; `FELTUS_AI_ENDPOINT` is preferred and `FELTUS_AI_BASE_URL` remains a compatibility alias. Set `FELTUS_AI_RUNTIME_KEY` only for an internal runtime that requires bearer authentication. `FELTUS_AI_ENDPOINT_TRUST` is one of `local_private`, `private_managed`, `external_trusted`, or `external_unverified`. Loopback/private classifications are validated server-side; non-loopback private hosts must resolve only to private addresses and exactly match `FELTUS_AI_ALLOWED_PRIVATE_HOSTS`. `external_trusted` requires HTTPS and an exact `FELTUS_AI_TRUSTED_HOSTS` hostname. AI redirects are rejected.
@@ -53,6 +57,9 @@ The Compose stack starts with public signups disabled. Set `FELTUS_OWNER_PASSWOR
 ```sh
 docker compose --env-file .env -f compose.production.yaml --profile bootstrap run --rm owner-bootstrap
 ```
+
+The bootstrap service receives `FELTUS_OWNER_PASSWORD` only for this one-shot
+command.
 
 The bootstrap creates the configured owner only when the account does not already exist; it does not reset an existing password. Remove `FELTUS_OWNER_PASSWORD` from deployment variables after successful creation and store the credential in the owner's password manager. Sign in at the site using the owner email and password.
 

@@ -777,7 +777,11 @@ check("tracked and pending files contain no committed secret material", () => {
   );
   assert.equal(listed.status, 0, "git could not list repository files");
   const names = listed.stdout.toString("utf8").split("\0").filter(Boolean);
-  const secretName = names.find(name => /(^|\/)(\.env(\..*)?|\.feltus-dev-auth\.json)$/i.test(name) && !name.endsWith(".env.example"));
+  const secretName = names.find(name =>
+    /(^|\/)(\.env(\..*)?|\.feltus-dev-auth\.json)$/i.test(name) &&
+    !name.endsWith(".env.example") &&
+    !name.endsWith(".env.production.example")
+  );
   assert.equal(secretName, undefined, `secret-bearing file is tracked: ${secretName}`);
   const backupName = names.find(name => /(?:\.bak(?:$|\.)|\.backup(?:$|[-.])|-backup$|\.pre-[^/]*|(?:^|\/)index\.before-[^/]*\.html$)/i.test(name));
   assert.equal(backupName, undefined, `local backup snapshot is tracked: ${backupName}`);
