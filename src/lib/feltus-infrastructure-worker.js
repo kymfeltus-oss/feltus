@@ -90,7 +90,7 @@ async function requestHealth(url, timeoutMs = 8_000) {
     const timer = setTimeout(() => request.destroy(failure("HEALTHCHECK_TIMEOUT", true)), timeoutMs);
     const request = https.request(url, {
       method: "GET",
-      headers: { Accept: "application/json" },
+      headers: { Accept: "application/json, text/html;q=0.9, */*;q=0.8" },
       servername: literalFamily ? undefined : host,
       lookup: (_hostname, options, callback) => {
         if (options?.all) callback(null, records);
@@ -121,22 +121,43 @@ async function readDomainRows(rest, deployment) {
   );
 }
 
-async function probeEnvironment(rest, deployment) {
-  const domains = await readDomainRows(rest, deployment);
+async function isStaticApplication(rest, deployment) {
+  const app = firstRow(await rest(
+    `/rest/v1/feltus_applications?select=id,app_type,setup_data&id=eq.${encodeURIComponent(deployment.app_id)}&limit=1`
+  ));
+  if (app?.app_type === "static_site" || app?.setup_data?.static_application === true) return true;
+  const action = firstRow(await rest(
+    `/rest/v1/feltus_code_actions?select=details&app_id=eq.${encodeURIComponent(deployment.app_id)}` +
+    "&action_type=eq.productionization.validation&order=created_at.desc&limit=1"
+  ));
+  const details = action?.details || {};
+  return details?.classification?.static_application === true ||
+    details?.release_readiness?.classification?.static_application === true;
+}
+
+export async function probeEnvironment(rest, deployment, healthProbe = requestHealth) {
+  const [domains, staticApp] = await Promise.all([
+    readDomainRows(rest, deployment),
+    isStaticApplication(rest, deployment)
+  ]);
   let lastReason = "HEALTHCHECK_DOMAIN_MISSING";
   for (const domain of Array.isArray(domains) ? domains : []) {
-    const url = new URL(`https://${domain.domain_name}/api/health`);
-    const readinessUrl = new URL("/api/ready", url);
+    const url = new URL(staticApp ? `https://${domain.domain_name}/` : `https://${domain.domain_name}/api/health`);
+    const readinessUrl = staticApp ? null : new URL("/api/ready", url);
     try {
-      const health = await requestHealth(url);
+      const health = await healthProbe(url);
       if (health.status !== 200) {
         lastReason = `HEALTHCHECK_HTTP_${health.status}`;
         continue;
       }
-      const ready = await requestHealth(readinessUrl);
-      if (ready.status !== 200) {
-        lastReason = `READINESS_HTTP_${ready.status}`;
-        continue;
+      let readyDurationMs = 0;
+      if (readinessUrl) {
+        const ready = await healthProbe(readinessUrl);
+        if (ready.status !== 200) {
+          lastReason = `READINESS_HTTP_${ready.status}`;
+          continue;
+        }
+        readyDurationMs = ready.durationMs;
       }
       if (domain.tls_status !== "active" || !domain.verified_at) {
         await rest(`/rest/v1/feltus_deployment_domains?id=eq.${encodeURIComponent(domain.id)}`, {
@@ -145,7 +166,7 @@ async function probeEnvironment(rest, deployment) {
           body: { tls_status: "active", verified_at: new Date().toISOString(), updated_at: new Date().toISOString() }
         });
       }
-      return { healthy: true, domain: domain.domain_name, durationMs: Math.max(health.durationMs, ready.durationMs) };
+      return { healthy: true, domain: domain.domain_name, durationMs: Math.max(health.durationMs, readyDurationMs) };
     } catch (error) {
       lastReason = /^[A-Z0-9_]{1,64}$/.test(error?.code || "") ? error.code : "HEALTHCHECK_FAILED";
     }

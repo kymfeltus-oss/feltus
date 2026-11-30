@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createCoolifyClient } from "../src/lib/feltus-coolify.js";
 import {
   createInfrastructureWorker,
+  probeEnvironment,
   registryRepositoryWithoutTag
 } from "../src/lib/feltus-infrastructure-worker.js";
 
@@ -491,4 +492,59 @@ function fixtures(environmentKind = "staging", targetActive = true, artifactStat
   assert.equal(await worker.reconcileActiveDeployments({ force: true }), 0, "an unchanged verified observation is idempotent");
   assert.equal(calls.filter(call => call.path?.includes("/feltus_deployment_health_checks")).length, 1);
   console.log("PASS Coolify reconciliation persists immutable observed state and factual blueprint/artifact deltas idempotently");
+}
+
+{
+  async function runProbe({ app, action }) {
+    const urls = [];
+    const calls = [];
+    const rest = async path => {
+      calls.push(path);
+      if (path.includes("/feltus_deployment_domains?")) {
+        return [{
+          id: domainId,
+          domain_name: "static.example.test",
+          tls_status: "active",
+          verified_at: "2026-11-03T12:00:00.000Z"
+        }];
+      }
+      if (path.includes("/feltus_applications?")) return [app];
+      if (path.includes("/feltus_code_actions?")) return action ? [action] : [];
+      throw new Error(`Unexpected health probe request: ${path}`);
+    };
+    const result = await probeEnvironment(
+      rest,
+      { app_id: appId, environment_id: environmentId },
+      async url => {
+        urls.push(url.href);
+        return { status: 200, durationMs: 12 };
+      }
+    );
+    return { calls, result, urls };
+  }
+
+  const setupDataStatic = await runProbe({
+    app: { app_type: "web_application", setup_data: { static_application: true } }
+  });
+  assert.equal(setupDataStatic.result.healthy, true);
+  assert.deepEqual(setupDataStatic.urls, ["https://static.example.test/"]);
+  assert.equal(setupDataStatic.calls.some(path => path.includes("/feltus_code_actions?")), false);
+
+  const classifiedStatic = await runProbe({
+    app: { app_type: "web_application", setup_data: {} },
+    action: { details: { release_readiness: { classification: { static_application: true } } } }
+  });
+  assert.equal(classifiedStatic.result.healthy, true);
+  assert.deepEqual(classifiedStatic.urls, ["https://static.example.test/"]);
+
+  const dynamicApp = await runProbe({
+    app: { app_type: "web_application", setup_data: {} },
+    action: { details: { release_readiness: { classification: { static_application: false } } } }
+  });
+  assert.equal(dynamicApp.result.healthy, true);
+  assert.deepEqual(dynamicApp.urls, [
+    "https://static.example.test/api/health",
+    "https://static.example.test/api/ready"
+  ]);
+  console.log("PASS static apps use the homepage health probe while dynamic apps retain health and readiness endpoints");
 }
