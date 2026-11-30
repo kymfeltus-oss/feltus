@@ -286,6 +286,27 @@ test("10 source changed after evaluation", () => {
   assert.equal(resolved.build_eligibility.eligible, false);
 });
 
+test("stored release readiness bindings ignore object key ordering", () => {
+  const infrastructure = resolveInfrastructureContract({
+    app: { setup_data: { infrastructure: infrastructureConfiguration("CUSTOMER_MANAGED") } }
+  });
+  const evaluated = evaluateReleaseReadiness(baseInput({
+    configuration: { required: ["API_KEY", "DATABASE_URL"], configured_names: ["API_KEY"] },
+    environment: { required: true, configured: true, environment_id: "env-1", target_id: "target-1" },
+    infrastructure
+  }));
+  const reorderObjectKeys = value => {
+    if (Array.isArray(value)) return value.map(reorderObjectKeys);
+    if (!value || typeof value !== "object") return value;
+    return Object.fromEntries(Object.entries(value).reverse().map(([key, child]) => [key, reorderObjectKeys(child)]));
+  };
+  const resolved = resolveStoredReleaseReadiness(evaluated, {
+    source_identity: evaluated.source_identity,
+    bindings: reorderObjectKeys(evaluated.bindings)
+  });
+  assert.equal(resolved.state, evaluated.state);
+});
+
 test("11 successful reevaluation", () => {
   const changedSource = source({ commit: COMMIT_B, snapshot: SNAPSHOT_B });
   const changedClassification = classification({
@@ -490,8 +511,8 @@ try {
     item.callback();
     process.stdout.write(`PASS ${item.name}\n`);
   }
-  assert.equal(cases.length, 21);
-  process.stdout.write("Release readiness acceptance: 20 planned cases + validating-state transition passed.\n");
+  assert.equal(cases.length, 22);
+  process.stdout.write("Release readiness acceptance: 21 planned cases + validating-state transition passed.\n");
 } finally {
   const resolvedTempRoot = await fs.realpath(tempRoot);
   if (path.dirname(resolvedTempRoot) !== tempParent || !path.basename(resolvedTempRoot).startsWith(tempRootPrefix)) {

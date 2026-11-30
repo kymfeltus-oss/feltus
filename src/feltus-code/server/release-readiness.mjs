@@ -890,6 +890,14 @@ export function evaluateReleaseReadiness({
   };
 }
 
+function canonicalJson(v) {
+  if (Array.isArray(v)) return "[" + v.map(canonicalJson).join(",") + "]";
+  if (v && typeof v === "object") {
+    return "{" + Object.keys(v).sort().map(k => JSON.stringify(k) + ":" + canonicalJson(v[k])).join(",") + "}";
+  }
+  return JSON.stringify(v);
+}
+
 function bindingMismatches(evaluation, current = {}) {
   const mismatches = compareSourceIdentity(evaluation?.source_identity, current.source_identity || current.sourceIdentity);
   const storedBindings = evaluation?.bindings || {};
@@ -907,13 +915,13 @@ function bindingMismatches(evaluation, current = {}) {
       mismatches.push({ field: `design.${mismatch.field}`, expected: mismatch.expected, observed: mismatch.observed });
     }
   }
-  if (JSON.stringify(storedBindings.configuration || {}) !== JSON.stringify(currentBindings.configuration || {})) {
+  if (canonicalJson(storedBindings.configuration || {}) !== canonicalJson(currentBindings.configuration || {})) {
     mismatches.push({ field: "configuration", expected: storedBindings.configuration || {}, observed: currentBindings.configuration || {} });
   }
-  if (JSON.stringify(storedBindings.environment || {}) !== JSON.stringify(currentBindings.environment || {})) {
+  if (canonicalJson(storedBindings.environment || {}) !== canonicalJson(currentBindings.environment || {})) {
     mismatches.push({ field: "environment", expected: storedBindings.environment || {}, observed: currentBindings.environment || {} });
   }
-  if (JSON.stringify(storedBindings.infrastructure || null) !== JSON.stringify(currentBindings.infrastructure || null)) {
+  if (canonicalJson(storedBindings.infrastructure || null) !== canonicalJson(currentBindings.infrastructure || null)) {
     mismatches.push({ field: "infrastructure", expected: storedBindings.infrastructure || null, observed: currentBindings.infrastructure || null });
   }
   return mismatches;
