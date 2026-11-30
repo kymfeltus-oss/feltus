@@ -76,6 +76,51 @@ try {
   assert.match(await buildRepoMap(root), /module\.mjs symbols: safeFunction/);
   assert.doesNotMatch(await buildRepoMap(root), /values-secret|\.env\.local/);
 
+  const mapRoot = path.join(tempRoot, "repo-map-fixture");
+  await fs.mkdir(path.join(mapRoot, "src", "nested"), { recursive: true });
+  await fs.mkdir(path.join(mapRoot, "ignored-by-git"), { recursive: true });
+  await fs.mkdir(path.join(mapRoot, "ignored-by-docker"), { recursive: true });
+  await fs.mkdir(path.join(mapRoot, ".git"), { recursive: true });
+  await fs.writeFile(path.join(mapRoot, ".gitignore"), "ignored-by-git/\nignored-*.txt\n!keep-*.txt\n/root-only.js\n", "utf8");
+  await fs.writeFile(path.join(mapRoot, ".dockerignore"), "ignored-by-docker/\n*.bundle\n", "utf8");
+  await fs.writeFile(path.join(mapRoot, "src", ".gitignore"), "local.tmp\n", "utf8");
+  await fs.writeFile(path.join(mapRoot, "src", "main.js"), "export function entryPoint() {}\n", "utf8");
+  await fs.writeFile(path.join(mapRoot, "root-only.js"), "export function ignoredAtRoot() {}\n", "utf8");
+  await fs.writeFile(path.join(mapRoot, "src", "root-only.js"), "export function retainedNestedFile() {}\n", "utf8");
+  await fs.writeFile(path.join(mapRoot, "src", "nested", "keep.js"), "export function nestedEntry() {}\n", "utf8");
+  await fs.writeFile(path.join(mapRoot, "src", "local.tmp"), "ignored by nested rules", "utf8");
+  await fs.writeFile(path.join(mapRoot, "ignored-data.txt"), "ignored by Git rules", "utf8");
+  await fs.writeFile(path.join(mapRoot, "keep-data.txt"), "re-included by Git rules", "utf8");
+  await fs.writeFile(path.join(mapRoot, "ignored-by-git", "hidden.js"), "export function hiddenGit() {}\n", "utf8");
+  await fs.writeFile(path.join(mapRoot, "ignored-by-docker", "hidden.js"), "export function hiddenDocker() {}\n", "utf8");
+  await fs.writeFile(path.join(mapRoot, ".git", "config"), "repository metadata", "utf8");
+  const maximumSizedSource = "export function maximumSizedEntry() {}\n";
+  await fs.writeFile(
+    path.join(mapRoot, "maximum-sized.js"),
+    maximumSizedSource + " ".repeat(500 * 1024 - Buffer.byteLength(maximumSizedSource)),
+    "utf8"
+  );
+  await fs.writeFile(
+    path.join(mapRoot, "oversized.js"),
+    `export function mustNotBeParsed() {}\n${" ".repeat(500 * 1024)}`,
+    "utf8"
+  );
+  const contextMap = await buildRepoMap(mapRoot);
+  assert.match(contextMap, /src\/main\.js symbols: entryPoint/);
+  assert.match(contextMap, /src\/root-only\.js symbols: retainedNestedFile/);
+  assert.match(contextMap, /src\/nested\/keep\.js symbols: nestedEntry/);
+  assert.match(contextMap, /keep-data\.txt/);
+  assert.match(contextMap, /maximum-sized\.js symbols: maximumSizedEntry/);
+  assert.match(contextMap, /oversized\.js(?:\n|$)/);
+  assert.doesNotMatch(contextMap, /ignored-by-git|ignored-by-docker|ignored-data\.txt|root-only\.js symbols: ignoredAtRoot|local\.tmp|\.git\/|mustNotBeParsed/);
+  const oversizedIgnoreRoot = path.join(tempRoot, "oversized-ignore-fixture");
+  await fs.mkdir(oversizedIgnoreRoot, { recursive: true });
+  await fs.writeFile(path.join(oversizedIgnoreRoot, ".gitignore"), "x".repeat(500 * 1024 + 1), "utf8");
+  await assert.rejects(
+    () => buildRepoMap(oversizedIgnoreRoot),
+    error => error.code === "CODE_IGNORE_FILE_TOO_LARGE"
+  );
+
   const planChunks = [];
   let planCalls = 0;
   const agent = createCodeAgent({

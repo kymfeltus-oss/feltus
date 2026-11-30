@@ -330,6 +330,66 @@ function invoke(pathname, method = "GET", body = {}, apiHandler = handler) {
   }));
 }
 
+let contextMapLoads = 0;
+const contextMapHandler = createApplicationStateHandler({
+  tableRequest,
+  serviceRequest,
+  readBody: async request => request.body || {},
+  getUser: () => ({ id: USER_ID, app_metadata: { organization_id: app.organization_id } }),
+  authorizeApp: async (appId, capability) =>
+    appId === APP_ID && capability === "canViewCode" ? app : null,
+  loadProjectContextMap: async ({ organizationId, appId, app: authorizedApp }) => {
+    contextMapLoads += 1;
+    assert.equal(organizationId, app.organization_id);
+    assert.equal(appId, APP_ID);
+    assert.equal(authorizedApp.id, APP_ID);
+    return "src/main.js symbols: entryPoint";
+  }
+});
+const projectContextMap = await invoke(
+  `/api/project/context-map?app_id=${APP_ID}`,
+  "GET",
+  {},
+  contextMapHandler
+);
+assert.equal(projectContextMap.status, 200);
+assert.equal(projectContextMap.body.application_id, APP_ID);
+assert.equal(projectContextMap.body.context_map, "src/main.js symbols: entryPoint");
+assert.equal(contextMapLoads, 1);
+const deniedContextMapHandler = createApplicationStateHandler({
+  tableRequest,
+  serviceRequest,
+  readBody: async request => request.body || {},
+  getUser: () => ({ id: USER_ID, app_metadata: { organization_id: OTHER_APP_ID } }),
+  authorizeApp: async () => app,
+  loadProjectContextMap: async () => {
+    contextMapLoads += 1;
+    return "must not be read";
+  }
+});
+const crossOrganizationContextMap = await invoke(
+  `/api/project/context-map?app_id=${APP_ID}`,
+  "GET",
+  {},
+  deniedContextMapHandler
+);
+assert.equal(crossOrganizationContextMap.status, 404);
+assert.equal(contextMapLoads, 1, "cross-organization requests must be denied before reading the workspace");
+const missingTenantContextMap = await invoke(
+  `/api/project/context-map?app_id=${APP_ID}`,
+  "GET",
+  {},
+  createApplicationStateHandler({
+    tableRequest,
+    serviceRequest,
+    readBody: async request => request.body || {},
+    getUser: () => ({ id: USER_ID }),
+    authorizeApp: async () => app,
+    loadProjectContextMap: async () => "must not be read"
+  })
+);
+assert.equal(missingTenantContextMap.status, 403);
+
 const stateResult = await invoke(`/api/apps/${APP_ID}/state`);
 assert.equal(stateResult.handled, true);
 assert.equal(stateResult.status, 200);

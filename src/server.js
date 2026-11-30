@@ -4281,6 +4281,39 @@ const handleApplicationStateApi = createApplicationStateHandler({
     const changed = statusLines.slice(1).some(Boolean);
     return { available: true, clean: !changed, commit: head.commit, branch: workspaceBranch };
   },
+  loadProjectContextMap: async ({ organizationId, appId, app }) => {
+    if (!UUID_PATTERN.test(String(organizationId || "")) ||
+        !UUID_PATTERN.test(String(appId || "")) ||
+        app?.id !== appId ||
+        String(app?.organization_id || "").toLowerCase() !== organizationId.toLowerCase()) {
+      throw Object.assign(new Error("The project context is outside the active organization."), {
+        status: 404,
+        publicCode: "PROJECT_CONTEXT_NOT_FOUND"
+      });
+    }
+
+    const repoRoot = codeRepositoryRoot(appId);
+    await assertNoSymlinkTraversal(CODE_WORKSPACE_ROOT, appId);
+    const workspaceStat = await fs.promises.lstat(repoRoot).catch(error =>
+      error?.code === "ENOENT" ? null : Promise.reject(error)
+    );
+    if (!workspaceStat) {
+      throw Object.assign(new Error("Initialize this project's private code workspace first."), {
+        status: 409,
+        publicCode: "CODE_WORKSPACE_NOT_INITIALIZED"
+      });
+    }
+    if (!workspaceStat.isDirectory() || workspaceStat.isSymbolicLink()) {
+      throw Object.assign(new Error("The project code workspace is not a safe directory."), {
+        status: 409,
+        publicCode: "CODE_WORKSPACE_UNSAFE"
+      });
+    }
+
+    const code = createFeltusCodeHandlers({ repoRoot });
+    const indexed = await code.repoMap();
+    return indexed.map;
+  },
   verifyRemoteSource: ({ app, repositoryId, branch, expectedCommit }) =>
     handleGithubApi.verifyRemoteBranch({ app, repositoryId, branch, expectedCommit })
 });

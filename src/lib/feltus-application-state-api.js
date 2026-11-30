@@ -727,7 +727,7 @@ export function resolveApplicationLineage({
   };
 }
 
-export function createApplicationStateHandler({ tableRequest, serviceRequest, readBody, getUser, authorizeApp = null, validateReconciliation = null, recordReconciliation = null, findReconciliationRun = null, reconciliationContext = null, releaseReadiness = null, loadSourceEvidence = null, loadCodeWorkspaceSource = null, verifyRemoteSource = null, prepareGeneratedAppAuth = null, generatedAppAuthReady = null, observeEndpoint = observePublicHttpEndpoint, validateDomain = validatePublicFqdn }) {
+export function createApplicationStateHandler({ tableRequest, serviceRequest, readBody, getUser, authorizeApp = null, validateReconciliation = null, recordReconciliation = null, findReconciliationRun = null, reconciliationContext = null, releaseReadiness = null, loadSourceEvidence = null, loadCodeWorkspaceSource = null, loadProjectContextMap = null, verifyRemoteSource = null, prepareGeneratedAppAuth = null, generatedAppAuthReady = null, observeEndpoint = observePublicHttpEndpoint, validateDomain = validatePublicFqdn }) {
   if (typeof tableRequest !== "function" || typeof serviceRequest !== "function" || typeof readBody !== "function" || typeof getUser !== "function") {
     throw new TypeError("Application state API requires tableRequest, serviceRequest, readBody, and getUser.");
   }
@@ -1130,6 +1130,65 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
   }
 
   return async function handleApplicationStateApi(req, res, url) {
+    if (url.pathname === "/api/project/context-map") {
+      const method = String(req.method || "GET").toUpperCase();
+      if (method !== "GET") {
+        response(res, 405, { error: "Method not allowed." }, { Allow: "GET" });
+        return true;
+      }
+
+      const user = getUser();
+      if (!user?.id) {
+        response(res, 401, { error: "Authentication required." });
+        return true;
+      }
+      const organizationClaim = user.app_metadata?.organization_id;
+      if (typeof organizationClaim !== "string" || !UUID.test(organizationClaim)) {
+        response(res, 403, { error: "An active organization context is required." });
+        return true;
+      }
+      const organizationId = organizationClaim.toLowerCase();
+      const appId = url.searchParams.get("app_id");
+      if (!UUID.test(String(appId || ""))) {
+        response(res, 400, { error: "A valid application reference is required." });
+        return true;
+      }
+      if (typeof authorizeApp !== "function" || typeof loadProjectContextMap !== "function") {
+        response(res, 503, { error: "Project context indexing is unavailable." });
+        return true;
+      }
+
+      try {
+        const app = await authorizeApp(appId, "canViewCode");
+        if (!app || !UUID.test(String(app.id || "")) ||
+            String(app.organization_id || "").toLowerCase() !== organizationId) {
+          response(res, 404, { error: "Application not found." });
+          return true;
+        }
+        const contextMap = await loadProjectContextMap({
+          organizationId,
+          appId: app.id,
+          app
+        });
+        if (typeof contextMap !== "string") {
+          throw fail(502, "Project context could not be loaded.");
+        }
+        response(res, 200, { application_id: app.id, context_map: contextMap });
+      } catch (error) {
+        const status = Number.isInteger(error?.status) ? error.status : 502;
+        const body = {
+          error: status < 500
+            ? error.message
+            : "Project context could not be loaded."
+        };
+        if (typeof error?.publicCode === "string" && /^[A-Z0-9_]{1,64}$/.test(error.publicCode)) {
+          body.error_code = error.publicCode;
+        }
+        response(res, status, body);
+      }
+      return true;
+    }
+
     const match = /^\/api\/apps\/([0-9a-f-]{36})\/(state|lineage|infrastructure|infrastructure-registrations|services|blueprints|environments|domains|events|builds|deployments)(?:\/([0-9a-f-]{36}|target|promote|reconciliation|check))?(?:\/(export|cancel|rollback|accept|restore|evaluate))?$/i.exec(url.pathname);
     if (!match) return false;
     const [, appId, resource, record, action] = match;
