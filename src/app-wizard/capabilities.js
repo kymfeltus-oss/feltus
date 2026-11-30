@@ -584,8 +584,19 @@ async function buildsMarkup(app, mode) {
   const enabled = state?.features?.build_runner === true && Boolean(repositoryId);
   const items = builds.length ? `<div class="cap-list">${builds.map((build, index) => {
     const steps = Array.isArray(build.steps) ? build.steps : [];
+    const deployableArtifact = (Array.isArray(build.artifacts) ? build.artifacts : []).find(artifact =>
+      artifact.verification_status === "passed" && artifact.build_id === build.id &&
+      Array.isArray(artifact.environment_eligibility) &&
+      artifact.environment_eligibility.some(environment => ["development", "staging", "production"].includes(environment))
+    );
+    const deployEnvironments = deployableArtifact
+      ? ["development", "staging", "production"].filter(environment => deployableArtifact.environment_eligibility.includes(environment))
+      : [];
     const stepMarkup = steps.length ? `<div class="cap-list">${steps.map(step => `<details class="cap-item"><summary><strong>${escapeCapabilityHtml(step.step_key)}</strong> · ${escapeCapabilityHtml(step.status)}${Number.isInteger(step.exit_code) ? ` · exit ${step.exit_code}` : ""}${step.error_code ? ` · ${escapeCapabilityHtml(step.error_code)}` : ""}</summary><pre class="cap-ai-result">${escapeCapabilityHtml(step.log_text || "No output recorded.")}</pre></details>`).join("")}</div>` : empty("No build steps recorded yet", "Build worker output will appear here as it is saved.");
-    return `<article class="cap-item"><div class="cap-item-head"><div><strong>Build #${builds.length - index}</strong><small>${escapeCapabilityHtml(build.source_branch)} · ${escapeCapabilityHtml(build.commit_sha)} · ${date(build.created_at)}</small></div><span class="cap-status ${statusClass(build.status)}">${escapeCapabilityHtml(build.status)}</span></div><details class="cap-advanced"><summary>Build details</summary><p>Blueprint: ${escapeCapabilityHtml(build.blueprint_id || "Not recorded")}<br>Started: ${date(build.started_at)}<br>Completed: ${date(build.completed_at)}<br>Exit code: ${Number.isInteger(build.exit_code) ? build.exit_code : "Not recorded"}<br>Failure: ${escapeCapabilityHtml(build.failure_code || "None")}</p>${["queued", "claimed", "running", "building", "verifying"].includes(build.status) ? `<button class="button button-danger" type="button" data-cancel-build="${escapeCapabilityHtml(build.id)}">Cancel Build</button>` : ""}${stepMarkup}</details></article>`;
+    const deployControl = build.status === "succeeded" && deployableArtifact && deployEnvironments.length
+      ? `<div class="cap-item-actions"><label class="field"><span>Deploy this build to</span><select class="input" data-build-environment>${deployEnvironments.map(environment => `<option value="${environment}">${ENVIRONMENT_LABELS[environment]}</option>`).join("")}</select></label><button class="button button-primary" type="button" data-deploy-build="${escapeCapabilityHtml(build.id)}" data-deploy-artifact="${escapeCapabilityHtml(deployableArtifact.id)}">Deploy verified build</button></div>`
+      : "";
+    return `<article class="cap-item"><div class="cap-item-head"><div><strong>Build #${builds.length - index}</strong><small>${escapeCapabilityHtml(build.source_branch)} · ${escapeCapabilityHtml(build.commit_sha)} · ${date(build.created_at)}</small></div><span class="cap-status ${statusClass(build.status)}">${escapeCapabilityHtml(build.status)}</span></div>${deployControl}<details class="cap-advanced"><summary>Build details</summary><p>Blueprint: ${escapeCapabilityHtml(build.blueprint_id || "Not recorded")}<br>Started: ${date(build.started_at)}<br>Completed: ${date(build.completed_at)}<br>Exit code: ${Number.isInteger(build.exit_code) ? build.exit_code : "Not recorded"}<br>Failure: ${escapeCapabilityHtml(build.failure_code || "None")}</p>${["queued", "claimed", "running", "building", "verifying"].includes(build.status) ? `<button class="button button-danger" type="button" data-cancel-build="${escapeCapabilityHtml(build.id)}">Cancel Build</button>` : ""}${stepMarkup}</details></article>`;
   }).join("")}</div>` : empty("No builds yet", "Your first build will appear after a verified source and isolated runner are configured.");
   const buildReason = state?.features?.build_runner !== true
     ? "Builds are unavailable until the isolated build worker and its immutable artifact registry are online."
@@ -1482,6 +1493,31 @@ if (selectGithubRepository) {
         deployArtifact.disabled = false;
         deployArtifact.textContent = `Deploy to ${ENVIRONMENT_LABELS[environment] || environment}`;
         if (!showEnvironmentFeedback(root, error.message, true)) alert(error.message);
+      }
+      return;
+    }
+    const deployBuild = event.target.closest("[data-deploy-build]");
+    if (deployBuild) {
+      const buildCard = deployBuild.closest(".cap-item");
+      const environment = $("[data-build-environment]", buildCard)?.value;
+      if (!environment || deployBuild.disabled) return;
+      if (!window.confirm(`Queue deployment of this succeeded build to ${ENVIRONMENT_LABELS[environment] || environment}? The verified artifact will be reused without rebuilding.`)) return;
+      deployBuild.disabled = true;
+      deployBuild.textContent = "Queueing…";
+      try {
+        await api(`/api/apps/${encodeURIComponent(app.id)}/deployments`, {
+          method: "POST",
+          body: JSON.stringify({
+            environment,
+            build_id: deployBuild.dataset.deployBuild,
+            artifact_id: deployBuild.dataset.deployArtifact
+          })
+        });
+        await onRefresh();
+      } catch (error) {
+        deployBuild.disabled = false;
+        deployBuild.textContent = "Deploy verified build";
+        alert(error.message || "The verified build could not be deployed.");
       }
       return;
     }

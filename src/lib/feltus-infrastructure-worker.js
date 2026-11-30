@@ -1,23 +1,12 @@
 import { createHash } from "node:crypto";
 import https from "node:https";
-import { lookup } from "node:dns/promises";
-import { BlockList, isIP } from "node:net";
+import { lookup, resolveCname } from "node:dns/promises";
+import { isIP } from "node:net";
 import { canonicalJson } from "./feltus-application-state.js";
+import { isPublicAddress, normalizePublicFqdn } from "./feltus-safe-endpoint-observer.js";
 
-const PRIVATE_NETWORKS = new BlockList();
-for (const [subnet, prefix, type] of [
-  ["0.0.0.0", 8, "ipv4"], ["10.0.0.0", 8, "ipv4"], ["100.64.0.0", 10, "ipv4"],
-  ["127.0.0.0", 8, "ipv4"], ["169.254.0.0", 16, "ipv4"], ["172.16.0.0", 12, "ipv4"],
-  ["192.0.0.0", 24, "ipv4"], ["192.0.2.0", 24, "ipv4"], ["192.88.99.0", 24, "ipv4"],
-  ["192.168.0.0", 16, "ipv4"], ["198.18.0.0", 15, "ipv4"], ["198.51.100.0", 24, "ipv4"],
-  ["203.0.113.0", 24, "ipv4"], ["224.0.0.0", 4, "ipv4"], ["240.0.0.0", 4, "ipv4"],
-  ["::", 128, "ipv6"], ["::1", 128, "ipv6"], ["::ffff:0:0", 96, "ipv6"],
-  ["64:ff9b:1::", 48, "ipv6"], ["100::", 64, "ipv6"], ["2001:db8::", 32, "ipv6"],
-  ["2002::", 16, "ipv6"], ["fc00::", 7, "ipv6"], ["fe80::", 10, "ipv6"], ["ff00::", 8, "ipv6"]
-]) PRIVATE_NETWORKS.addSubnet(subnet, prefix, type);
-
-function failure(code, retryable = false) {
-  return Object.assign(new Error(code), { code, retryable });
+function failure(code, retryable = false, message = code) {
+  return Object.assign(new Error(message), { code, retryable });
 }
 
 function firstRow(value) {
@@ -59,6 +48,38 @@ function envAllowed(kind, allowedEnvironments, productionEnabled) {
   return allowedEnvironments.has(kind) && (kind !== "production" || productionEnabled);
 }
 
+function normalizePublicIp(value) {
+  const family = isIP(String(value || "").trim());
+  if (!family || !isPublicAddress(String(value).trim(), family)) return null;
+  const address = String(value).trim();
+  const hostname = new URL(family === 6 ? `http://[${address}]/` : `http://${address}/`).hostname;
+  return hostname.replace(/^\[|\]$/g, "").toLowerCase();
+}
+
+async function checkDomainDns(domain, expectedServerIps, dnsLookup, dnsResolveCname) {
+  if (expectedServerIps.size === 0) throw failure("DOMAIN_DNS_SERVER_IP_UNCONFIGURED", true);
+  let records;
+  try {
+    records = await dnsLookup(domain, { all: true, verbatim: true });
+    let aliases = [];
+    try {
+      aliases = await dnsResolveCname(domain);
+    } catch (error) {
+      if (error?.code !== "ENODATA") throw error;
+    }
+    for (const alias of aliases || []) {
+      records.push(...await dnsLookup(alias, { all: true, verbatim: true }));
+    }
+  } catch {
+    throw failure("DOMAIN_DNS_PENDING", true);
+  }
+  if (!Array.isArray(records) || records.length === 0) throw failure("DOMAIN_DNS_PENDING", true);
+  const resolvedIps = records.map(record => normalizePublicIp(record?.address));
+  if (resolvedIps.some(address => !address || !expectedServerIps.has(address))) {
+    throw failure("DNS_VERIFICATION_FAILED", false, "DNS verification failed");
+  }
+}
+
 function retryableProviderStatus(status) {
   return ["queued", "in_progress", "running", "building", "deploying", "starting"].includes(status);
 }
@@ -68,11 +89,6 @@ function terminalProviderStatus(status) {
   if (["finished", "success", "succeeded", "healthy", "completed"].includes(status)) return "finished";
   if (["failed", "error", "cancelled", "canceled", "rollback_failed"].includes(status)) return "failed";
   return "unknown";
-}
-
-function isPublicAddress(address, family) {
-  const type = family === 4 ? "ipv4" : "ipv6";
-  return isIP(address) === family && !PRIVATE_NETWORKS.check(address, type);
 }
 
 async function requestHealth(url, timeoutMs = 8_000) {
@@ -182,12 +198,24 @@ export function createInfrastructureWorker({
   allowedEnvironments = [],
   resourceMap = {},
   productionEnabled = false,
+  expectedServerIps = [],
+  dnsLookup = lookup,
+  dnsResolveCname = resolveCname,
   healthGraceMs = 180_000,
   now = () => Date.now(),
   probeEnvironmentFn = probeEnvironment
 } = {}) {
   if (typeof rest !== "function") throw new Error("Infrastructure worker requires a database request function.");
   if (!coolify) throw new Error("Infrastructure worker requires a configured Coolify client.");
+  if (typeof dnsLookup !== "function") throw new Error("Infrastructure worker requires a DNS lookup function.");
+  if (typeof dnsResolveCname !== "function") throw new Error("Infrastructure worker requires a CNAME lookup function.");
+  const configuredServerIps = Array.isArray(expectedServerIps) ? expectedServerIps : [expectedServerIps];
+  const expectedIps = new Set();
+  for (const value of configuredServerIps.filter(value => String(value || "").trim())) {
+    const normalized = normalizePublicIp(value);
+    if (!normalized) throw new Error("Infrastructure worker server IPs must be public IPv4 or IPv6 addresses.");
+    expectedIps.add(normalized);
+  }
   const allowed = new Set(allowedEnvironments);
   const targetMap = new Map();
   for (const [kind, references] of Object.entries(resourceMap || {})) {
@@ -260,10 +288,52 @@ export function createInfrastructureWorker({
     const { target, artifact } = context;
     const imageName = registryRepositoryWithoutTag(artifact.registry_image);
     const imageTag = coolifyDigestTag(artifact.artifact_digest);
+    const domainRows = await rest(
+      `/rest/v1/feltus_deployment_domains?select=id,domain_name,tls_status,verified_at` +
+      `&app_id=eq.${encodeURIComponent(command.app_id)}` +
+      `&environment_id=eq.${encodeURIComponent(command.environment_id)}&order=domain_name.asc`
+    );
+    const managedDomains = Array.isArray(domainRows) ? domainRows : domainRows ? [domainRows] : [];
+    for (const domain of managedDomains.filter(item => item.tls_status !== "disabled")) {
+      try {
+        await checkDomainDns(domain.domain_name, expectedIps, dnsLookup, dnsResolveCname);
+      } catch (error) {
+        const status = error?.code === "DNS_VERIFICATION_FAILED" ? "failed" : "pending";
+        if (domain.tls_status !== status || domain.verified_at) {
+          await rest(
+            `/rest/v1/feltus_deployment_domains?id=eq.${encodeURIComponent(domain.id)}` +
+            `&app_id=eq.${encodeURIComponent(command.app_id)}` +
+            `&environment_id=eq.${encodeURIComponent(command.environment_id)}`,
+            {
+              method: "PATCH",
+              prefer: "return=minimal",
+              body: { tls_status: status, verified_at: null, updated_at: new Date().toISOString() }
+            }
+          );
+        }
+        throw error;
+      }
+    }
+    const activeDomains = managedDomains
+      .filter(domain => domain.tls_status !== "disabled")
+      .map(domain => {
+        try {
+          return normalizePublicFqdn(domain.domain_name);
+        } catch {
+          throw failure("DEPLOYMENT_DOMAIN_INVALID");
+        }
+      });
     const application = await coolify.getApplication(target.provider_resource_reference, { signal });
     if (!application || !["dockerimage", "docker_image", "docker-image"].includes(String(application.build_pack || "").toLowerCase())) {
       throw failure("COOLIFY_RESOURCE_NOT_DOCKER_IMAGE");
     }
+    const expectedDomains = [...activeDomains].sort();
+    const currentDomains = String(application?.fqdn || "").split(",").map(value => {
+      try { return new URL(value.trim()).hostname.toLowerCase(); } catch { return ""; }
+    }).filter(Boolean).sort();
+    const currentDomainConfigurationMatches = managedDomains.length === 0 ||
+      (application?.is_force_https_enabled === true &&
+        JSON.stringify(currentDomains) === JSON.stringify(expectedDomains));
 
     const history = await coolify.listApplicationDeployments(target.provider_resource_reference, { signal });
     const createdAt = Date.parse(command.created_at || "");
@@ -274,16 +344,35 @@ export function createInfrastructureWorker({
         item.deployment_uuid && Number.isFinite(timestamp) && Number.isFinite(createdAt) &&
         timestamp >= createdAt && !["failed", "error", "cancelled", "canceled"].includes(status);
     });
-    if (existing && coolifyDeploymentId(existing.deployment_uuid)) return existing.deployment_uuid;
+    if (existing && coolifyDeploymentId(existing.deployment_uuid) && currentDomainConfigurationMatches) {
+      return existing.deployment_uuid;
+    }
 
-    await coolify.updateApplication(target.provider_resource_reference, {
+    const applicationUpdate = {
       docker_registry_image_name: imageName,
       docker_registry_image_tag: imageTag
+    };
+    if (managedDomains.length) {
+      applicationUpdate.domains = activeDomains.map(domain => `https://${domain}`).join(",");
+      applicationUpdate.is_force_https_enabled = true;
+    }
+
+    await coolify.updateApplication(target.provider_resource_reference, {
+      ...applicationUpdate
     }, { signal });
     const refreshed = await coolify.getApplication(target.provider_resource_reference, { signal });
     if (refreshed?.docker_registry_image_name !== imageName ||
         refreshed?.docker_registry_image_tag !== imageTag) {
       throw failure("COOLIFY_IMAGE_CONFIGURATION_MISMATCH", true);
+    }
+    if (managedDomains.length) {
+      const actualDomains = String(refreshed?.fqdn || "").split(",").map(value => {
+        try { return new URL(value.trim()).hostname.toLowerCase(); } catch { return ""; }
+      }).filter(Boolean).sort();
+      if (refreshed?.is_force_https_enabled !== true ||
+          JSON.stringify(actualDomains) !== JSON.stringify([...activeDomains].sort())) {
+        throw failure("COOLIFY_DOMAIN_CONFIGURATION_MISMATCH", true);
+      }
     }
 
     const latestContext = await loadContext(command);

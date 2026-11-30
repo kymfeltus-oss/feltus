@@ -24,6 +24,9 @@ const verifiedRegistryImage = "ghcr.io/kymfeltus-oss/feltus-apps/1cbbf36c-b3b5-4
 const verifiedRepository = "ghcr.io/kymfeltus-oss/feltus-apps/1cbbf36c-b3b5-43d5-a43e-9d5b6089c194";
 const verifiedDigest = "sha256:d5f6ae5619392ac92c904db7cd8b9066b7a6600aca9018973a6797fde3ea635b";
 const verifiedCoolifyDigest = "sha256-d5f6ae5619392ac92c904db7cd8b9066b7a6600aca9018973a6797fde3ea635b";
+const expectedServerIp = "8.8.8.8";
+const expectedServerDnsLookup = async () => [{ address: expectedServerIp, family: 4 }];
+const noCnameRecords = async () => { throw Object.assign(new Error("No CNAME record"), { code: "ENODATA" }); };
 
 const outboxCommand = {
   id: outboxId,
@@ -40,7 +43,7 @@ const outboxCommand = {
   created_at: "2026-11-03T12:00:00.000Z"
 };
 
-function fixtures(environmentKind = "staging", targetActive = true, artifactStatus = "passed", environmentStatus = "active", deploymentStatus = "QUEUED", providerHistory = [], registryImage = image, providerHistoryAfterUpdate = null, artifactDigest = digest) {
+function fixtures(environmentKind = "staging", targetActive = true, artifactStatus = "passed", environmentStatus = "active", deploymentStatus = "QUEUED", providerHistory = [], registryImage = image, providerHistoryAfterUpdate = null, artifactDigest = digest, managedDomainRows = []) {
   let coolifyImage = {
     docker_registry_image_name: "ghcr.io/feltus/old",
     docker_registry_image_tag: "old",
@@ -89,7 +92,7 @@ function fixtures(environmentKind = "staging", targetActive = true, artifactStat
     if (path.includes("/feltus_artifacts?")) return [artifact];
     if (path.includes("/feltus_deployment_domains?")) {
       if (options.method === "PATCH") return [];
-      return [{
+      if (path.includes(`id=eq.${domainId}`)) return [{
         id: domainId,
         organization_id: orgId,
         app_id: appId,
@@ -97,6 +100,7 @@ function fixtures(environmentKind = "staging", targetActive = true, artifactStat
         domain_name: "staging.example.test",
         tls_status: "pending"
       }];
+      return managedDomainRows;
     }
     throw new Error(`Unexpected database request: ${path}`);
   };
@@ -115,7 +119,7 @@ function fixtures(environmentKind = "staging", targetActive = true, artifactStat
       coolifyImage = {
         ...coolifyImage,
         ...body,
-        ...(body.domains ? { fqdn: body.domains, config_hash: "updated-config" } : {})
+        ...(Object.hasOwn(body, "domains") ? { fqdn: body.domains, config_hash: "updated-config" } : {})
       };
       if (providerHistoryAfterUpdate !== null) coolifyHistory = providerHistoryAfterUpdate;
       return { uuid: reference };
@@ -238,6 +242,157 @@ function fixtures(environmentKind = "staging", targetActive = true, artifactStat
   assert.equal(artifact.artifact_digest, verifiedDigest, "the canonical FELTUS digest remains unchanged");
   assert.ok(calls.some(call => call.path?.includes("feltus_complete_infrastructure_outbox")));
   console.log("PASS canonical SHA-256 digest is encoded for Coolify and refreshed application state is verified");
+}
+
+{
+  const managedDomains = [
+    { domain_name: "app.feltus-demo.org", tls_status: "active" },
+    { domain_name: "disabled.feltus-demo.org", tls_status: "disabled" },
+    { domain_name: "www.feltus-demo.org", tls_status: "pending" }
+  ];
+  const { rest, coolify, calls } = fixtures(
+    "staging", true, "passed", "active", "QUEUED", [], image, null, digest, managedDomains
+  );
+  const resolvedNames = [];
+  const worker = createInfrastructureWorker({
+    rest,
+    coolify,
+    workerId: "worker-test",
+    allowedEnvironments: ["staging"],
+    resourceMap: { staging: [resourceReference] },
+    expectedServerIps: [expectedServerIp],
+    dnsLookup: async hostname => {
+      resolvedNames.push(hostname);
+      return [{ address: expectedServerIp, family: 4 }];
+    },
+    dnsResolveCname: async hostname => hostname === "app.feltus-demo.org"
+      ? ["origin.feltus-demo.org"]
+      : noCnameRecords()
+  });
+  assert.equal(await worker.processOne(outboxCommand), true);
+  assert.ok(resolvedNames.includes("origin.feltus-demo.org"), "CNAME targets are resolved before domain sync");
+  assert.deepEqual(calls.find(call => call.coolify_update)?.coolify_update, {
+    docker_registry_image_name: image,
+    docker_registry_image_tag: coolifyDigest,
+    domains: "https://app.feltus-demo.org,https://www.feltus-demo.org",
+    is_force_https_enabled: true
+  });
+  console.log("PASS deployment syncs enabled app-scoped domains to Coolify as HTTPS and excludes disabled domains");
+}
+
+{
+  const { rest, coolify, calls } = fixtures(
+    "staging", true, "passed", "active", "QUEUED", [], image, null, digest,
+    [{ domain_name: "removed.feltus-demo.org", tls_status: "disabled" }]
+  );
+  const worker = createInfrastructureWorker({
+    rest,
+    coolify,
+    workerId: "worker-test",
+    allowedEnvironments: ["staging"],
+    resourceMap: { staging: [resourceReference] }
+  });
+  assert.equal(await worker.processOne(outboxCommand), true);
+  assert.equal(calls.find(call => call.coolify_update)?.coolify_update.domains, "");
+  assert.equal(calls.find(call => call.coolify_update)?.coolify_update.is_force_https_enabled, true);
+  console.log("PASS removal clears the linked Coolify domain list rather than retaining stale hostnames");
+}
+
+{
+  const history = [{
+    docker_registry_image_tag: coolifyDigest,
+    deployment_uuid: "coolify-deploy-domain-sync",
+    created_at: "2026-11-03T12:01:00.000Z",
+    status: "in_progress"
+  }];
+  const { rest, coolify, calls } = fixtures(
+    "staging", true, "passed", "active", "QUEUED", history, image, null, digest,
+    [{ domain_name: "app.feltus-demo.org", tls_status: "active" }]
+  );
+  const worker = createInfrastructureWorker({
+    rest,
+    coolify,
+    workerId: "worker-test",
+    allowedEnvironments: ["staging"],
+    resourceMap: { staging: [resourceReference] },
+    expectedServerIps: [expectedServerIp],
+    dnsLookup: expectedServerDnsLookup,
+    dnsResolveCname: noCnameRecords
+  });
+  assert.equal(await worker.processOne(outboxCommand), true);
+  assert.equal(calls.find(call => call.coolify_update)?.coolify_update.domains, "https://app.feltus-demo.org");
+  assert.equal(calls.some(call => call.coolify_deploy), false);
+  console.log("PASS an already-accepted same-digest deployment still reconciles a newly changed domain configuration");
+}
+
+{
+  const { rest, coolify, calls } = fixtures(
+    "staging", true, "passed", "active", "QUEUED", [], image, null, digest,
+    [{ id: domainId, domain_name: "app.feltus-demo.org", tls_status: "active", verified_at: "2026-11-03T12:00:00.000Z" }]
+  );
+  let coolifyRequests = 0;
+  const getApplication = coolify.getApplication.bind(coolify);
+  coolify.getApplication = async (...args) => {
+    coolifyRequests += 1;
+    return getApplication(...args);
+  };
+  const worker = createInfrastructureWorker({
+    rest,
+    coolify,
+    workerId: "worker-test",
+    allowedEnvironments: ["staging"],
+    resourceMap: { staging: [resourceReference] },
+    expectedServerIps: [expectedServerIp],
+    dnsLookup: async () => { throw Object.assign(new Error("DNS lookup rejected"), { code: "ENOTFOUND" }); }
+  });
+  assert.equal(await worker.processOne(outboxCommand), false);
+  const domainPatch = calls.find(call =>
+    call.path?.includes("feltus_deployment_domains") && call.method === "PATCH"
+  );
+  assert.equal(domainPatch?.body?.tls_status, "pending");
+  assert.equal(domainPatch?.body?.verified_at, null);
+  const retry = calls.find(call => call.path?.includes("feltus_retry_infrastructure_outbox"));
+  assert.equal(retry?.body?.p_error_code, "DOMAIN_DNS_PENDING");
+  assert.equal(retry?.body?.p_retryable, true);
+  assert.equal(coolifyRequests, 0);
+  assert.equal(calls.some(call => call.coolify_update || call.coolify_deploy), false);
+  console.log("PASS rejected DNS lookup preserves pending status and blocks all Coolify synchronization");
+}
+
+{
+  const { rest, coolify, calls } = fixtures(
+    "staging", true, "passed", "active", "QUEUED", [], image, null, digest,
+    [{ id: domainId, domain_name: "app.feltus-demo.org", tls_status: "active", verified_at: "2026-11-03T12:00:00.000Z" }]
+  );
+  let coolifyRequests = 0;
+  const getApplication = coolify.getApplication.bind(coolify);
+  coolify.getApplication = async (...args) => {
+    coolifyRequests += 1;
+    return getApplication(...args);
+  };
+  const worker = createInfrastructureWorker({
+    rest,
+    coolify,
+    workerId: "worker-test",
+    allowedEnvironments: ["staging"],
+    resourceMap: { staging: [resourceReference] },
+    expectedServerIps: [expectedServerIp],
+    dnsLookup: async () => [{ address: "1.1.1.1", family: 4 }],
+    dnsResolveCname: noCnameRecords
+  });
+  assert.equal(await worker.processOne(outboxCommand), false);
+  const domainPatch = calls.find(call =>
+    call.path?.includes("feltus_deployment_domains") && call.method === "PATCH"
+  );
+  assert.equal(domainPatch?.body?.tls_status, "failed");
+  assert.equal(domainPatch?.body?.verified_at, null);
+  const retry = calls.find(call => call.path?.includes("feltus_retry_infrastructure_outbox"));
+  assert.equal(retry?.body?.p_error_code, "DNS_VERIFICATION_FAILED");
+  assert.equal(retry?.body?.p_retryable, false);
+  assert.equal(worker.health().last_error_code, "DNS_VERIFICATION_FAILED");
+  assert.equal(coolifyRequests, 0);
+  assert.equal(calls.some(call => call.coolify_update || call.coolify_deploy), false);
+  console.log("PASS explicit DNS IP mismatch fails the domain, records the verification error, and blocks Coolify");
 }
 
 {

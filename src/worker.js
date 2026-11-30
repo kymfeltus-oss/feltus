@@ -21,6 +21,8 @@ const COOLIFY_URL = String(process.env.FELTUS_COOLIFY_URL || "").trim();
 const COOLIFY_TOKEN = String(process.env.FELTUS_COOLIFY_API_TOKEN || "").trim();
 const ALLOWED_DEPLOYMENT_ENVIRONMENTS = String(process.env.FELTUS_COOLIFY_ALLOWED_ENVIRONMENTS || "")
   .split(",").map(value => value.trim().toLowerCase()).filter(value => ["development", "staging", "production"].includes(value));
+const COOLIFY_SERVER_IPS = String(process.env.FELTUS_COOLIFY_SERVER_IPS || "")
+  .split(",").map(value => value.trim()).filter(Boolean);
 let COOLIFY_RESOURCE_MAP = {};
 if (String(process.env.FELTUS_COOLIFY_RESOURCE_MAP || "").trim()) {
   try {
@@ -62,6 +64,7 @@ const infrastructureWorker = coolify && ALLOWED_DEPLOYMENT_ENVIRONMENTS.length
       allowedEnvironments: ALLOWED_DEPLOYMENT_ENVIRONMENTS,
       resourceMap: COOLIFY_RESOURCE_MAP,
       productionEnabled: process.env.FELTUS_COOLIFY_PRODUCTION_ENABLED === "true",
+      expectedServerIps: COOLIFY_SERVER_IPS,
       healthGraceMs: Number(process.env.FELTUS_DEPLOYMENT_HEALTH_GRACE_MS || 180000)
     })
   : null;

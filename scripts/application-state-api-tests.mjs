@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { createApplicationStateHandler } from "../src/lib/feltus-application-state-api.js";
+import {
+  createApplicationStateHandler,
+  enqueueDomainSyncJob,
+  pendingDomainSyncJobs,
+  processPendingDomainSyncJobs
+} from "../src/lib/feltus-application-state-api.js";
 import { serializeDesignStateForSetupData } from "../src/lib/feltus-design-state-storage.js";
-import { isPublicIPv4, observePublicHttpEndpoint } from "../src/lib/feltus-safe-endpoint-observer.js";
+import {
+  isPublicIPv4,
+  isPublicAddress,
+  normalizePublicFqdn,
+  observePublicHttpEndpoint,
+  validatePublicFqdn
+} from "../src/lib/feltus-safe-endpoint-observer.js";
 import {
   INFRASTRUCTURE_COMPONENTS,
   INFRASTRUCTURE_CONTRACT,
@@ -28,6 +39,16 @@ const FIELD_B = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 assert.equal(isPublicIPv4("8.8.8.8"), true);
 assert.equal(isPublicIPv4("127.0.0.1"), false);
 assert.equal(isPublicIPv4("169.254.10.2"), false);
+assert.equal(isPublicAddress("::ffff:8.8.8.8", 6), true);
+assert.equal(isPublicAddress("::ffff:10.1.2.3", 6), false);
+assert.equal(normalizePublicFqdn("APP.Feltus-demo.org"), "app.feltus-demo.org");
+for (const domain of ["http://app.feltus-demo.org", "127.0.0.1", "service.local", "bad_domain.feltus-demo.org"]) {
+  assert.throws(() => normalizePublicFqdn(domain), { code: "DOMAIN_NAME_INVALID" });
+}
+await assert.rejects(
+  validatePublicFqdn("app.feltus-demo.org", { lookup: async () => [{ address: "10.1.2.3", family: 4 }] }),
+  { code: "DOMAIN_NAME_INVALID" }
+);
 const loopbackEndpoint = await observePublicHttpEndpoint("http://127.0.0.1/");
 assert.equal(loopbackEndpoint.status, "NOT_CHECKED");
 let privateDnsRequestMade = false;
@@ -43,6 +64,7 @@ assert.equal(privateDnsRequestMade, true);
 const app = {
   id: APP_ID,
   owner_id: USER_ID,
+  organization_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
   app_name: "Synthetic Catalog",
   app_type: "custom",
   environment: "development",
@@ -83,6 +105,7 @@ const data = {
     id: `0000000${index}-0000-4000-8000-000000000000`, name: kind, kind, status: "active"
   })),
   feltus_deployment_targets: [],
+  feltus_deployment_domains: [],
   feltus_project_repositories: [],
   feltus_repository_branches: [],
   feltus_repositories: [],
@@ -186,6 +209,15 @@ assert.equal(deploymentOnlyRecovery.components.backups_recovery.status, "UNKNOWN
 
 function getTableFromQuery(table, query) {
   if (table === "feltus_applications") return data.feltus_applications;
+  if (table === "feltus_deployment_domains") {
+    const params = new URLSearchParams(query.replace(/^\?/, ""));
+    return data.feltus_deployment_domains.filter(row =>
+      ["id", "app_id", "environment_id", "domain_name"].every(key => {
+        const filter = params.get(key);
+        return !filter || row[key] === filter.replace(/^eq\./, "");
+      })
+    );
+  }
   return data[table] || [];
 }
 
@@ -238,8 +270,23 @@ const tableRequest = async (table, method, options = {}) => {
 const serviceRequest = async (path, options = {}) => {
   serviceCalls += 1;
   if (options.method && options.method !== "GET") serviceMutationCalls += 1;
-  lastServiceRequest = { path, body: options.body };
+  lastServiceRequest = { path, body: options.body, method: options.method, prefer: options.prefer };
   if (path.startsWith("/rest/v1/feltus_app_backups?")) return { status: 200, data: [] };
+  if (path === "/rest/v1/feltus_deployment_domains" && options.method === "POST") {
+    const domain = { id: randomUUID(), ...structuredClone(options.body), verified_at: null, created_at: new Date().toISOString() };
+    data.feltus_deployment_domains.push(domain);
+    return { status: 201, data: [domain] };
+  }
+  if (path.startsWith("/rest/v1/feltus_deployment_domains?") && options.method === "PATCH") {
+    const params = new URLSearchParams(path.split("?")[1]);
+    const domain = data.feltus_deployment_domains.find(row =>
+      row.id === params.get("id")?.replace(/^eq\./, "") &&
+      row.app_id === params.get("app_id")?.replace(/^eq\./, "")
+    );
+    if (!domain) return { status: 200, data: [] };
+    Object.assign(domain, structuredClone(options.body));
+    return { status: 200, data: [domain] };
+  }
   if (path === "/rest/v1/rpc/feltus_request_artifact_deployment") {
     return { status: 200, data: { id: "99999999-9999-4999-8999-999999999999", environment: options.body.p_environment_kind, status: "QUEUED" } };
   }
@@ -260,6 +307,7 @@ const handler = createApplicationStateHandler({
     nextEndpointObservation = null;
     return { method: "HTTP_HEAD", checked_at: new Date().toISOString(), ...observation };
   },
+  validateDomain: async value => normalizePublicFqdn(value),
   loadSourceEvidence: async () => sourceEvidence,
   loadCodeWorkspaceSource: async () => codeWorkspaceSource,
   verifyRemoteSource: async request => {
@@ -761,6 +809,27 @@ assert.equal(buildHistory.body.builds[0].steps[0].log_text, "build output redact
 console.log("PASS build history returns persisted exit codes and redacted step logs");
 data.feltus_builds.length = 0;
 data.feltus_build_steps.length = 0;
+data.feltus_artifacts.length = 0;
+data.feltus_deployment_targets.length = 0;
+const selectedBuildId = "8a8a8a8a-8a8a-4a8a-8a8a-8a8a8a8a8a8a";
+const selectedArtifactId = "8b8b8b8b-8b8b-4b8b-8b8b-8b8b8b8b8b8b";
+const selectedBlueprintId = "8c8c8c8c-8c8c-4c8c-8c8c-8c8c8c8c8c8c";
+data.feltus_builds.push({
+  id: selectedBuildId, app_id: APP_ID, repository_id: "88888888-8888-4888-8888-888888888888",
+  blueprint_id: selectedBlueprintId, source_branch: "main", commit_sha: "a".repeat(40),
+  status: "succeeded", created_at: "2026-11-04T10:06:00.000Z", completed_at: "2026-11-04T10:07:00.000Z"
+});
+data.feltus_artifacts.push({
+  id: selectedArtifactId, app_id: APP_ID, build_id: selectedBuildId, blueprint_id: selectedBlueprintId,
+  artifact_digest: `sha256:${"a".repeat(64)}`, registry_image: "ghcr.io/feltus/test:build-1",
+  verification_status: "passed", environment_eligibility: ["staging"],
+  created_at: "2026-11-04T10:07:00.000Z", verified_at: "2026-11-04T10:07:00.000Z"
+});
+data.feltus_deployment_targets.push({
+  id: "8d8d8d8d-8d8d-4d8d-8d8d-8d8d8d8d8d8d", app_id: APP_ID,
+  environment_id: "00000002-0000-4000-8000-000000000000", provider_key: "coolify",
+  provider_resource_reference: "staging-resource", active: true
+});
 
 data.feltus_worker_heartbeats.push({
   worker_id: "core-worker-test", worker_type: "core", status: "online",
@@ -768,9 +837,10 @@ data.feltus_worker_heartbeats.push({
   metadata: { infrastructure_outbox: "enabled", infrastructure_environments: ["staging"] }
 });
 const environmentAvailability = await invoke("/api/apps/" + APP_ID + "/environments");
+assert.equal(environmentAvailability.status, 200, JSON.stringify(environmentAvailability.body));
 const stagingEnvironment = environmentAvailability.body.environments.find(item => item.kind === "staging");
 assert.equal(stagingEnvironment.can_configure_target, true);
-assert.equal(stagingEnvironment.can_deploy, false);
+assert.equal(stagingEnvironment.can_deploy, true);
 const stagingTarget = await invoke("/api/apps/" + APP_ID + "/environments/target", "POST", {
   environment: "staging", resource_reference: "staging-resource"
 });
@@ -779,7 +849,7 @@ assert.match(lastServiceRequest.path, /feltus_set_environment_target/);
 assert.equal(Object.hasOwn(lastServiceRequest.body, "p_coolify_token"), false);
 console.log("PASS Staging target configuration depends on the live private worker without exposing Coolify credentials to the app API");
 
-const deploymentArtifactId = "abababab-abab-4bab-8bab-abababababab";
+const deploymentArtifactId = selectedArtifactId;
 const priorDeploymentFlags = {
   enabled: process.env.FELTUS_PRODUCTION_DEPLOYMENTS_ENABLED,
   coolify: process.env.FELTUS_COOLIFY_PRODUCTION_ENABLED
@@ -788,6 +858,7 @@ process.env.FELTUS_PRODUCTION_DEPLOYMENTS_ENABLED = "false";
 process.env.FELTUS_COOLIFY_PRODUCTION_ENABLED = "false";
 const deploymentResult = await invoke(`/api/apps/${APP_ID}/deployments`, "POST", {
   environment: "staging",
+  build_id: selectedBuildId,
   artifact_id: deploymentArtifactId
 });
 assert.equal(deploymentResult.handled, true);
@@ -812,6 +883,122 @@ assert.deepEqual({
 assert.match(lastServiceRequest.body.p_idempotency_key, /^[0-9a-f-]{36}$/i);
 assert.equal(deploymentResult.body.deployment.environment, "staging");
 console.log("PASS Staging deployment POST invokes the artifact RPC with the exact contract and a generated idempotency key");
+const deploymentMutationCount = serviceMutationCalls;
+const mismatchedBuildDeployment = await invoke(`/api/apps/${APP_ID}/deployments`, "POST", {
+  environment: "staging",
+  build_id: "8e8e8e8e-8e8e-4e8e-8e8e-8e8e8e8e8e8e",
+  artifact_id: selectedArtifactId
+});
+assert.equal(mismatchedBuildDeployment.status, 409);
+assert.equal(serviceMutationCalls, deploymentMutationCount);
+
+data.feltus_application_blueprints.push({
+  id: selectedBlueprintId, app_id: APP_ID, version: 1, source_commit: "a".repeat(40),
+  state_hash: "0".repeat(64), status: "ready",
+  state: { desired_state: { code: { commit: "a".repeat(40) } } }
+});
+let historicalRemoteCheckCount = 0;
+const historicalBuildHandler = createApplicationStateHandler({
+  tableRequest,
+  serviceRequest,
+  readBody: async request => request.body || {},
+  getUser: () => ({ id: USER_ID }),
+  verifyRemoteSource: async () => {
+    historicalRemoteCheckCount += 1;
+    return { status: "REMOTE_DIVERGED" };
+  },
+  releaseReadiness: async ({ sourceCommit }) => ({
+    ready_for_release: sourceCommit === "a".repeat(40)
+  })
+});
+const historicalBuildDeployment = await invoke(`/api/apps/${APP_ID}/deployments`, "POST", {
+  environment: "staging",
+  build_id: selectedBuildId,
+  artifact_id: selectedArtifactId
+}, historicalBuildHandler);
+assert.equal(historicalBuildDeployment.status, 202);
+assert.equal(historicalBuildDeployment.body.remote_verification.status, "IMMUTABLE_BUILD");
+assert.equal(historicalRemoteCheckCount, 0);
+assert.equal(lastServiceRequest.body.p_artifact_id, selectedArtifactId);
+data.feltus_application_blueprints.length = 0;
+console.log("PASS historical verified build deployment reuses its immutable artifact and does not require the branch head to remain unchanged");
+
+const invalidDomainMutationCount = serviceMutationCalls;
+const invalidDomain = await invoke(`/api/apps/${APP_ID}/domains`, "POST", {
+  environment: "staging",
+  domain_name: "https://app.feltus-demo.org/"
+});
+assert.equal(invalidDomain.status, 400);
+assert.equal(serviceMutationCalls, invalidDomainMutationCount);
+const attachedDomain = await invoke(`/api/apps/${APP_ID}/domains`, "POST", {
+  environment: "staging",
+  domain_name: "APP.Feltus-demo.org"
+});
+assert.equal(attachedDomain.status, 201);
+assert.equal(attachedDomain.body.domain.domain_name, "app.feltus-demo.org");
+assert.equal(attachedDomain.body.domain.environment_id, "00000002-0000-4000-8000-000000000000");
+assert.equal(attachedDomain.body.domain.app_id, APP_ID);
+assert.equal(attachedDomain.body.sync.status, "queued");
+const domainList = await invoke(`/api/apps/${APP_ID}/domains`);
+assert.equal(domainList.status, 200);
+assert.equal(domainList.body.domains[0].environment, "staging");
+const removedDomain = await invoke(`/api/apps/${APP_ID}/domains/${attachedDomain.body.domain.id}`, "DELETE");
+assert.equal(removedDomain.status, 200);
+assert.equal(removedDomain.body.domain.tls_status, "disabled");
+assert.equal(removedDomain.body.sync.status, "queued");
+const reattachedDomain = await invoke(`/api/apps/${APP_ID}/domains`, "POST", {
+  environment: "staging",
+  domain_name: "app.feltus-demo.org"
+});
+assert.equal(reattachedDomain.status, 201);
+assert.equal(reattachedDomain.body.domain.id, attachedDomain.body.domain.id);
+assert.equal(reattachedDomain.body.domain.tls_status, "pending");
+console.log("PASS app-owned domain attachment validates FQDNs, scopes environment records, queues Coolify sync, and disables removed rows");
+
+const alternatingDomain = "rapid.feltus-demo.org";
+let queueExecutionCount = 0;
+enqueueDomainSyncJob({ applicationId: APP_ID, domainName: alternatingDomain, desiredState: "attached" });
+enqueueDomainSyncJob({ applicationId: APP_ID, domainName: alternatingDomain, desiredState: "removed" });
+enqueueDomainSyncJob({ applicationId: APP_ID, domainName: alternatingDomain, desiredState: "attached" });
+const rapidPending = pendingDomainSyncJobs(APP_ID).filter(job => job.domain_name === alternatingDomain);
+assert.equal(rapidPending.length, 1, "rapid attach/remove/attach transitions coalesce to one compound queue key");
+assert.equal(rapidPending[0].desired_state, "attached", "the queue retains only the final desired state");
+const rapidProcessed = await processPendingDomainSyncJobs({
+  applicationId: APP_ID,
+  executor: async job => {
+    if (job.domain_name === alternatingDomain) queueExecutionCount += 1;
+  }
+});
+assert.equal(queueExecutionCount, 1, "only the final alternating state is executed");
+assert.equal(rapidProcessed.length, 1);
+assert.equal(pendingDomainSyncJobs(APP_ID).some(job => job.domain_name === alternatingDomain), false);
+
+enqueueDomainSyncJob({ applicationId: APP_ID, domainName: alternatingDomain, desiredState: "attached" });
+enqueueDomainSyncJob({ applicationId: APP_ID, domainName: alternatingDomain, desiredState: "removed" });
+assert.equal(pendingDomainSyncJobs(APP_ID).filter(job => job.domain_name === alternatingDomain).length, 1);
+assert.equal(pendingDomainSyncJobs(APP_ID).find(job => job.domain_name === alternatingDomain).desired_state, "removed");
+await processPendingDomainSyncJobs({
+  applicationId: APP_ID,
+  executor: async () => {}
+});
+console.log("PASS domain queue keys by app and normalized domain and executes only the final attach/remove state");
+
+const nonOwnerHandler = createApplicationStateHandler({
+  tableRequest: async (table, method, options) => table === "feltus_applications"
+    ? { status: 200, data: [app] }
+    : tableRequest(table, method, options),
+  serviceRequest,
+  readBody: async request => request.body || {},
+  getUser: () => ({ id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" }),
+  authorizeApp: async () => true,
+  validateDomain: async value => normalizePublicFqdn(value)
+});
+const nonOwnerDomain = await invoke(`/api/apps/${APP_ID}/domains`, "POST", {
+  environment: "staging",
+  domain_name: "app.feltus-demo.org"
+}, nonOwnerHandler);
+assert.equal(nonOwnerDomain.status, 403);
+console.log("PASS non-owner members cannot attach domains even when app access is otherwise authorized");
 
 const rpcFailureHandler = createApplicationStateHandler({
   tableRequest,

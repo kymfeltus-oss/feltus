@@ -187,6 +187,7 @@ const SESSION_COOKIE = "__Host-feltus_session";
 const userSessions = new Map();
 const loginFailures = new Map();
 const operationRateLimits = new Map();
+const requestRateLimitWindows = new Map();
 const requestContext = new AsyncLocalStorage();
 
 async function createConfiguredAI() {
@@ -1913,6 +1914,90 @@ function clientAddress(req) {
   return req.socket.remoteAddress || "unknown";
 }
 
+const REQUEST_RATE_LIMIT_WINDOW_MS = 60_000;
+const REQUEST_RATE_LIMIT_MAX_KEYS = 20_000;
+const REQUEST_RATE_LIMIT_CLEANUP_BATCH_SIZE = 500;
+let requestRateLimitCleanupScheduled = false;
+
+function scheduleRequestRateLimitCleanup() {
+  if (requestRateLimitCleanupScheduled) return;
+  requestRateLimitCleanupScheduled = true;
+  const iterator = requestRateLimitWindows.entries();
+
+  const cleanBatch = () => {
+    const now = Date.now();
+    let visited = 0;
+    let entry;
+    while (visited < REQUEST_RATE_LIMIT_CLEANUP_BATCH_SIZE) {
+      entry = iterator.next();
+      if (entry.done) {
+        requestRateLimitCleanupScheduled = false;
+        return;
+      }
+      const [key, timestamps] = entry.value;
+      if (!timestamps.length || timestamps.at(-1) <= now - REQUEST_RATE_LIMIT_WINDOW_MS) {
+        requestRateLimitWindows.delete(key);
+      }
+      visited += 1;
+    }
+    setImmediate(cleanBatch);
+  };
+
+  setImmediate(cleanBatch);
+}
+
+const requestRateLimitCleanupTimer = setInterval(
+  scheduleRequestRateLimitCleanup,
+  REQUEST_RATE_LIMIT_WINDOW_MS
+);
+requestRateLimitCleanupTimer.unref?.();
+
+function consumeRequestRateLimit(key, maximum, now = Date.now()) {
+  const previous = requestRateLimitWindows.get(key) || [];
+  let firstActive = 0;
+  const cutoff = now - REQUEST_RATE_LIMIT_WINDOW_MS;
+  while (firstActive < previous.length && previous[firstActive] <= cutoff) {
+    firstActive += 1;
+  }
+  const timestamps = firstActive ? previous.slice(firstActive) : previous;
+
+  if (timestamps.length >= maximum) {
+    requestRateLimitWindows.set(key, timestamps);
+    return false;
+  }
+  if (!previous.length && requestRateLimitWindows.size >= REQUEST_RATE_LIMIT_MAX_KEYS) {
+    scheduleRequestRateLimitCleanup();
+    return false;
+  }
+
+  timestamps.push(now);
+  requestRateLimitWindows.set(key, timestamps);
+  if (timestamps.length === 1 && requestRateLimitWindows.size % 256 === 0) {
+    scheduleRequestRateLimitCleanup();
+  }
+  return true;
+}
+
+function isUnauthenticatedAuthRateLimitedRequest(req, url) {
+  if (String(req.method || "GET").toUpperCase() !== "POST") return false;
+  if (["/api/auth/signup", "/api/auth/login", "/auth/v1/signup"].includes(url.pathname)) {
+    return true;
+  }
+  return url.pathname === "/auth/v1/token" &&
+    url.searchParams.get("grant_type") === "password";
+}
+
+function sendUniformRateLimitResponse(res) {
+  return send(res, 429, { error: "Too many requests. Please slow down." });
+}
+
+function sessionOrganizationId(session) {
+  const organizationId = session?.user?.app_metadata?.organization_id;
+  return typeof organizationId === "string" && UUID_PATTERN.test(organizationId)
+    ? organizationId.toLowerCase()
+    : null;
+}
+
 function loginAttemptKey(req, email = "") {
   return `${clientAddress(req)}:${String(email).trim().toLowerCase().slice(0, 320)}`;
 }
@@ -1968,6 +2053,21 @@ async function authenticateUserSession(req) {
   }
 
   return session;
+}
+
+function publicAuthSession(session, mode) {
+  // Return only authenticated tenant context; the HttpOnly cookie and JWT stay server-side.
+  const organizationId = session?.user?.app_metadata?.organization_id;
+  return {
+    authenticated: Boolean(session?.access_token),
+    mode,
+    features: { teams: TEAMS_ENABLED },
+    tenant: {
+      organization_id: typeof organizationId === "string" && UUID_PATTERN.test(organizationId)
+        ? organizationId
+        : null
+    }
+  };
 }
 
 async function authenticatedUserCanStartSession(authenticated) {
@@ -5629,6 +5729,11 @@ async function handleHttpRequest(req, res) {
 
         const url = requestUrl;
 
+        if (isUnauthenticatedAuthRateLimitedRequest(req, url) &&
+            !consumeRequestRateLimit(`auth-ip:${clientAddress(req)}`, 5)) {
+          return sendUniformRateLimitResponse(res);
+        }
+
         if (isInternalApplicationCleanup) {
           return handleInternalApplicationCleanup(req, res);
         }
@@ -5752,9 +5857,7 @@ async function handleHttpRequest(req, res) {
                 body && typeof body === "object" ? body.email : "";
               authLoginAttemptKey = loginAttemptKey(req, loginEmail);
               if (!allowLoginAttempt(req, loginEmail)) {
-                return send(res, 429, {
-                  error: "Too many sign-in attempts. Try again later."
-                });
+                return sendUniformRateLimitResponse(res);
               }
             }
           }
@@ -6029,11 +6132,7 @@ async function handleHttpRequest(req, res) {
           req.method === "GET"
         ) {
           if (!IS_PRODUCTION) {
-            return send(res, 200, {
-              authenticated: Boolean(devSession?.access_token),
-              mode: "local-development",
-              features: { teams: TEAMS_ENABLED }
-            });
+            return send(res, 200, publicAuthSession(devSession, "local-development"));
           }
 
           const session = await authenticateUserSession(req);
@@ -6043,11 +6142,7 @@ async function handleHttpRequest(req, res) {
             setSessionCookie(res, "", 0);
           }
 
-          return send(res, 200, {
-            authenticated: Boolean(session),
-            mode: "production",
-            features: { teams: TEAMS_ENABLED }
-          });
+          return send(res, 200, publicAuthSession(session, "production"));
         }
 
         if (
@@ -6083,9 +6178,7 @@ async function handleHttpRequest(req, res) {
 
           const attemptKey = loginAttemptKey(req, email);
           if (!allowLoginAttempt(req, email)) {
-            return send(res, 429, {
-              error: "Too many sign-in attempts. Try again later."
-            });
+            return sendUniformRateLimitResponse(res);
           }
 
           try {
@@ -6102,10 +6195,7 @@ async function handleHttpRequest(req, res) {
               SESSION_TTL_SECONDS
             );
 
-            return send(res, 200, {
-              authenticated: true,
-              features: { teams: TEAMS_ENABLED }
-            });
+            return send(res, 200, publicAuthSession(session, "production"));
           } catch {
             return send(res, 401, {
               error: "Sign-in failed. Check your credentials or invitation."
@@ -6151,6 +6241,14 @@ async function handleHttpRequest(req, res) {
         }
 
         setActiveSession(session);
+
+        if (url.pathname.startsWith("/api/") && !url.pathname.startsWith("/api/auth/")) {
+          const organizationId = sessionOrganizationId(session);
+          if (organizationId &&
+              !consumeRequestRateLimit(`organization:${organizationId}`, 60)) {
+            return sendUniformRateLimitResponse(res);
+          }
+        }
 
         if (await handleFeltusCodeRequest(req, res, url)) {
           return;

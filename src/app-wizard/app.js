@@ -5,6 +5,7 @@ import {
   FELTUS_SUPPORTED_PLATFORM_SERVICE_IDS,
   SETUP_STEPS,
   resolveAppRoute,
+  resolveOpenAppUrl,
   resumeSetupPath,
   nextSetupRoute,
   previousSetupRoute
@@ -37,7 +38,7 @@ const platformServices = [
   { id: "hosting", name: "Hosting", description: "Keep your app or system online with FELTUS.", status: "Available for supported apps", details: "Uses the existing FELTUS hosting, health checks, and supported recovery controls. Availability is checked for your app before changes." },
   { id: "data_sign_in", name: "Data & Sign-In", description: "Add data models and secure user accounts for your app.", status: "Available for selected apps", details: "Generated-app users sign in separately from FELTUS workspace users. Access is limited to this app and its row-level-secured data models." },
   { id: "publish", name: "Publish", description: "Build, preview, update, and release your app.", status: "Available for supported apps", details: "Uses existing build, release-readiness, artifact, deployment, promotion, and recovery records. A build or release is never started by selecting this service." },
-  { id: "domains", name: "Domains", description: "Connect the web address people use to reach your app.", status: "Not available yet", details: "FELTUS does not currently have a supported domain-connection workflow. No domain is purchased or connected here.", unavailable: true },
+  { id: "domains", name: "Domains", description: "Connect the web address people use to reach your app.", status: "Available for supported environments", details: "Attach a public domain to an app environment and sync it to a linked Coolify target. You must own and configure the domain’s DNS; FELTUS does not purchase domains." },
   { id: "storage_backup", name: "Storage & Backup", description: "Save app data and private uploaded files in a backup you can restore.", status: "Available", details: "Create app-only backups and restore an available backup. FELTUS creates a safety backup before restoring. Source checkpoints and deployment rollback are separate." },
   { id: "my_services", name: "My Services", description: "Keep track of services your app already uses.", status: "Available from an app", details: "Add metadata-only records from an app’s My Services page. FELTUS does not sign in to or change those services.", workspaceOnly: true },
   { id: "my_environment", name: "My Environment", description: "Record where your app already runs.", status: "Available from an app", details: "Record and check one public endpoint from an app’s My Environment page. FELTUS does not log in, deploy, manage containers, or change the environment.", workspaceOnly: true },
@@ -46,15 +47,66 @@ const platformServices = [
 const pageGroups = [
   { label: "OVERVIEW", pages: [["overview", "Overview", "⌂"]] },
   { label: "BUILD", pages: [["code", "Studio", "⌘"], ["source", "Code source", "⑂"], ["builds", "Versions", "⚒"], ["data", "Data", "▤"], ["relationships", "Relationships", "⌁"], ["documents", "Knowledge", "▧"], ["storage-backup", "Storage & Backup", "▣"], ["ai", "Assistant", "✧"]] },
-  { label: "OPERATE", pages: [["deployments", "Deployments", "↗"], ["environments", "Environments", "◉"], ["activity", "Activity", "≋"]] },
+  { label: "OPERATE", pages: [["deployments", "Deployments", "↗"], ["environments", "Environments", "◉"], ["infrastructure", "Infrastructure", "▣"], ["logs", "Logs", "≋"], ["activity", "Activity", "≋"]] },
   { label: "MANAGE", pages: [["my-services", "My Services", "↔"], ["my-environment", "My Environment", "◉"], ["team", "People", "♧"], ["settings", "Settings", "⚙"]] }
 ];
-const state = { apps: [], deletions: [], filter: "active", app: null, route: null, formBusy: false, loaded: false, activity: [], activityLoading: false, activityError: false, health: null, features: { teams: false }, selectedServiceIds: [] };
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const state = { apps: [], deletions: [], filter: "active", app: null, route: null, formBusy: false, loaded: false, activity: [], activityLoading: false, activityError: false, health: null, features: { teams: false }, selectedServiceIds: [], session: null, activeOrganizationId: null, authRedirecting: false };
 let toastTimer;
 let saveTimer;
 let formValues = null;
 let homeMetadataGeneration = 0;
 let lifecyclePollTimer;
+
+function requestScope(url) {
+  const route = resolveAppRoute(url.pathname);
+  const projectId = route.appId || url.searchParams.get("app_id");
+  const project = state.apps.find(app => app.id === projectId) ||
+    (state.app?.id === projectId ? state.app : null);
+  const organizationId = project?.organization_id ||
+    state.activeOrganizationId ||
+    state.session?.tenant?.organization_id;
+  return {
+    projectId: UUID_PATTERN.test(String(projectId || "")) ? projectId : null,
+    organizationId: UUID_PATTERN.test(String(organizationId || "")) ? organizationId : null
+  };
+}
+
+function redirectToLogin(status) {
+  if (state.authRedirecting) return;
+  state.authRedirecting = true;
+  state.session = null;
+  state.activeOrganizationId = null;
+  const message = status === 401
+    ? "Your session is no longer valid. Sign in to continue."
+    : "This workspace rejected the current account. Sign in with an account that has access.";
+  setTimeout(() => renderLogin(() => window.location.assign("/apps"), message), 0);
+}
+
+const nativeFetch = window.fetch.bind(window);
+window.fetch = async (input, options = {}) => {
+  let url;
+  try {
+    url = new URL(input instanceof Request ? input.url : input, location.href);
+  } catch {
+    return nativeFetch(input, options);
+  }
+  if (url.origin !== location.origin || !url.pathname.startsWith("/api/")) {
+    return nativeFetch(input, options);
+  }
+
+  const headers = new Headers(input instanceof Request ? input.headers : undefined);
+  new Headers(options.headers || {}).forEach((value, key) => headers.set(key, value));
+  const scope = requestScope(url);
+  if (scope.organizationId) headers.set("X-Feltus-Organization-Id", scope.organizationId);
+  if (scope.projectId) headers.set("X-Feltus-Project-Id", scope.projectId);
+  const response = await nativeFetch(input, { ...options, headers });
+  if ([401, 403].includes(response.status) &&
+      !["/api/auth/session", "/api/auth/login"].includes(url.pathname)) {
+    redirectToLogin(response.status);
+  }
+  return response;
+};
 
 function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
@@ -108,9 +160,9 @@ async function checkSession() {
   return new Promise(resolve => renderLogin(resolve));
 }
 
-function renderLogin(resolve) {
+function renderLogin(resolve, message = "") {
   document.body.classList.add("login-view");
-  view.innerHTML = `<div class="main-wrap"><div class="entry-card card login-card" style="max-width:520px;margin:4vh auto"><img class="login-logo" src="/brand/feltus-logo-stacked.png" alt="FELTUS LABS"><p class="eyebrow">Private workspace</p><h1 class="page-title" style="font-size:38px">Welcome back.</h1><p class="page-lede">Sign in to open your FELTUS applications.</p><form id="login-form"><div class="field"><label for="login-email">Email</label><input class="input" id="login-email" type="email" autocomplete="username" required maxlength="320"></div><div class="field"><label for="login-password">Password</label><input class="input" id="login-password" type="password" autocomplete="current-password" required maxlength="1024"></div><div id="login-error" class="field-error" role="alert"></div><div class="action-row"><button id="login-submit" class="button button-primary" type="submit">Sign in</button></div></form></div></div>`;
+  view.innerHTML = `<div class="main-wrap"><div class="entry-card card login-card" style="max-width:520px;margin:4vh auto"><img class="login-logo" src="/brand/feltus-logo-stacked.png" alt="FELTUS LABS"><p class="eyebrow">Private workspace</p><h1 class="page-title" style="font-size:38px">Welcome back.</h1><p class="page-lede">Sign in to open your FELTUS applications.</p>${message ? `<p class="field-help" role="status">${esc(message)}</p>` : ""}<form id="login-form"><div class="field"><label for="login-email">Email</label><input class="input" id="login-email" type="email" autocomplete="username" required maxlength="320"></div><div class="field"><label for="login-password">Password</label><input class="input" id="login-password" type="password" autocomplete="current-password" required maxlength="1024"></div><div id="login-error" class="field-error" role="alert"></div><div class="action-row"><button id="login-submit" class="button button-primary" type="submit">Sign in</button></div></form></div></div>`;
   $("#login-form").addEventListener("submit", async event => {
     event.preventDefault();
     const button = $("#login-submit");
@@ -128,10 +180,10 @@ function renderLogin(resolve) {
   });
 }
 
-async function loadApps() {
+async function loadApps({ includeDeletions = true } = {}) {
   const [apps, deletions] = await Promise.all([
     api("/api/apps"),
-    api("/api/apps/deletions")
+    includeDeletions ? api("/api/apps/deletions") : Promise.resolve(state.deletions)
   ]);
   state.apps = Array.isArray(apps) ? apps : [];
   state.deletions = Array.isArray(deletions) ? deletions : [];
@@ -395,9 +447,79 @@ async function renderExistingAppImport() {
   });
 }
 
-function renderDomains() {
+async function renderDomains() {
   topCreate.hidden = true;
-  view.innerHTML = `<div class="main-wrap"><div class="page-heading"><p class="eyebrow">FELTUS Services</p><h1 class="page-title">Domains</h1><p class="page-lede">Add a web address when you are ready.</p></div><section class="empty-state"><strong>No domains connected.</strong>Domain connections are not available yet. No domain is purchased or changed here.<div class="action-row" style="justify-content:center"><button class="button" type="button" disabled>Connect a domain</button><a class="button button-quiet" href="/services" data-nav>Explore services</a></div></section></div>`;
+  const apps = state.apps.filter(app =>
+    !["archived", "deleted"].includes(app.lifecycle_status) && app.setup_status !== "archived"
+  );
+  if (!apps.length) {
+    view.innerHTML = `<div class="main-wrap"><div class="page-heading"><p class="eyebrow">FELTUS Services</p><h1 class="page-title">Domains</h1><p class="page-lede">Connect a public domain to an application environment you own.</p></div><section class="empty-state"><strong>Create an application first.</strong>Domains are always scoped to one application and environment.<div class="action-row" style="justify-content:center"><a class="button button-primary" href="/apps" data-nav>Open apps</a></div></section></div>`;
+    return;
+  }
+  view.innerHTML = `<div class="main-wrap"><div class="page-heading"><p class="eyebrow">FELTUS Services</p><h1 class="page-title">Domains</h1><p class="page-lede">Connect a public domain to an application environment you own.</p></div><section class="placeholder-card card"><form data-domain-form class="cap-form"><label class="field"><span>Application</span><select class="input" name="app_id" required>${apps.map(app => `<option value="${esc(app.id)}">${esc(app.app_name)}</option>`).join("")}</select></label><label class="field"><span>Environment</span><select class="input" name="environment" required><option value="development">Development</option><option value="staging">Staging</option><option value="production">Production</option></select></label><label class="field"><span>Public domain</span><input class="input" name="domain_name" required maxlength="253" placeholder="app.example.com" autocomplete="off" inputmode="url"></label><p class="cap-muted">Enter a domain only, without http:// or a path. Configure its DNS to point to your hosting provider; FELTUS does not purchase domains.</p><div class="field-error" data-domain-feedback role="status" aria-live="polite"></div><button class="button button-primary" type="submit">Connect a domain</button></form></section><section class="home-section"><h2 class="section-title">Connected domains</h2><div data-domain-list aria-live="polite"><p class="cap-note">Loading domains…</p></div></section></div>`;
+  const form = view.querySelector("[data-domain-form]");
+  const appSelect = form.elements.app_id;
+  const environmentSelect = form.elements.environment;
+  const feedback = form.querySelector("[data-domain-feedback]");
+  const list = view.querySelector("[data-domain-list]");
+  const loadDomains = async () => {
+    list.innerHTML = `<p class="cap-note">Loading domains…</p>`;
+    try {
+      const payload = await api(`/api/apps/${encodeURIComponent(appSelect.value)}/domains`);
+      const domains = Array.isArray(payload.domains) ? payload.domains : [];
+      const selected = domains.filter(domain =>
+        domain.environment === environmentSelect.value && domain.tls_status !== "disabled"
+      );
+      list.innerHTML = selected.length ? `<div class="cap-list">${selected.map(domain => `<article class="cap-item"><div class="cap-item-head"><div><strong>${esc(domain.domain_name)}</strong><small>${esc(domain.environment)} · ${domain.verified_at ? `Verified ${esc(dateLabel(domain.verified_at))}` : "DNS/TLS verification pending"}</small></div><span class="cap-status ${domain.tls_status === "active" ? "healthy" : domain.tls_status === "failed" ? "unavailable" : "pending"}">${esc(domain.tls_status)}</span></div>${domain.tls_status !== "disabled" ? `<button class="button button-quiet" type="button" data-domain-remove="${esc(domain.id)}">Remove domain</button>` : ""}</article>`).join("")}</div>` : `<div class="empty-state"><strong>No domains for this environment.</strong>Connect a public domain above.</div>`;
+      list.querySelectorAll("[data-domain-remove]").forEach(button => button.addEventListener("click", async () => {
+        button.disabled = true;
+        try {
+          const result = await api(`/api/apps/${encodeURIComponent(appSelect.value)}/domains/${encodeURIComponent(button.dataset.domainRemove)}`, {
+            method: "DELETE",
+            body: JSON.stringify({})
+          });
+          feedback.textContent = result.sync?.status === "queued"
+            ? "Domain removed. Coolify sync has been queued."
+            : "Domain removed. Coolify sync is pending until a target, worker, and verified build are available.";
+          await loadDomains();
+        } catch (error) {
+          feedback.textContent = error.message || "The domain could not be removed.";
+          await loadDomains();
+          button.disabled = false;
+        }
+      }));
+    } catch (error) {
+      list.innerHTML = `<p class="error-banner" role="alert">${esc(error.message || "Domains could not be loaded.")}</p>`;
+    }
+  };
+  appSelect.addEventListener("change", loadDomains);
+  environmentSelect.addEventListener("change", loadDomains);
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const button = form.querySelector('[type="submit"]');
+    button.disabled = true;
+    feedback.textContent = "Saving domain…";
+    try {
+      const result = await api(`/api/apps/${encodeURIComponent(appSelect.value)}/domains`, {
+        method: "POST",
+        body: JSON.stringify({
+          environment: environmentSelect.value,
+          domain_name: String(form.elements.domain_name.value || "").trim()
+        })
+      });
+      form.elements.domain_name.value = "";
+      feedback.textContent = result.sync?.status === "queued"
+        ? "Domain saved. Coolify sync has been queued; DNS and HTTPS verification will follow."
+        : "Domain saved. Coolify sync is pending until a target, worker, and verified build are available.";
+      await loadDomains();
+    } catch (error) {
+      feedback.textContent = error.message || "The domain could not be saved.";
+      await loadDomains();
+    } finally {
+      button.disabled = false;
+    }
+  });
+  await loadDomains();
 }
 
 function renderUsage() {
@@ -837,6 +959,7 @@ async function renderOverview(app) {
     api("/api/ai/runtime/health").catch(() => ({ status: "unknown" }))
   ]);
   const environments = Array.isArray(environmentResult?.environments) ? environmentResult.environments : [];
+  const openAppUrl = resolveOpenAppUrl(app, environments);
   const deployed = environments.filter(environment => environment.deployment)
     .sort((a, b) => ["production", "staging", "preview", "development"].indexOf(a.kind) - ["production", "staging", "preview", "development"].indexOf(b.kind))[0] || null;
   const blueprint = stateResult?.latest_blueprint || null;
@@ -854,13 +977,32 @@ async function renderOverview(app) {
         : !healthGood
           ? `<a class="button button-primary" href="/apps/${encodeURIComponent(app.id)}/environments" data-nav>Review environments</a>`
           : `<a class="button button-primary" href="/apps/${encodeURIComponent(app.id)}/environments" data-nav>Manage environments</a>`;
-  const page = `<div class="overview-grid"><section class="overview-card card"><div class="overview-identity"><span class="app-icon" style="color:${esc(app.accent_color || "var(--accent)")};background:${esc(app.accent_color || "#62D6C9")}18;border-color:${esc(app.accent_color || "#62D6C9")}35">${esc(app.app_icon || "✦")}</span><div><h1>${esc(app.app_name)}</h1><p>${esc(typeLabels[app.app_type] || "Application")}</p></div></div><div class="meta-list"><div class="meta-row"><span>App status</span><strong><i class="status-dot ${healthGood ? "online" : ""}"></i> ${esc(draft ? "Setup in progress" : healthLabel)}</strong></div><div class="meta-row"><span>Running in</span><strong>${esc(deployed ? ({ development: "Development", preview: "Preview", staging: "Staging", production: "Production" }[deployed.kind] || deployed.kind) : "No deployed environment")}</strong></div><div class="meta-row"><span>Created</span><strong>${esc(dateLabel(app.created_at))}</strong></div><div class="meta-row"><span>Last updated</span><strong>${esc(dateLabel(app.setup_updated_at || app.created_at))}</strong></div></div><div class="action-row">${draft ? `<a class="button button-primary" href="${resumeSetupPath(app)}" data-nav>Continue Setup</a>` : `<span class="button" aria-disabled="true" title="This app has no verified preview URL yet">Open App · no preview</span>`}<a class="button" href="/apps/${encodeURIComponent(app.id)}/setup/basics" data-nav>Edit Setup</a></div></section><section class="overview-card card"><h2 class="section-title">What should I do next?</h2><p class="section-subtitle">${draft ? "Finish reviewing your app setup." : healthGood ? "Your latest environment reports healthy." : deployed ? "The latest environment is not reporting healthy." : "No deployment has been recorded for this app."}</p><div class="action-row">${nextAction}</div><div class="detail-grid" style="grid-template-columns:1fr 1fr;margin-top:20px"><div class="detail-tile"><span>Setup progress</span><strong>${draft ? `${progress} of ${SETUP_STEPS.length} steps` : "Complete"}</strong></div><div class="detail-tile"><span>Blueprint</span><strong>${blueprint ? `v${blueprint.version}` : stateResult ? "Not saved" : "State unavailable"}</strong></div><div class="detail-tile"><span>Repository</span><strong>${esc(repositoryStatus)}</strong></div><div class="detail-tile"><span>Information categories</span><strong>${Number.isInteger(modelCount) ? modelCount : "Not verified"}</strong></div><div class="detail-tile"><span>AI runtime</span><strong>${esc(aiHealth.status || "Unknown")}</strong></div><div class="detail-tile"><span>Environment health</span><strong>${esc(healthLabel)}</strong></div></div></section></div><section class="overview-card card" style="margin-top:16px"><div class="section-head"><div><h2 class="section-title">Recent activity</h2><p class="section-subtitle">Updates for this application.</p></div>${state.activity.length ? `<a class="button button-quiet" href="/apps/${encodeURIComponent(app.id)}/activity" data-nav>View activity</a>` : ""}</div>${activitySection()}</section>`;
+  const openAppControl = openAppUrl
+    ? `<a class="button button-primary" href="${esc(openAppUrl)}" target="_blank" rel="noopener noreferrer">Open App</a>`
+    : `<span class="button" aria-disabled="true" title="A healthy deployment and verified HTTPS domain are required">Open App · unavailable</span>`;
+  const page = `<div class="overview-grid"><section class="overview-card card"><div class="overview-identity"><span class="app-icon" style="color:${esc(app.accent_color || "var(--accent)")};background:${esc(app.accent_color || "#62D6C9")}18;border-color:${esc(app.accent_color || "#62D6C9")}35">${esc(app.app_icon || "✦")}</span><div><h1>${esc(app.app_name)}</h1><p>${esc(typeLabels[app.app_type] || "Application")}</p></div></div><div class="meta-list"><div class="meta-row"><span>App status</span><strong><i class="status-dot ${healthGood ? "online" : ""}"></i> ${esc(draft ? "Setup in progress" : healthLabel)}</strong></div><div class="meta-row"><span>Running in</span><strong>${esc(deployed ? ({ development: "Development", preview: "Preview", staging: "Staging", production: "Production" }[deployed.kind] || deployed.kind) : "No deployed environment")}</strong></div><div class="meta-row"><span>Created</span><strong>${esc(dateLabel(app.created_at))}</strong></div><div class="meta-row"><span>Last updated</span><strong>${esc(dateLabel(app.setup_updated_at || app.created_at))}</strong></div></div><div class="action-row">${draft ? `<a class="button button-primary" href="${resumeSetupPath(app)}" data-nav>Continue Setup</a>` : openAppControl}<a class="button" href="/apps/${encodeURIComponent(app.id)}/setup/basics" data-nav>Edit Setup</a></div></section><section class="overview-card card"><h2 class="section-title">What should I do next?</h2><p class="section-subtitle">${draft ? "Finish reviewing your app setup." : healthGood ? "Your latest environment reports healthy." : deployed ? "The latest environment is not reporting healthy." : "No deployment has been recorded for this app."}</p><div class="action-row">${nextAction}</div><div class="detail-grid" style="grid-template-columns:1fr 1fr;margin-top:20px"><div class="detail-tile"><span>Setup progress</span><strong>${draft ? `${progress} of ${SETUP_STEPS.length} steps` : "Complete"}</strong></div><div class="detail-tile"><span>Blueprint</span><strong>${blueprint ? `v${blueprint.version}` : stateResult ? "Not saved" : "State unavailable"}</strong></div><div class="detail-tile"><span>Repository</span><strong>${esc(repositoryStatus)}</strong></div><div class="detail-tile"><span>Information categories</span><strong>${Number.isInteger(modelCount) ? modelCount : "Not verified"}</strong></div><div class="detail-tile"><span>AI runtime</span><strong>${esc(aiHealth.status || "Unknown")}</strong></div><div class="detail-tile"><span>Environment health</span><strong>${esc(healthLabel)}</strong></div></div></section></div><section class="overview-card card" style="margin-top:16px"><div class="section-head"><div><h2 class="section-title">Recent activity</h2><p class="section-subtitle">Updates for this application.</p></div>${state.activity.length ? `<a class="button button-quiet" href="/apps/${encodeURIComponent(app.id)}/activity" data-nav>View activity</a>` : ""}</div>${activitySection()}</section>`;
   renderWorkspaceShell(app, "overview", page);
 }
 
 function renderWorkspaceShell(app, page, content) {
+  if (state.authRedirecting) return;
+  state.app = app;
+  if (UUID_PATTERN.test(String(app.organization_id || ""))) {
+    state.activeOrganizationId = app.organization_id;
+  }
   const appPath = `/apps/${encodeURIComponent(app.id)}`;
   const requestedPane = new URLSearchParams(location.search).get("pane");
+  const projectChoices = [...state.apps];
+  if (!projectChoices.some(item => item.id === app.id)) projectChoices.unshift(app);
+  const repeatedNames = new Set(projectChoices
+    .filter((item, index, list) => list.findIndex(other => other.app_name === item.app_name) !== index)
+    .map(item => item.app_name));
+  const projectOptions = projectChoices.map(item => {
+    const orgSuffix = repeatedNames.has(item.app_name) && item.organization_id
+      ? ` · ${String(item.organization_id).slice(0, 8)}`
+      : "";
+    return `<option value="${esc(item.id)}" ${item.id === app.id ? "selected" : ""}>${esc(item.app_name)}${esc(orgSuffix)}</option>`;
+  }).join("");
   const primaryPages = [
     { key: "home", label: "Home", href: "/apps", active: false },
     { key: "create", label: "Create", href: `${appPath}/code`, active: page === "code" && !["preview", "design", "data", "launch"].includes(requestedPane) },
@@ -875,7 +1017,7 @@ function renderWorkspaceShell(app, page, content) {
     ...group,
     pages: group.pages.filter(([key]) => key !== "team" || state.features.teams === true)
   })).filter(group => group.pages.length).map(group => `<div class="workspace-nav-label">${group.label}</div><nav>${group.pages.map(([key, label, icon]) => `<a class="workspace-link ${page === key ? "active" : ""}" href="${key === "overview" ? appPath : `${appPath}/${key}`}" data-nav ${page === key ? 'aria-current="page"' : ""}><span class="workspace-link-icon">${icon}</span>${label}</a>`).join("")}</nav>`).join("");
-  view.innerHTML = `<div class="workspace-layout"><header class="workspace-topbar"><a class="workspace-heading" href="${appPath}" data-nav><span class="app-icon" style="color:${esc(app.accent_color || "var(--accent)")}">${esc(app.app_icon || "✦")}</span><span><strong>${esc(app.app_name)}</strong><small>Application workspace</small></span></a><nav class="primary-app-nav" aria-label="Application">${primaryNav}</nav><details class="workspace-advanced"><summary>Advanced</summary><div class="workspace-advanced-menu">${groups}<a class="muted-line" href="/apps" data-nav>All apps</a></div></details></header><section class="workspace-content">${content}</section></div>`;
+  view.innerHTML = `<div class="workspace-layout"><header class="workspace-topbar"><a class="workspace-heading" href="${appPath}" data-nav><span class="app-icon" style="color:${esc(app.accent_color || "var(--accent)")}">${esc(app.app_icon || "✦")}</span><span><strong>${esc(app.app_name)}</strong><small>Application workspace</small></span></a><nav class="primary-app-nav" aria-label="Application">${primaryNav}</nav><label class="workspace-switcher"><span>Project</span><select class="select" data-workspace-switcher aria-label="Switch project">${projectOptions}</select></label><details class="workspace-advanced"><summary>Advanced</summary><div class="workspace-advanced-menu">${groups}<a class="muted-line" href="/apps" data-nav>All apps</a></div></details></header><section class="workspace-content">${content}</section></div>`;
 }
 
 function replaceWorkspaceContent(content) {
@@ -1140,10 +1282,17 @@ async function renderAppRoute(route) {
     renderNotFound();
     return;
   }
+  await loadApps({ includeDeletions: false });
+  if (state.authRedirecting) return;
   const environmentLoad = route.kind === "workspace-page" && route.page === "environments"
     ? settle(loadCapabilityUI().then(capabilityUi => capabilityUi.loadEnvironments(route.appId)))
     : null;
   const app = await loadApp(route.appId);
+  if (state.authRedirecting) return;
+  state.app = app;
+  if (UUID_PATTERN.test(String(app.organization_id || ""))) {
+    state.activeOrganizationId = app.organization_id;
+  }
   if (route.kind === "app-overview") {
     const activityPath = `/api/activity?app_id=${encodeURIComponent(app.id)}&limit=20`;
     state.activity = await api(activityPath).catch(() => []);
@@ -1201,7 +1350,7 @@ async function renderRoute() {
         await renderHome();
       } else if (route.kind === "apps") renderApps();
       else if (route.kind === "services-use") await renderServicesUse();
-      else if (route.kind === "domains") renderDomains();
+      else if (route.kind === "domains") await renderDomains();
       else await renderActivityPage();
     } else if (route.kind === "usage") {
       renderUsage();
@@ -1216,6 +1365,7 @@ async function renderRoute() {
     else if (route.kind === "app-overview" || route.kind === "workspace-page" || route.kind === "deletion-status") await renderAppRoute(route);
     else renderNotFound();
   } catch (error) {
+    if (state.authRedirecting) return;
     topCreate.hidden = false;
     view.innerHTML = `<div class="main-wrap"><div class="error-banner" role="alert">${esc(error.message)} <button class="button button-quiet" type="button" data-action="retry">Try again</button></div></div>`;
     view.querySelector('[data-action="retry"]').addEventListener("click", renderRoute);
@@ -1247,6 +1397,17 @@ document.addEventListener("click", event => {
   navigate(link.getAttribute("href"));
 });
 
+document.addEventListener("change", event => {
+  const switcher = event.target.closest("[data-workspace-switcher]");
+  if (!switcher) return;
+  const app = state.apps.find(item => item.id === switcher.value);
+  if (!app) return;
+  state.activeOrganizationId = UUID_PATTERN.test(String(app.organization_id || ""))
+    ? app.organization_id
+    : state.session?.tenant?.organization_id || null;
+  navigate(`/apps/${encodeURIComponent(app.id)}`);
+});
+
 topCreate.addEventListener("click", () => navigate("/apps/new"));
 window.addEventListener("popstate", () => { formValues = null; renderRoute(); });
 
@@ -1259,6 +1420,10 @@ async function start() {
     const session = await checkSession();
     if (session?.authenticated === false) return;
     document.body.classList.remove("login-view");
+    state.session = session;
+    state.activeOrganizationId = UUID_PATTERN.test(String(session?.tenant?.organization_id || ""))
+      ? session.tenant.organization_id
+      : null;
     state.features = { teams: session?.features?.teams === true };
     state.loaded = true;
     await renderRoute();

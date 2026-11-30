@@ -17,6 +17,7 @@ import {
   nextSetupRoute,
   previousSetupRoute,
   resolveAppRoute,
+  resolveOpenAppUrl,
   resumeSetupPath,
   validateAppBasics,
   validateSetupData
@@ -60,6 +61,10 @@ assert.match(capabilitiesSource, /A record is not a connection/);
 assert.match(appWizardSource, /Available from an app/);
 assert.match(appWizardSource, /Data & Sign-In[\s\S]*Available for selected apps[\s\S]*Generated-app users sign in separately from FELTUS workspace users/);
 assert.match(appWizardSource, /Storage & Backup[\s\S]*Available[\s\S]*Create app-only backups and restore an available backup/i);
+assert.match(appWizardSource, /data-domain-form/);
+assert.doesNotMatch(appWizardSource, /Connect a domain<\/button><a class="button button-quiet" href="\/services"/);
+assert.match(appWizardSource, /\["infrastructure", "Infrastructure"/);
+assert.match(appWizardSource, /\["logs", "Logs"/);
 assert.equal(customerInfrastructureStatus({ status: "CONFIGURED", verification: { status: "VERIFIED" } }), "Ready");
 assert.equal(customerInfrastructureStatus({ status: "CONFIGURED", verification: { status: "UNVERIFIED" } }), "Not checked");
 assert.equal(customerInfrastructureStatus({ status: "PARTIAL" }), "Needs attention");
@@ -81,6 +86,23 @@ assert.doesNotMatch(`${capabilitiesSource}\n${applicationStateSource}`, /RETAIL 
   "source initialization and canonical intelligence logic must not recognize one acceptance app");
 
 const ids = [randomUUID(), randomUUID()];
+assert.ok(WORKSPACE_PAGES.includes("infrastructure"));
+assert.ok(WORKSPACE_PAGES.includes("logs"));
+assert.equal(resolveAppRoute(`/apps/${ids[0]}/infrastructure`).page, "infrastructure");
+assert.equal(resolveAppRoute(`/apps/${ids[0]}/logs`).page, "logs");
+assert.equal(resolveOpenAppUrl({ setup_status: "active" }, [{
+  kind: "production",
+  health: "healthy",
+  deployment: { status: "HEALTHY" },
+  domains: [{ domain_name: "app.feltus-demo.org", tls_status: "active", verified_at: "2026-11-04T10:00:00Z" }]
+}]), "https://app.feltus-demo.org/");
+assert.equal(resolveOpenAppUrl({ setup_status: "active" }, [{
+  kind: "staging", health: "healthy", deployment: { status: "HEALTHY" },
+  domains: [{ domain_name: "app.feltus-demo.org", tls_status: "pending", verified_at: null }]
+}]), null);
+assert.equal(resolveOpenAppUrl({ setup_status: "draft" }, [{
+  kind: "production", health: "healthy", deployment: {}, domains: []
+}]), null);
 
 const savedBlueprintFixture = {
   blueprint: {
@@ -155,6 +177,7 @@ const records = [];
 let nextId = 0;
 const insertPreferences = [];
 const readQueries = [];
+const projectMemberships = new Set();
 
 function parseFilter(query, key) {
   const match = new RegExp(`[?&]${key}=eq\.([^&]+)`).exec(query || "");
@@ -169,7 +192,12 @@ async function tableRequest(table, method, { query = "", body = null, prefer = "
     const id = parseFilter(query, "id");
     const lifecycleMatch = /[?&]lifecycle_status=in\.\(([^)]*)\)/.exec(query || "");
     const lifecycles = lifecycleMatch ? lifecycleMatch[1].split(",") : null;
-    return { status: 200, data: records.filter(row => (!owner || row.owner_id === owner) && (!id || row.id === id) && (!lifecycles || lifecycles.includes(row.lifecycle_status))).map(row => structuredClone(row)) };
+    return { status: 200, data: records.filter(row =>
+      (row.owner_id === user.id || projectMemberships.has(`${user.id}:${row.id}`)) &&
+      (!owner || row.owner_id === owner) &&
+      (!id || row.id === id) &&
+      (!lifecycles || lifecycles.includes(row.lifecycle_status))
+    ).map(row => structuredClone(row)) };
   }
   if (method === "POST") {
     insertPreferences.push(prefer);
@@ -206,7 +234,9 @@ async function tableRequest(table, method, { query = "", body = null, prefer = "
   if (method === "PATCH") {
     const id = parseFilter(query, "id");
     const owner = parseFilter(query, "owner_id");
-    const row = records.find(item => item.id === id && item.owner_id === owner);
+    const row = records.find(item => item.id === id &&
+      (item.owner_id === user.id || projectMemberships.has(`${user.id}:edit:${item.id}`)) &&
+      (!owner || item.owner_id === owner));
     if (!row) return { status: 200, data: [] };
     Object.assign(row, structuredClone(body));
     return { status: 200, data: [structuredClone(row)] };
@@ -310,6 +340,12 @@ for (const destination of ["Home", "Create", "Preview", "Design", "Connections",
   assert.ok(workspacePrimaryNav.includes(`label: "${destination}"`), `workspace navigation must render ${destination}`);
 }
 assert.match(appWizardSource, /href: `\$\{appPath\}\/relationships`/, "Connections navigation preserves the existing app route");
+assert.match(appWizardSource, /X-Feltus-Organization-Id/, "API requests carry active tenant context");
+assert.match(appWizardSource, /X-Feltus-Project-Id/, "app-scoped requests carry project context");
+assert.match(appWizardSource, /data-workspace-switcher/, "workspace navigation includes a project switcher");
+assert.match(appWizardSource, /\[401, 403\]\.includes\(response\.status\)/, "authentication and tenant boundary responses return to login");
+assert.match(productServerSource, /session\?\.user\?\.app_metadata\?\.organization_id/, "the session response reads the authenticated tenant claim");
+assert.match(productServerSource, /function publicAuthSession/, "the session API exposes only a safe tenant context projection");
 assert.match(appWizardCss, /body\.code-workspace-route \.workspace-layout\{[^}]*grid-template-columns:minmax\(0,1fr\)/, "the CODE workspace uses one full-width navigation/content column");
 assert.match(appWizardCss, /@media\(max-width:760px\)[\s\S]*body\.code-workspace-route \.primary-app-nav\{[^}]*position:fixed/, "mobile workspace navigation stays fixed at the bottom");
 assert.equal(resolveAppRoute("/").kind, "home");
@@ -384,7 +420,7 @@ const draftResponse = await dispatch("POST", "/api/apps", {
 assert.equal(draftResponse.status, 201);
 const draft = draftResponse.json().app;
 assert.equal(insertPreferences.at(-1), "return=minimal", "app creation avoids same-statement RLS row representation");
-assert.ok(readQueries.some(query => query.includes(`id=eq.${draft.id}`) && query.includes(`owner_id=eq.${user.id}`)), "created app is fetched through the owner-scoped read route");
+assert.ok(readQueries.some(query => query.includes(`id=eq.${draft.id}`) && !query.includes("owner_id=eq.")), "created app is fetched through the authenticated RLS-scoped read route");
 assert.equal(draft.setup_status, "draft");
 assert.equal(draft.setup_current_step, "basics");
 assert.deepEqual(draft.setup_completed_steps, []);
@@ -487,6 +523,21 @@ const ownerBefore = user;
 user = { id: "20000000-0000-4000-8000-000000000001" };
 const isolated = await dispatch("GET", `/api/apps/${draft.id}`);
 assert.equal(isolated.status, 404, "another owner cannot read the app");
+const memberId = user.id;
+const organizationId = "30000000-0000-4000-8000-000000000001";
+records[0].organization_id = organizationId;
+projectMemberships.add(`${memberId}:${draft.id}`);
+const memberApps = await dispatch("GET", "/api/apps");
+assert.equal(memberApps.status, 200);
+assert.equal(memberApps.json()[0].id, draft.id, "workspace members can list projects returned by existing RLS policies");
+assert.doesNotMatch(readQueries.at(-1), /owner_id=eq\./, "the accessible project list is not restricted to its creator");
+const memberProject = await dispatch("GET", `/api/apps/${draft.id}`);
+assert.equal(memberProject.status, 200, "workspace members can open projects authorized by RLS");
+assert.equal(memberProject.json().app.organization_id, organizationId);
+const memberSetupEdit = await dispatch("PATCH", `/api/apps/${draft.id}/setup`, { description: "Viewer changes are denied by RLS." });
+assert.equal(memberSetupEdit.status, 404, "read-only members do not gain app-edit access");
+projectMemberships.delete(`${memberId}:${draft.id}`);
+assert.equal((await dispatch("GET", `/api/apps/${draft.id}`)).status, 404, "removing membership removes project visibility");
 user = ownerBefore;
 
 const archive = await dispatch("POST", `/api/apps/${draft.id}/archive`);
@@ -626,6 +677,13 @@ const capabilityFixtures = [
     blueprint_id: "56000000-0000-4000-8000-000000000001", status: "failed", exit_code: 1,
     failure_code: "BUILD_COMMAND_FAILED", created_at: "2026-11-04T12:00:00Z",
     steps: [{ step_key: "build", status: "failed", exit_code: 1, error_code: "BUILD_COMMAND_FAILED", log_text: "[REDACTED] build output" }]
+  }, {
+    id: "55000000-0000-4000-8000-000000000002", source_branch: "main", commit_sha: "d".repeat(40),
+    blueprint_id: "56000000-0000-4000-8000-000000000002", status: "succeeded", created_at: "2026-11-05T12:00:00Z",
+    artifacts: [{
+      id: "59000000-0000-4000-8000-000000000002", build_id: "55000000-0000-4000-8000-000000000002",
+      verification_status: "passed", environment_eligibility: ["staging"]
+    }]
   }] }],
   [`/api/apps/${ids[0]}/environments`, { environments: [
     { kind: "development", status: "not_configured", health: "unknown" },
@@ -975,7 +1033,7 @@ try {
   );
   const deployHandlerSource = capabilitiesSource.match(/const deployArtifact = event\.target\.closest[\s\S]*?const promoteDeployment/)?.[0] || "";
   assert.match(deployHandlerSource, /if \(deployArtifact\.disabled\) return;/);
-  assert.equal((deployHandlerSource.match(/\/deployments`/g) || []).length, 1, "one click path performs one deployment submission");
+  assert.equal((deployHandlerSource.match(/\/deployments`/g) || []).length, 2, "environment and selected-build actions each submit one deployment request");
 
   const lifecycleSettingsSource = appWizardSource.match(/async function renderApplicationSettings\(app\) \{[\s\S]*?\n\}/)?.[0] || "";
   const lifecycleStatusSource = appWizardSource.match(/async function renderApplicationDeletionStatus\(appId\) \{[\s\S]*?\n\}/)?.[0] || "";
@@ -1034,6 +1092,8 @@ try {
   assert.match(buildsPanel, /Exit code: 1/);
   assert.match(buildsPanel, /BUILD_COMMAND_FAILED/);
   assert.match(buildsPanel, /\[REDACTED\] build output/);
+  assert.match(buildsPanel, /data-deploy-build="55000000-0000-4000-8000-000000000002"/);
+  assert.match(buildsPanel, /data-deploy-artifact="59000000-0000-4000-8000-000000000002"/);
   const activityPanel = await renderCapabilityPanel(capabilityApp, "activity", "workspace");
   assert.match(activityPanel, /Blueprint saved/);
   assert.match(activityPanel, /Technical trace/);

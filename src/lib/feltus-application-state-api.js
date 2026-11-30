@@ -11,7 +11,7 @@ import {
   normalizeInfrastructureConfiguration,
   resolveInfrastructureContract
 } from "./feltus-infrastructure-contract.js";
-import { observePublicHttpEndpoint } from "./feltus-safe-endpoint-observer.js";
+import { observePublicHttpEndpoint, validatePublicFqdn } from "./feltus-safe-endpoint-observer.js";
 import {
   APPLICATION_STATE_CONTRACT,
   applicationStateHash,
@@ -36,6 +36,78 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const ENVIRONMENTS = ["development", "preview", "staging", "production"];
 const MAX_EVENT_LIMIT = 100;
 const BUILD_WORKER_MAX_AGE_MS = 90_000;
+
+const domainSyncQueue = new Map();
+
+export function normalizeDomainSyncName(domainName) {
+  return String(domainName || "").trim().toLowerCase().replace(/\.$/, "");
+}
+
+export function domainSyncQueueKey(applicationId, domainName) {
+  return `${String(applicationId || "").trim()}\u0000${normalizeDomainSyncName(domainName)}`;
+}
+
+export function enqueueDomainSyncJob({ applicationId, domainName, desiredState, payload = null }) {
+  const appId = String(applicationId || "").trim();
+  const normalizedDomain = normalizeDomainSyncName(domainName);
+  if (!UUID.test(appId) || !normalizedDomain) {
+    throw new TypeError("Domain synchronization requires application_id and a valid domain_name.");
+  }
+
+  const key = domainSyncQueueKey(appId, normalizedDomain);
+  const normalizedState = desiredState === "removed" ? "removed" : "attached";
+
+  if (normalizedState === "removed") {
+    for (const queuedKey of domainSyncQueue.keys()) {
+      if (queuedKey === key) domainSyncQueue.delete(queuedKey);
+    }
+  }
+
+  domainSyncQueue.set(key, {
+    key,
+    application_id: appId,
+    domain_name: normalizedDomain,
+    desired_state: normalizedState,
+    payload: payload && typeof payload === "object" ? { ...payload } : null,
+    updated_at: new Date().toISOString()
+  });
+  return domainSyncQueue.get(key);
+}
+
+export function removePendingDomainSyncJobs(applicationId, domainName) {
+  return domainSyncQueue.delete(domainSyncQueueKey(applicationId, domainName));
+}
+
+export function pendingDomainSyncJobs(applicationId = null) {
+  const appId = applicationId ? String(applicationId).trim() : null;
+  return [...domainSyncQueue.values()].filter(job =>
+    !appId || job.application_id === appId
+  );
+}
+
+export async function processPendingDomainSyncJobs({ applicationId = null, domainName = null, executor } = {}) {
+  if (typeof executor !== "function") {
+    throw new TypeError("Domain synchronization processing requires an executor.");
+  }
+
+  const appId = applicationId ? String(applicationId).trim() : null;
+  const normalizedDomain = domainName ? normalizeDomainSyncName(domainName) : null;
+  const jobs = [...domainSyncQueue.values()].filter(job =>
+    (!appId || job.application_id === appId) &&
+    (!normalizedDomain || job.domain_name === normalizedDomain)
+  );
+  const processed = [];
+
+  for (const job of jobs) {
+    await executor(job);
+    if (domainSyncQueue.get(job.key) === job) {
+      domainSyncQueue.delete(job.key);
+    }
+    processed.push(job);
+  }
+
+  return processed;
+}
 
 function firstRow(result) {
   return Array.isArray(result?.data) ? result.data[0] || null : result?.data || null;
@@ -655,7 +727,7 @@ export function resolveApplicationLineage({
   };
 }
 
-export function createApplicationStateHandler({ tableRequest, serviceRequest, readBody, getUser, authorizeApp = null, validateReconciliation = null, recordReconciliation = null, findReconciliationRun = null, reconciliationContext = null, releaseReadiness = null, loadSourceEvidence = null, loadCodeWorkspaceSource = null, verifyRemoteSource = null, prepareGeneratedAppAuth = null, generatedAppAuthReady = null, observeEndpoint = observePublicHttpEndpoint }) {
+export function createApplicationStateHandler({ tableRequest, serviceRequest, readBody, getUser, authorizeApp = null, validateReconciliation = null, recordReconciliation = null, findReconciliationRun = null, reconciliationContext = null, releaseReadiness = null, loadSourceEvidence = null, loadCodeWorkspaceSource = null, verifyRemoteSource = null, prepareGeneratedAppAuth = null, generatedAppAuthReady = null, observeEndpoint = observePublicHttpEndpoint, validateDomain = validatePublicFqdn }) {
   if (typeof tableRequest !== "function" || typeof serviceRequest !== "function" || typeof readBody !== "function" || typeof getUser !== "function") {
     throw new TypeError("Application state API requires tableRequest, serviceRequest, readBody, and getUser.");
   }
@@ -1058,7 +1130,7 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
   }
 
   return async function handleApplicationStateApi(req, res, url) {
-    const match = /^\/api\/apps\/([0-9a-f-]{36})\/(state|lineage|infrastructure|infrastructure-registrations|services|blueprints|environments|events|builds|deployments)(?:\/([0-9a-f-]{36}|target|promote|reconciliation|check))?(?:\/(export|cancel|rollback|accept|restore|evaluate))?$/i.exec(url.pathname);
+    const match = /^\/api\/apps\/([0-9a-f-]{36})\/(state|lineage|infrastructure|infrastructure-registrations|services|blueprints|environments|domains|events|builds|deployments)(?:\/([0-9a-f-]{36}|target|promote|reconciliation|check))?(?:\/(export|cancel|rollback|accept|restore|evaluate))?$/i.exec(url.pathname);
     if (!match) return false;
     const [, appId, resource, record, action] = match;
     const recordId = UUID.test(record || "") ? record : null;
@@ -1090,6 +1162,7 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
           if (resource === "infrastructure") requiredCapability = "canEditCode";
           if (resource === "services") requiredCapability = "canEditCode";
           if (resource === "infrastructure-registrations") requiredCapability = "canEditCode";
+          if (resource === "domains") requiredCapability = "canDeployTesting";
           if (resource === "deployments") {
             requiredCapability = body.environment === "production" || ["promote", "rollback"].includes(record)
               ? "canPublishProduction"
@@ -1756,10 +1829,233 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
         res.end(yaml);
         return true;
       }
+      if (resource === "domains" && method === "GET" && !record) {
+        const [domainsResult, environmentsResult] = await Promise.all([
+          query("feltus_deployment_domains", tableRequest, {
+            select: "id,environment_id,domain_name,tls_status,verified_at,created_at",
+            app_id: appFilter,
+            order: "created_at.desc",
+            limit: "100"
+          }),
+          query("feltus_environments", tableRequest, {
+            select: "id,kind",
+            app_id: appFilter,
+            limit: "20"
+          })
+        ]);
+        const domains = firstSuccessful(domainsResult, "Application domains");
+        const environments = firstSuccessful(environmentsResult, "Application environments");
+        response(res, 200, {
+          domains: domains.map(domain => ({
+            ...domain,
+            environment: environments.find(item => item.id === domain.environment_id)?.kind || null
+          }))
+        });
+        return true;
+      }
+      if (resource === "domains" && ((method === "POST" && !record) || (method === "DELETE" && recordId))) {
+        if (app.owner_id !== user.id) throw fail(403, "Only the application owner can manage domains.", "OWNER_APPROVAL_REQUIRED");
+        const inputs = await loadInputs(app);
+        let environmentKind;
+        let environment;
+        let existingDomain = null;
+        if (method === "POST") {
+          environmentKind = String(body.environment || "");
+          environment = inputs.environments.find(item => item.kind === environmentKind);
+          if (!ENVIRONMENTS.includes(environmentKind) || !environment) {
+            throw fail(400, "Choose a valid application environment.");
+          }
+        } else {
+          const existingResult = await query("feltus_deployment_domains", tableRequest, {
+            select: "id,environment_id,domain_name,tls_status",
+            id: `eq.${recordId}`,
+            app_id: appFilter,
+            limit: "1"
+          });
+          existingDomain = firstSuccessful(existingResult, "Application domain")[0];
+          if (!existingDomain) throw fail(404, "Domain not found for this application.");
+          environment = inputs.environments.find(item => item.id === existingDomain.environment_id);
+          environmentKind = environment?.kind;
+          if (!environment || !ENVIRONMENTS.includes(environmentKind)) {
+            throw fail(409, "The domain is not attached to an available application environment.");
+          }
+        }
+
+        const queueDomainSync = async ({ desiredState = "attached", domainName, domainId = null } = {}) => {
+          const target = inputs.targets.find(item =>
+            item.environment_id === environment.id && item.provider_key === "coolify" && item.active
+          );
+          const queuedJob = enqueueDomainSyncJob({
+            applicationId: appId,
+            domainName,
+            desiredState,
+            payload: {
+              environment_id: environment.id,
+              environment_kind: environmentKind,
+              domain_id: domainId
+            }
+          });
+          const worker = await deploymentWorkerAvailability(tableRequest);
+          const productionEnabled = process.env.FELTUS_PRODUCTION_DEPLOYMENTS_ENABLED === "true" &&
+            process.env.FELTUS_COOLIFY_PRODUCTION_ENABLED === "true";
+          const providerAllowed = worker.allowedEnvironments.includes(environmentKind) &&
+            (environmentKind !== "production" ||
+              process.env.FELTUS_COOLIFY_ALLOWED_ENVIRONMENTS?.split(",").map(value => value.trim()).includes("production") === true);
+          if (!target || !worker.ready || !providerAllowed ||
+              (environmentKind === "production" && !productionEnabled)) {
+            return {
+              status: "pending",
+              reason: "coolify_target_or_worker_unavailable",
+              queue_key: queuedJob.key,
+              desired_state: queuedJob.desired_state
+            };
+          }
+          const artifact = inputs.artifacts.find(item =>
+            item.verification_status === "passed" &&
+            Array.isArray(item.environment_eligibility) &&
+            item.environment_eligibility.includes(environmentKind) &&
+            inputs.builds.some(build => build.id === item.build_id && build.status === "succeeded")
+          );
+          if (!artifact) {
+            return {
+              status: "pending",
+              reason: "verified_build_unavailable",
+              queue_key: queuedJob.key,
+              desired_state: queuedJob.desired_state
+            };
+          }
+          const idempotencyKey =
+            `domain-sync:${appId}:${queuedJob.domain_name}:${queuedJob.desired_state}`;
+          const processed = await processPendingDomainSyncJobs({
+            applicationId: appId,
+            domainName,
+            executor: async job => {
+              if (job.key !== queuedJob.key) return;
+              const result = await serviceRequest("/rest/v1/rpc/feltus_request_artifact_deployment", {
+                method: "POST",
+                body: {
+                  p_app_id: appId,
+                  p_environment_kind: environmentKind,
+                  p_artifact_id: artifact.id,
+                  p_actor_id: user.id,
+                  p_idempotency_key: idempotencyKey,
+                  p_production_enabled: productionEnabled
+                }
+              });
+              const deployment = firstRow(result);
+              if (result.status < 200 || result.status >= 300 || !deployment?.id) {
+                throw fail(result.status >= 400 && result.status < 500 ? result.status : 502,
+                  "The domain was saved, but its Coolify sync could not be queued.", "DOMAIN_SYNC_QUEUE_FAILED");
+              }
+              job.deployment_id = deployment.id;
+            }
+          });
+          const executedJob = processed.find(job => job.key === queuedJob.key);
+          return executedJob
+            ? {
+                status: "queued",
+                deployment_id: executedJob.deployment_id,
+                queue_key: queuedJob.key,
+                desired_state: queuedJob.desired_state
+              }
+            : {
+                status: "pending",
+                reason: "coolify_target_or_worker_unavailable",
+                queue_key: queuedJob.key,
+                desired_state: queuedJob.desired_state
+              };
+        };
+
+        if (method === "POST") {
+          if (!UUID.test(String(app.organization_id || ""))) {
+            throw fail(409, "The application is missing its organization scope.", "APPLICATION_ORGANIZATION_REQUIRED");
+          }
+          let domainName;
+          try {
+            domainName = await validateDomain(body.domain_name);
+          } catch (error) {
+            throw fail(error.status || 400, error.message || "Enter a valid public domain name.",
+              error.code || "DOMAIN_NAME_INVALID");
+          }
+          const existingResult = await query("feltus_deployment_domains", tableRequest, {
+            select: "id,environment_id,domain_name,tls_status",
+            app_id: appFilter,
+            domain_name: `eq.${domainName}`,
+            limit: "1"
+          });
+          const existing = firstSuccessful(existingResult, "Application domain")[0];
+          if (existing && (existing.tls_status !== "disabled" || existing.environment_id !== environment.id)) {
+            throw fail(409, "This domain is already connected to an application environment.", "DOMAIN_ALREADY_CONNECTED");
+          }
+          const result = existing
+            ? await serviceRequest(
+              `/rest/v1/feltus_deployment_domains?id=eq.${encodeURIComponent(existing.id)}&app_id=eq.${encodeURIComponent(appId)}`,
+              {
+                method: "PATCH",
+                prefer: "return=representation",
+                body: { tls_status: "pending", verified_at: null, updated_at: new Date().toISOString() }
+              }
+            )
+            : await serviceRequest("/rest/v1/feltus_deployment_domains", {
+              method: "POST",
+              prefer: "return=representation",
+              body: {
+                organization_id: app.organization_id,
+                app_id: appId,
+                environment_id: environment.id,
+                domain_name: domainName,
+                tls_status: "pending",
+                created_by: user.id
+              }
+            });
+          const domain = firstRow(result);
+          if (result.status < 200 || result.status >= 300 || !domain?.id) {
+            throw fail(result.status >= 400 && result.status < 500 ? result.status : 502,
+              "The domain could not be saved.");
+          }
+          response(res, 201, {
+            domain,
+            sync: await queueDomainSync({ desiredState: "attached", domainName, domainId: domain.id })
+          });
+          return true;
+        }
+
+        const result = await serviceRequest(
+          `/rest/v1/feltus_deployment_domains?id=eq.${encodeURIComponent(existingDomain.id)}&app_id=eq.${encodeURIComponent(appId)}`,
+          {
+            method: "PATCH",
+            prefer: "return=representation",
+            body: { tls_status: "disabled", verified_at: null, updated_at: new Date().toISOString() }
+          }
+        );
+        const domain = firstRow(result);
+        if (result.status < 200 || result.status >= 300 || !domain?.id) {
+          throw fail(result.status >= 400 && result.status < 500 ? result.status : 502,
+            "The domain could not be removed.");
+        }
+        response(res, 200, {
+          domain,
+          sync: await queueDomainSync({
+            desiredState: "removed",
+            domainName: existingDomain.domain_name,
+            domainId: existingDomain.id
+          })
+        });
+        return true;
+      }
       if (resource === "environments" && method === "GET") {
         const inputs = await loadInputs(app);
         const states = makeState(app, inputs, inputs.blueprints[0] || null);
-        const deploymentWorker = await deploymentWorkerAvailability(tableRequest);
+        const [deploymentWorker, domainsResult] = await Promise.all([
+          deploymentWorkerAvailability(tableRequest),
+          query("feltus_deployment_domains", tableRequest, {
+            select: "id,environment_id,domain_name,tls_status,verified_at",
+            app_id: appFilter,
+            order: "created_at.desc",
+            limit: "100"
+          })
+        ]);
+        const domains = firstSuccessful(domainsResult, "Application domains");
         const environments = states.state.desired_state.environments.map(environment => {
           const deployments = inputs.deployments.filter(item => item.environment === environment.kind);
           const current = deployments[0] || null;
@@ -1771,11 +2067,21 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
             current_artifact: artifact ? { id: artifact.id, digest: artifact.artifact_digest, status: artifact.verification_status } : null,
             available_artifact: (() => {
               const item = inputs.artifacts.find(candidate => candidate.verification_status === "passed" &&
-                Array.isArray(candidate.environment_eligibility) && candidate.environment_eligibility.includes(environment.kind));
+                Array.isArray(candidate.environment_eligibility) && candidate.environment_eligibility.includes(environment.kind) &&
+                inputs.builds.some(build => build.id === candidate.build_id && build.status === "succeeded"));
               return item ? { id: item.id, digest: item.artifact_digest, image: item.registry_image, blueprint_id: item.blueprint_id } : null;
             })(),
             health: observation?.health || "unknown",
             deployment: current ? { id: current.id, status: current.status, provider: current.provider, updated_at: current.completed_at || current.started_at || current.created_at } : null,
+            domains: domains.filter(domain =>
+              domain.environment_id === inputs.environments.find(item => item.kind === environment.kind)?.id &&
+              domain.tls_status !== "disabled"
+            ).map(domain => ({
+              id: domain.id,
+              domain_name: domain.domain_name,
+              tls_status: domain.tls_status,
+              verified_at: domain.verified_at
+            })),
             can_configure_target: Boolean(deploymentWorker.ready && deploymentWorker.allowedEnvironments.includes(environment.kind) &&
               (environment.kind !== "production" || (process.env.FELTUS_PRODUCTION_DEPLOYMENTS_ENABLED === "true" && process.env.FELTUS_COOLIFY_PRODUCTION_ENABLED === "true"))),
             can_deploy: Boolean(deploymentWorker.ready && deploymentWorker.allowedEnvironments.includes(environment.kind) &&
@@ -1830,9 +2136,20 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
           order: "created_at.asc",
           limit: "500"
         });
-        const steps = firstSuccessful(stepsResult, "Build steps");
+        const [steps, artifacts] = [
+          firstSuccessful(stepsResult, "Build steps"),
+          firstSuccessful(await query("feltus_artifacts", tableRequest, {
+            select: "id,build_id,blueprint_id,artifact_digest,verification_status,environment_eligibility,verified_at",
+            app_id: appFilter,
+            build_id: "in.(" + buildIds.join(",") + ")",
+            order: "created_at.desc",
+            limit: "100"
+          }), "Build artifacts")
+        ];
         response(res, 200, { builds: builds.map(build => ({
-          ...build, steps: steps.filter(step => step.build_id === build.id)
+          ...build,
+          steps: steps.filter(step => step.build_id === build.id),
+          artifacts: artifacts.filter(artifact => artifact.build_id === build.id)
         })) });
         return true;
       }
@@ -1954,6 +2271,7 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
       if (resource === "deployments" && method === "POST" && !record) {
         const environment = String(body.environment || "");
         const artifactId = String(body.artifact_id || "");
+        const requestedBuildId = String(body.build_id || "");
         const idempotencyKey = String(body.idempotency_key || crypto.randomUUID());
         const productionEnabled = process.env.FELTUS_PRODUCTION_DEPLOYMENTS_ENABLED === "true" &&
           process.env.FELTUS_COOLIFY_PRODUCTION_ENABLED === "true";
@@ -1961,7 +2279,8 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
         const allowed = environment === "production"
           ? String(process.env.FELTUS_COOLIFY_ALLOWED_ENVIRONMENTS || "").split(",").map(value => value.trim().toLowerCase())
           : deploymentWorker.allowedEnvironments;
-        if (!ENVIRONMENTS.includes(environment) || !UUID.test(artifactId) || idempotencyKey.length > 200) {
+        if (!ENVIRONMENTS.includes(environment) || !UUID.test(artifactId) ||
+            (requestedBuildId && !UUID.test(requestedBuildId)) || idempotencyKey.length > 200) {
           throw fail(400, "Choose a valid environment and verified artifact.");
         }
         if ((environment === "production" && (!process.env.FELTUS_COOLIFY_URL || !process.env.FELTUS_COOLIFY_API_TOKEN)) ||
@@ -1971,20 +2290,32 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
         if (environment === "preview") throw fail(409, "Temporary Preview deployment is not enabled until isolated preview provisioning is configured.");
         if (environment === "production" && !productionEnabled) throw fail(403, "Production deployment is disabled.");
         const inputs = await loadInputs(app);
+        const artifact = inputs.artifacts.find(item => item.id === artifactId);
+        const build = artifact && inputs.builds.find(item => item.id === artifact.build_id);
+        if (!artifact || artifact.verification_status !== "passed" ||
+            !build || build.status !== "succeeded" || build.blueprint_id !== artifact.blueprint_id ||
+            (requestedBuildId && (requestedBuildId !== build.id || requestedBuildId !== artifact.build_id)) ||
+            !Array.isArray(artifact.environment_eligibility) ||
+            !artifact.environment_eligibility.includes(environment)) {
+          throw fail(409, "Choose a succeeded build with a verified artifact eligible for this environment.", "VERIFIED_BUILD_REQUIRED");
+        }
         requireManagedMutation(await resolveAppInfrastructure(app, inputs), ["runtime_hosting", "deployment_execution"]);
         let remoteVerification = { status: "NOT_CONNECTED" };
         if (typeof releaseReadiness === "function") {
-          const artifact = inputs.artifacts.find(item => item.id === artifactId);
-          const blueprint = artifact && inputs.blueprints.find(item => item.id === artifact.blueprint_id);
+          const blueprint = inputs.blueprints.find(item => item.id === artifact.blueprint_id);
           if (!artifact || !blueprint) throw fail(404, "The selected artifact Blueprint is unavailable for this application.");
-          const sourceCommit = blueprint.state?.desired_state?.code?.commit || blueprint.source_commit;
-          remoteVerification = await checkRemoteSource({
-            app,
-            repositoryId: blueprint.state?.desired_state?.code?.repository_id || null,
-            branch: blueprint.state?.desired_state?.code?.branch || null,
-            expectedCommit: sourceCommit
-          });
-          requireVerifiedRemote(remoteVerification);
+          const sourceCommit = build.commit_sha || blueprint.state?.desired_state?.code?.commit || blueprint.source_commit;
+          if (requestedBuildId) {
+            remoteVerification = { status: "IMMUTABLE_BUILD", commit: sourceCommit };
+          } else {
+            remoteVerification = await checkRemoteSource({
+              app,
+              repositoryId: blueprint.state?.desired_state?.code?.repository_id || null,
+              branch: blueprint.state?.desired_state?.code?.branch || null,
+              expectedCommit: sourceCommit
+            });
+            requireVerifiedRemote(remoteVerification);
+          }
           const gate = await releaseReadiness({ appId, sourceCommit, blueprint, actorId: user.id });
           if (!gate?.ready_for_release) throw fail(409, gate?.reason || "Required productionization checks must pass before deployment readiness is granted.", gate?.code || "RELEASE_READINESS_REQUIRED");
         }

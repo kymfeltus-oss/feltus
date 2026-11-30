@@ -12,6 +12,7 @@ import {
   nextSetupRoute,
   previousSetupRoute,
   resolveAppRoute,
+  resolveOpenAppUrl,
   resumeSetupPath
 } from "./feltus-app-wizard-shared.js";
 export {
@@ -25,6 +26,7 @@ export {
   nextSetupRoute,
   previousSetupRoute,
   resolveAppRoute,
+  resolveOpenAppUrl,
   resumeSetupPath
 } from "./feltus-app-wizard-shared.js";
 
@@ -132,9 +134,10 @@ export function createAppWizardHandler({ tableRequest, readBody, getUser, rpcReq
     throw new TypeError("App wizard handler requires tableRequest, readBody, and getUser.");
   }
 
-  async function loadApp(id, ownerId) {
+  async function loadApp(id) {
+    // The authenticated PostgREST JWT and existing RLS policies enforce membership scope.
     const result = await tableRequest("feltus_applications", "GET", {
-      query: `?select=${APP_SELECT}&id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(ownerId)}&limit=1`
+      query: `?select=${APP_SELECT}&id=eq.${encodeURIComponent(id)}&limit=1`
     });
     if (result.status < 200 || result.status >= 300) return { error: responseForDatabaseError(result, "App could not be loaded.") };
     const app = firstRow(result);
@@ -176,8 +179,9 @@ export function createAppWizardHandler({ tableRequest, readBody, getUser, rpcReq
       }
 
       if (collectionRoute && method === "GET") {
+        // RLS returns only projects visible to this authenticated user.
         const result = await tableRequest("feltus_applications", "GET", {
-          query: `?select=${APP_SELECT}&owner_id=eq.${encodeURIComponent(ownerId)}&order=setup_updated_at.desc,created_at.desc`
+          query: `?select=${APP_SELECT}&order=setup_updated_at.desc,created_at.desc`
         });
         if (result.status < 200 || result.status >= 300) {
           const failure = responseForDatabaseError(result, "Apps could not be loaded.");
@@ -249,7 +253,7 @@ export function createAppWizardHandler({ tableRequest, readBody, getUser, rpcReq
           const failure = responseForDatabaseError(result, "The app draft could not be saved.");
           respond(res, failure.status, failure.body);
         } else {
-          const saved = await loadApp(appId, ownerId);
+          const saved = await loadApp(appId);
           if (saved.error) respond(res, saved.error.status, saved.error.body);
           else if (!saved.app) respond(res, 502, { error: "The app was created, but its details could not be loaded." });
           else respond(res, 201, { app: saved.app });
@@ -317,7 +321,7 @@ export function createAppWizardHandler({ tableRequest, readBody, getUser, rpcReq
         return true;
       }
       if (method === "GET" && (action === "" || action === "setup")) {
-        const result = await loadApp(appId, ownerId);
+        const result = await loadApp(appId);
         if (result.error) respond(res, result.error.status, result.error.body);
         else if (!result.app) respond(res, 404, { error: "App not found." });
         else if (!applicationLifecycleIsAccessible(result.app)) respond(res, 404, { error: "App not found." });
@@ -327,7 +331,7 @@ export function createAppWizardHandler({ tableRequest, readBody, getUser, rpcReq
 
       if (method === "PATCH" && action === "setup") {
         const body = await readBody(req, 32768);
-        const loaded = await loadApp(appId, ownerId);
+        const loaded = await loadApp(appId);
         if (loaded.error) {
           respond(res, loaded.error.status, loaded.error.body);
           return true;
@@ -392,7 +396,7 @@ export function createAppWizardHandler({ tableRequest, readBody, getUser, rpcReq
         }
 
         const result = await tableRequest("feltus_applications", "PATCH", {
-          query: `?id=eq.${encodeURIComponent(appId)}&owner_id=eq.${encodeURIComponent(ownerId)}&select=${APP_SELECT}`,
+          query: `?id=eq.${encodeURIComponent(appId)}&select=${APP_SELECT}`,
           body: { ...patch, setup_updated_at: new Date().toISOString() }
         });
         if (result.status < 200 || result.status >= 300) {
@@ -407,7 +411,7 @@ export function createAppWizardHandler({ tableRequest, readBody, getUser, rpcReq
       }
 
       if (method === "POST" && action === "archive") {
-        const loaded = await loadApp(appId, ownerId);
+        const loaded = await loadApp(appId);
         if (loaded.error) {
           respond(res, loaded.error.status, loaded.error.body);
           return true;
@@ -425,7 +429,7 @@ export function createAppWizardHandler({ tableRequest, readBody, getUser, rpcReq
           const failure = responseForDatabaseError(result, "The app could not be archived.");
           respond(res, failure.status, failure.body);
         } else {
-          const loaded = await loadApp(appId, ownerId);
+          const loaded = await loadApp(appId);
           if (loaded.error) respond(res, loaded.error.status, loaded.error.body);
           else if (!loaded.app) respond(res, 404, { error: "App not found." });
           else respond(res, 200, { app: loaded.app, lifecycle: result.data || {} });
@@ -443,7 +447,7 @@ export function createAppWizardHandler({ tableRequest, readBody, getUser, rpcReq
           const failure = responseForDatabaseError(result, "The app could not be restored.");
           respond(res, failure.status, failure.body);
         } else {
-          const loaded = await loadApp(appId, ownerId);
+          const loaded = await loadApp(appId);
           if (loaded.error) respond(res, loaded.error.status, loaded.error.body);
           else if (!loaded.app) respond(res, 404, { error: "App not found." });
           else respond(res, 200, { app: loaded.app, lifecycle: result.data || {} });

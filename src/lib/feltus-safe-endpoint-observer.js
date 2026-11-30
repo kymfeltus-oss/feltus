@@ -1,45 +1,91 @@
 import dns from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
-import { isIP } from "node:net";
+import { BlockList, isIP } from "node:net";
 import { normalizeInfrastructureEndpoint } from "./feltus-infrastructure-contract.js";
 
 const DNS_TIMEOUT_MS = 1500;
 const REQUEST_TIMEOUT_MS = 3000;
-const BLOCKED_IPV4_RANGES = Object.freeze([
-  ["0.0.0.0", 8],
-  ["10.0.0.0", 8],
-  ["100.64.0.0", 10],
-  ["127.0.0.0", 8],
-  ["169.254.0.0", 16],
-  ["172.16.0.0", 12],
-  ["192.0.0.0", 24],
-  ["192.0.2.0", 24],
-  ["192.88.99.0", 24],
-  ["192.168.0.0", 16],
-  ["198.18.0.0", 15],
-  ["198.51.100.0", 24],
-  ["203.0.113.0", 24],
-  ["224.0.0.0", 4],
-  ["240.0.0.0", 4]
+const BLOCKED_NETWORKS = new BlockList();
+for (const [subnet, prefix, type] of [
+  ["0.0.0.0", 8, "ipv4"], ["10.0.0.0", 8, "ipv4"], ["100.64.0.0", 10, "ipv4"],
+  ["127.0.0.0", 8, "ipv4"], ["169.254.0.0", 16, "ipv4"], ["172.16.0.0", 12, "ipv4"],
+  ["192.0.0.0", 24, "ipv4"], ["192.0.2.0", 24, "ipv4"], ["192.88.99.0", 24, "ipv4"],
+  ["192.168.0.0", 16, "ipv4"], ["198.18.0.0", 15, "ipv4"], ["198.51.100.0", 24, "ipv4"],
+  ["203.0.113.0", 24, "ipv4"], ["224.0.0.0", 4, "ipv4"], ["240.0.0.0", 4, "ipv4"],
+  ["::", 128, "ipv6"], ["::1", 128, "ipv6"],
+  ["64:ff9b::", 96, "ipv6"], ["64:ff9b:1::", 48, "ipv6"], ["100::", 64, "ipv6"],
+  ["2001::", 23, "ipv6"], ["2001:db8::", 32, "ipv6"],
+  ["2002::", 16, "ipv6"], ["fc00::", 7, "ipv6"], ["fe80::", 10, "ipv6"], ["ff00::", 8, "ipv6"]
+]) BLOCKED_NETWORKS.addSubnet(subnet, prefix, type);
+const RESERVED_DOMAIN_SUFFIXES = Object.freeze([
+  ".localhost", ".local", ".internal", ".lan", ".test", ".invalid", ".example",
+  ".home.arpa", ".onion", ".arpa"
 ]);
 
-function ipv4Number(address) {
-  const octets = address.split(".").map(Number);
-  if (octets.length !== 4 || octets.some(value => !Number.isInteger(value) || value < 0 || value > 255)) {
-    return null;
+export function isPublicAddress(address, family = isIP(address)) {
+  if (family === 6) {
+    const mappedAddress = ipv4MappedAddress(address);
+    if (mappedAddress) return isPublicAddress(mappedAddress, 4);
   }
-  return octets.reduce((value, octet) => (value << 8n) | BigInt(octet), 0n);
+  const type = family === 4 ? "ipv4" : family === 6 ? "ipv6" : null;
+  return Boolean(type && isIP(address) === family && !BLOCKED_NETWORKS.check(address, type));
 }
 
-function isPublicIPv4(address) {
-  if (isIP(address) !== 4) return false;
-  const value = ipv4Number(address);
-  return value !== null && !BLOCKED_IPV4_RANGES.some(([base, prefix]) => {
-    const baseValue = ipv4Number(base);
-    const shift = BigInt(32 - prefix);
-    return (value >> shift) === (baseValue >> shift);
-  });
+function ipv4MappedAddress(address) {
+  const [leftPart, rightPart = ""] = String(address).toLowerCase().split("::");
+  const left = leftPart ? leftPart.split(":") : [];
+  let right = rightPart ? rightPart.split(":") : [];
+  if (right.some(part => part.includes("."))) {
+    const octets = right.pop().split(".").map(Number);
+    if (octets.length !== 4 || octets.some(value => !Number.isInteger(value) || value < 0 || value > 255)) return null;
+    right.push(((octets[0] << 8) | octets[1]).toString(16), ((octets[2] << 8) | octets[3]).toString(16));
+  }
+  const missing = 8 - left.length - right.length;
+  if (missing < 0) return null;
+  const parts = [...left, ...Array(missing).fill("0"), ...right].map(part => Number.parseInt(part || "0", 16));
+  if (parts.length !== 8 || parts.slice(0, 5).some(part => part !== 0) || parts[5] !== 0xffff) return null;
+  return `${parts[6] >> 8}.${parts[6] & 255}.${parts[7] >> 8}.${parts[7] & 255}`;
+}
+
+export function isPublicIPv4(address) {
+  return isPublicAddress(address, 4);
+}
+
+function domainError(message, status = 400, code = "DOMAIN_NAME_INVALID") {
+  return Object.assign(new Error(message), { status, code });
+}
+
+export function normalizePublicFqdn(value) {
+  if (typeof value !== "string" || value.length > 253 || /[\u0000-\u0020\u007f/:?#@\\]/.test(value)) {
+    throw domainError("Enter a public domain name without a protocol, path, or credentials.");
+  }
+  const hostname = value.trim().toLowerCase();
+  const labels = hostname.split(".");
+  if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(hostname) ||
+      labels.at(-1)?.length < 2 || /^\d+$/.test(labels.at(-1) || "") || isIP(hostname)) {
+    throw domainError("Enter a valid public fully qualified domain name.");
+  }
+  if (RESERVED_DOMAIN_SUFFIXES.some(suffix => hostname === suffix.slice(1) || hostname.endsWith(suffix)) ||
+      ["example.com", "example.net", "example.org"].some(domain => hostname === domain || hostname.endsWith(`.${domain}`))) {
+    throw domainError("Local, private, and reserved domain names cannot be connected.");
+  }
+  return hostname;
+}
+
+export async function validatePublicFqdn(value, { lookup = dns.lookup } = {}) {
+  const hostname = normalizePublicFqdn(value);
+  let addresses;
+  try {
+    addresses = await withTimeout(lookup(hostname, { all: true, verbatim: true }), DNS_TIMEOUT_MS);
+  } catch (error) {
+    if (["ENOTFOUND", "ENODATA"].includes(error?.code)) return hostname;
+    throw domainError("The domain DNS could not be checked. Try again shortly.", 503, "DOMAIN_DNS_UNAVAILABLE");
+  }
+  if (Array.isArray(addresses) && addresses.some(record => !isPublicAddress(record.address, record.family))) {
+    throw domainError("Domains resolving to private, loopback, or reserved addresses cannot be connected.");
+  }
+  return hostname;
 }
 
 function result(status, failureCode = null, httpStatus = null) {
@@ -123,7 +169,7 @@ export async function observePublicHttpEndpoint(value, { lookup = dns.lookup } =
   const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   const family = isIP(hostname);
   if (family === 6 || hostname === "localhost" ||
-      [".localhost", ".local", ".internal", ".lan", ".test", ".invalid", ".example"].some(suffix => hostname.endsWith(suffix))) {
+      RESERVED_DOMAIN_SUFFIXES.some(suffix => hostname.endsWith(suffix))) {
     return result("NOT_CHECKED", "ENDPOINT_NOT_PUBLIC");
   }
 
@@ -145,5 +191,3 @@ export async function observePublicHttpEndpoint(value, { lookup = dns.lookup } =
   }
   return requestPinnedEndpoint(url, addresses[0].address);
 }
-
-export { isPublicIPv4 };

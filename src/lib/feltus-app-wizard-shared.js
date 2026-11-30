@@ -106,6 +106,23 @@ export function isAppShellRoute(pathname) {
   return resolveAppRoute(pathname).kind !== "not-found";
 }
 
+export function resolveOpenAppUrl(app, environments) {
+  if (!app || ["draft", "configuring"].includes(app.setup_status)) return null;
+  const priority = { production: 0, staging: 1, development: 2, preview: 3 };
+  const candidates = (Array.isArray(environments) ? environments : [])
+    .filter(environment => String(environment.health || "").toLowerCase() === "healthy" && environment.deployment)
+    .sort((left, right) => (priority[left.kind] ?? 4) - (priority[right.kind] ?? 4));
+  for (const environment of candidates) {
+    const domain = (Array.isArray(environment.domains) ? environment.domains : []).find(item =>
+      item.tls_status === "active" && Number.isFinite(Date.parse(item.verified_at || "")) &&
+      typeof item.domain_name === "string" &&
+      /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(item.domain_name)
+    );
+    if (domain) return `https://${domain.domain_name.toLowerCase()}/`;
+  }
+  return null;
+}
+
 export function nextSetupRoute(appId, step) {
   const index = SETUP_STEPS.indexOf(step);
   if (index < 0 || index >= SETUP_STEPS.length - 1) return null;
