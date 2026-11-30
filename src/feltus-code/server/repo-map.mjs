@@ -133,7 +133,7 @@ function isIgnored(relativePath, isDirectory, rules) {
   return ignored;
 }
 
-function extractSymbols(text) {
+function extractSymbols(text, maximum = 20) {
   const symbols = [];
   const regexes = [
     /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)/gm,
@@ -151,7 +151,7 @@ function extractSymbols(text) {
   for (const expression of regexes) {
     for (const match of text.matchAll(expression)) {
       if (!symbols.includes(match[1])) symbols.push(match[1]);
-      if (symbols.length >= 20) return symbols;
+      if (symbols.length >= maximum) return symbols;
     }
   }
   return symbols;
@@ -179,7 +179,11 @@ async function readFileWithinParseLimit(root, relativePath, absolutePath) {
   }
 }
 
-export async function buildRepoMap(repoRoot, { maxFiles = DEFAULT_MAX_FILES } = {}) {
+async function buildRepoEntries(repoRoot, {
+  maxFiles = DEFAULT_MAX_FILES,
+  maxSymbols = 20,
+  skipOversizedFiles = false
+} = {}) {
   const root = path.resolve(repoRoot || "");
   const rootStat = await fs.lstat(root);
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
@@ -193,13 +197,14 @@ export async function buildRepoMap(repoRoot, { maxFiles = DEFAULT_MAX_FILES } = 
     ? Math.max(1, Math.min(maxFiles, 5000))
     : DEFAULT_MAX_FILES;
   const files = [];
+  let scannedFiles = 0;
   const rootRules = [
     ...await readIgnoreRules(root, ".gitignore", ""),
     ...await readIgnoreRules(root, ".dockerignore", "")
   ];
 
   async function walk(absoluteDirectory, relativeDirectory, inheritedRules) {
-    if (files.length >= fileLimit) return;
+    if (scannedFiles >= fileLimit) return;
     await assertNoSymlinkTraversal(root, relativeDirectory || ".");
     let rules = inheritedRules;
     if (relativeDirectory) {
@@ -211,7 +216,7 @@ export async function buildRepoMap(repoRoot, { maxFiles = DEFAULT_MAX_FILES } = 
 
     const directory = await fs.opendir(absoluteDirectory);
     for await (const entry of directory) {
-      if (files.length >= fileLimit) break;
+      if (scannedFiles >= fileLimit) break;
       const relativePath = relativeDirectory
         ? `${relativeDirectory}/${entry.name}`
         : entry.name;
@@ -230,19 +235,40 @@ export async function buildRepoMap(repoRoot, { maxFiles = DEFAULT_MAX_FILES } = 
 
       const stat = await fs.lstat(absolutePath);
       if (!stat.isFile() || stat.isSymbolicLink()) continue;
-      let summary = "";
+      scannedFiles += 1;
+      if (skipOversizedFiles && stat.size > MAX_FILE_PARSE_BYTES) continue;
+
+      let symbols = [];
       if (PARSEABLE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
         const text = await readFileWithinParseLimit(root, relativePath, absolutePath);
         if (text !== null) {
-          const symbols = extractSymbols(text);
-          summary = symbols.length ? ` symbols: ${symbols.join(", ")}` : "";
+          symbols = extractSymbols(text, maxSymbols);
         }
       }
-      files.push(`${relativePath}${summary}`);
+      files.push({
+        path: relativePath,
+        name: entry.name,
+        size: stat.size,
+        exportsAndFunctions: symbols
+      });
     }
   }
 
   await walk(root, "", rootRules);
-  files.sort((left, right) => left.localeCompare(right));
-  return files.join("\n");
+  return files.sort((left, right) => left.path.localeCompare(right.path));
+}
+
+export async function buildRepoIndex(repoRoot, { maxFiles = DEFAULT_MAX_FILES } = {}) {
+  return buildRepoEntries(repoRoot, {
+    maxFiles,
+    maxSymbols: 30,
+    skipOversizedFiles: true
+  });
+}
+
+export async function buildRepoMap(repoRoot, { maxFiles = DEFAULT_MAX_FILES } = {}) {
+  const files = await buildRepoEntries(repoRoot, { maxFiles });
+  return files.map(file =>
+    `${file.path}${file.exportsAndFunctions.length ? ` symbols: ${file.exportsAndFunctions.join(", ")}` : ""}`
+  ).join("\n");
 }

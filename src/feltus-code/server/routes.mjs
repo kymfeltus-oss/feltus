@@ -1,7 +1,7 @@
 import { createFileTools } from "./file-tools.mjs";
 import { createGitTools } from "./git-tools.mjs";
 import { createTaskRunner } from "./task-runner.mjs";
-import { buildRepoMap } from "./repo-map.mjs";
+import { buildRepoIndex, buildRepoMap } from "./repo-map.mjs";
 import { createCodeAgent } from "./agent.mjs";
 import { applyChangeSet, inspectChangeSetUndo, reviewChangeSet, undoChangeSet, updateDesignUndoMetadata } from "./change-set.mjs";
 import {
@@ -279,6 +279,7 @@ export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, v
     remove: async ({ path, confirm }) => ({ ok: true, ...(await files.remove(path, { confirm })) }),
     search: async ({ q, limit }) => ({ ok: true, results: await files.search(q, { limit }) }),
     repoMap: async () => ({ ok: true, map: await buildRepoMap(repoRoot) }),
+    repoIndex: async () => ({ ok: true, files: await buildRepoIndex(repoRoot) }),
     gitStatus: async () => ({ ok: true, ...(await git.status()) }),
     gitStagedPaths: async () => ({ ok: true, paths: await git.stagedPaths() }),
     gitChangedPaths: async () => ({ ok: true, paths: await git.statusPaths() }),

@@ -1170,10 +1170,17 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
           appId: app.id,
           app
         });
-        if (typeof contextMap !== "string") {
+        if (!Array.isArray(contextMap)) {
           throw fail(502, "Project context could not be loaded.");
         }
-        response(res, 200, { application_id: app.id, context_map: contextMap });
+        response(res, 200, {
+          success: true,
+          organizationId,
+          applicationId: app.id,
+          workspaceRoot: app.id,
+          filesIndexed: contextMap.length,
+          contextMap
+        });
       } catch (error) {
         const status = Number.isInteger(error?.status) ? error.status : 502;
         const body = {

@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { buildRepoMap } from "../server/repo-map.mjs";
+import { buildRepoIndex, buildRepoMap } from "../server/repo-map.mjs";
 import { createFileTools } from "../server/file-tools.mjs";
 import { createCodeAgent } from "../server/agent.mjs";
 import { runValidatedAgent } from "../server/agent-workflow.mjs";
@@ -85,6 +85,11 @@ try {
   await fs.writeFile(path.join(mapRoot, ".dockerignore"), "ignored-by-docker/\n*.bundle\n", "utf8");
   await fs.writeFile(path.join(mapRoot, "src", ".gitignore"), "local.tmp\n", "utf8");
   await fs.writeFile(path.join(mapRoot, "src", "main.js"), "export function entryPoint() {}\n", "utf8");
+  await fs.writeFile(
+    path.join(mapRoot, "src", "many.js"),
+    Array.from({ length: 35 }, (_, index) => `export function indexed${index}() {}`).join("\n"),
+    "utf8"
+  );
   await fs.writeFile(path.join(mapRoot, "root-only.js"), "export function ignoredAtRoot() {}\n", "utf8");
   await fs.writeFile(path.join(mapRoot, "src", "root-only.js"), "export function retainedNestedFile() {}\n", "utf8");
   await fs.writeFile(path.join(mapRoot, "src", "nested", "keep.js"), "export function nestedEntry() {}\n", "utf8");
@@ -113,6 +118,13 @@ try {
   assert.match(contextMap, /maximum-sized\.js symbols: maximumSizedEntry/);
   assert.match(contextMap, /oversized\.js(?:\n|$)/);
   assert.doesNotMatch(contextMap, /ignored-by-git|ignored-by-docker|ignored-data\.txt|root-only\.js symbols: ignoredAtRoot|local\.tmp|\.git\/|mustNotBeParsed/);
+  const projectIndex = await buildRepoIndex(mapRoot);
+  const indexedEntry = projectIndex.find(file => file.path === "src/main.js");
+  assert.equal(indexedEntry.name, "main.js");
+  assert.equal(indexedEntry.exportsAndFunctions[0], "entryPoint");
+  assert.equal(projectIndex.find(file => file.path === "src/many.js").exportsAndFunctions.length, 30);
+  assert.equal(projectIndex.some(file => file.path === "oversized.js"), false, "the context index excludes files over the parsing limit");
+  assert.equal(projectIndex.some(file => file.path === "ignored-data.txt"), false);
   const oversizedIgnoreRoot = path.join(tempRoot, "oversized-ignore-fixture");
   await fs.mkdir(oversizedIgnoreRoot, { recursive: true });
   await fs.writeFile(path.join(oversizedIgnoreRoot, ".gitignore"), "x".repeat(500 * 1024 + 1), "utf8");

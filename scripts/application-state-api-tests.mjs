@@ -343,7 +343,12 @@ const contextMapHandler = createApplicationStateHandler({
     assert.equal(organizationId, app.organization_id);
     assert.equal(appId, APP_ID);
     assert.equal(authorizedApp.id, APP_ID);
-    return "src/main.js symbols: entryPoint";
+    return [{
+      path: "src/main.js",
+      name: "main.js",
+      size: 32,
+      exportsAndFunctions: ["entryPoint"]
+    }];
   }
 });
 const projectContextMap = await invoke(
@@ -353,8 +358,17 @@ const projectContextMap = await invoke(
   contextMapHandler
 );
 assert.equal(projectContextMap.status, 200);
-assert.equal(projectContextMap.body.application_id, APP_ID);
-assert.equal(projectContextMap.body.context_map, "src/main.js symbols: entryPoint");
+assert.equal(projectContextMap.body.success, true);
+assert.equal(projectContextMap.body.organizationId, app.organization_id);
+assert.equal(projectContextMap.body.applicationId, APP_ID);
+assert.equal(projectContextMap.body.workspaceRoot, APP_ID);
+assert.equal(projectContextMap.body.filesIndexed, 1);
+assert.deepEqual(projectContextMap.body.contextMap, [{
+  path: "src/main.js",
+  name: "main.js",
+  size: 32,
+  exportsAndFunctions: ["entryPoint"]
+}]);
 assert.equal(contextMapLoads, 1);
 const deniedContextMapHandler = createApplicationStateHandler({
   tableRequest,
@@ -364,7 +378,7 @@ const deniedContextMapHandler = createApplicationStateHandler({
   authorizeApp: async () => app,
   loadProjectContextMap: async () => {
     contextMapLoads += 1;
-    return "must not be read";
+    return [];
   }
 });
 const crossOrganizationContextMap = await invoke(
@@ -385,7 +399,7 @@ const missingTenantContextMap = await invoke(
     readBody: async request => request.body || {},
     getUser: () => ({ id: USER_ID }),
     authorizeApp: async () => app,
-    loadProjectContextMap: async () => "must not be read"
+    loadProjectContextMap: async () => []
   })
 );
 assert.equal(missingTenantContextMap.status, 403);

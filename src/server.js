@@ -4311,8 +4311,8 @@ const handleApplicationStateApi = createApplicationStateHandler({
     }
 
     const code = createFeltusCodeHandlers({ repoRoot });
-    const indexed = await code.repoMap();
-    return indexed.map;
+    const indexed = await code.repoIndex();
+    return indexed.files;
   },
   verifyRemoteSource: ({ app, repositoryId, branch, expectedCommit }) =>
     handleGithubApi.verifyRemoteBranch({ app, repositoryId, branch, expectedCommit })
