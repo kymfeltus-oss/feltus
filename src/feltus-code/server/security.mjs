@@ -127,9 +127,7 @@ export function safeProjectEnvironment({ extra = {} } = {}) {
   for (const [key, value] of Object.entries(process.env)) {
     if (allowed.has(key.toUpperCase()) && typeof value === "string") env[key] = value;
   }
-  const nullConfig = process.platform === "win32"
-    ? name => path.join(os.tmpdir(), `feltus-${process.pid}-${name}.npmrc`)
-    : () => "/dev/null";
+  const nullConfig = name => { const file = path.join(os.tmpdir(), `feltus-${process.pid}-${name}.npmrc`); try { fs.writeFileSync(file, "", { flag: "a" }); } catch {} return file; };
   Object.assign(env, {
     CI: "1",
     NO_COLOR: "1",
