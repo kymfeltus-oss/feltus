@@ -129,6 +129,19 @@ STABLE
 AS $$
     SELECT NULLIF(current_setting('request.jwt.claim.role', true), '')
 $$;
+CREATE SCHEMA IF NOT EXISTS storage;
+CREATE TABLE IF NOT EXISTS storage.buckets (
+    id text PRIMARY KEY,
+    name text NOT NULL,
+    public boolean NOT NULL DEFAULT false,
+    file_size_limit bigint
+);
+CREATE TABLE IF NOT EXISTS storage.objects (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    bucket_id text NOT NULL,
+    name text NOT NULL
+);
+ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
 `, "test-only Supabase role and auth bootstrap");
 
   const migrationsDirectory = path.join(root, "supabase", "migrations");
@@ -152,6 +165,12 @@ $$;
     "Synthetic deployment-control fixture"
   );
   process.stdout.write("PASS synthetic deployment-control fixtures loaded\n");
+
+  applySql(
+    readFileSync(path.join(root, "scripts", "build-artifact-idempotency-tests.sql"), "utf8"),
+    "Idempotent build artifact finalization assertions"
+  );
+  process.stdout.write("PASS repeated-build artifact idempotency PostgreSQL assertions\n");
 
   const test = run(process.execPath, [
     path.join(root, "scripts", "deployment-control-plane-tests.mjs")
