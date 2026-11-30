@@ -911,7 +911,7 @@ async function refreshEnvironmentWorkspace(app, prefetchedResult = null) {
     if (feedback) feedback.innerHTML = `<p class="cap-note" role="status">Checking the latest environment status…</p>`;
   }
 
-  const result = prefetchedResult ? await prefetchedResult : await settle(loadEnvironments(app.id));
+  const result = prefetchedResult ? await prefetchedResult : await settle(capabilityUi.loadEnvironments(app.id));
   if (!current.isConnected) return false;
   if (result.error) {
     if (current.querySelector("[data-environment-loading]")) {
