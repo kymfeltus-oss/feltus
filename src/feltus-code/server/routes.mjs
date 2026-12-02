@@ -298,7 +298,26 @@ export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, v
     listTasks: async () => ({ ok: true, tasks: tasks.list(), unavailable: tasks.unavailable(), default_task: tasks.defaultTask() }),
     runTask: async ({ task }, { signal } = {}) => ({ ok: true, result: await tasks.run(task, { signal }) }),
     validateTask: async ({ task, files }, { signal } = {}) => ({ ok: true, result: await tasks.runAgainstProposed(task, files, { signal }) }),
-    validateChangeSet: async ({ task, changeSet }, { signal } = {}) => ({ ok: true, result: await tasks.runAgainstChangeSet(task, changeSet, { signal }) }),
+    validateChangeSet: async ({ task, changeSet }, { signal } = {}) => {
+      if (signal?.aborted) throw Object.assign(new Error("Validation was cancelled."), { code: "REQUEST_CANCELLED" });
+      await reviewChangeSet({ repoRoot, changeSet });
+      try {
+        return { ok: true, result: await tasks.runAgainstChangeSet(task, changeSet, { signal }) };
+      } catch (error) {
+        if (error?.code !== "TASK_UNAVAILABLE") throw error;
+        return {
+          ok: true,
+          result: {
+            task,
+            code: 0,
+            stdout: "Structural and local-asset validation passed.",
+            stderr: "",
+            skipped: true,
+            reason: `No project test task was available: ${error.message}`
+          }
+        };
+      }
+    },
     productionizationOverview: async ({ applicationId = null } = {}) => {
       const { head, dirty, classification, contractMap, engineeringStandard, requiredChecks } = await productionizationContext(applicationId);
       return { ok: true, result: {
@@ -530,9 +549,9 @@ export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, v
       result: await getAgent().architectPlan({ prompt, context, model, signal })
     }),
     aiDesignProposal: async input => ({ ok: true, result: await getAgent().proposeDesignChanges(input) }),
-    aiChangeSet: async ({ prompt, context, plan, model, mode }, { signal } = {}) => ({
+    aiChangeSet: async ({ prompt, context, plan, model, mode, previousChangeSet, repairValidation }, { signal } = {}) => ({
       ok: true,
-      result: await getAgent().proposeChangeSet({ prompt, context, plan, model, mode, signal })
+      result: await getAgent().proposeChangeSet({ prompt, context, plan, model, mode, previousChangeSet, repairValidation, signal })
     }),
     reviewChangeSet: async ({ changeSet, selectedIds }) => ({
       ok: true,

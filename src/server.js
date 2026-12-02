@@ -8,7 +8,10 @@ import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 import { resolveAIEndpointPolicy } from "./lib/feltus-ai-policy.js";
 import { loadAuthorizedAIHistory } from "./lib/feltus-ai-history.js";
-import { composeAIPrompt } from "./lib/feltus-ai-prompt.js";
+import {
+  appendCodebaseBlueprintToSystemPrompt,
+  composeAIPrompt
+} from "./lib/feltus-ai-prompt.js";
 import { createAIProvider, publicRuntimeMetadata } from "./lib/feltus-ai-providers.js";
 import { BUILT_IN_TOOLS, executeBuiltInTool, toolByKey } from "./lib/feltus-tools.js";
 import { createFeltusCodeHandlers } from "./feltus-code/server/routes.mjs";
@@ -33,8 +36,9 @@ import { isLocalSourceSeedingEnabled, seedLocalCodeWorkspace } from "./feltus-co
 import { requireStudioCapability, studioCapabilities } from "./feltus-code/server/studio-capabilities.mjs";
 import { createAppWizardHandler, isAppShellRoute, validateSetupData } from "./lib/feltus-app-wizard.js";
 import { resolveApplicationLifecycleStatus } from "./lib/feltus-application-state.js";
-import { createApplicationStateHandler } from "./lib/feltus-application-state-api.js";
-import { createGeneratedAppAuthHandler } from "./lib/feltus-generated-app-auth.js";
+import { postPublicHttpsEndpoint } from "./lib/feltus-safe-endpoint-observer.js";
+import { createApplicationStateHandler, dispatchDatabaseWebhook } from "./lib/feltus-application-state-api.js";
+import { createAppRealtimeHub, createGeneratedAppAuthHandler } from "./lib/feltus-generated-app-auth.js";
 import { createAppBackupHandler } from "./lib/feltus-app-backup-restore.js";
 import { createGithubApiHandler } from "./lib/feltus-github-api.js";
 import { createTeamApiHandler } from "./lib/feltus-team-api.js";
@@ -53,6 +57,15 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const projectRoot = path.resolve(__dirname, "..");
+const appRealtimeHub = createAppRealtimeHub();
+function publishAppRealtimeChange(change) {
+  appRealtimeHub.publish(change);
+  void dispatchDatabaseWebhooks(change).catch(error => {
+    console.error("FELTUS database webhook dispatch failed.", {
+      code: /^[A-Z0-9_]{1,64}$/.test(error?.code || "") ? error.code : "WEBHOOK_DISPATCH_FAILED"
+    });
+  });
+}
 const landingAssetTypes = new Map([
   [".css", "text/css; charset=utf-8"],
   [".js", "text/javascript; charset=utf-8"],
@@ -85,6 +98,19 @@ const FELTUS_ENV =
 
 if (!new Set(["development", "production"]).has(FELTUS_ENV)) {
   throw new Error("FELTUS_ENV must be development or production.");
+}
+
+async function readBuffer(req, maxBytes = 10 * 1024 * 1024) {
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of req) {
+    bytes += chunk.length;
+    if (bytes > maxBytes) {
+      throw Object.assign(new Error("Request too large."), { status: 413 });
+    }
+    chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks, bytes);
 }
 
 process.env.FELTUS_ENV = FELTUS_ENV;
@@ -2237,10 +2263,7 @@ async function tableRequest(
           `Bearer ${accessToken || activeSession().access_token}`
       };
 
-      if (
-        method === "POST" ||
-        method === "PATCH"
-      ) {
+      if (["POST", "PATCH", "DELETE"].includes(method)) {
         headers["Content-Type"] =
           "application/json";
 
@@ -2334,6 +2357,72 @@ async function serviceRequest(
     },
     ...(body ? { body: JSON.stringify(body) } : {})
   });
+}
+
+async function deliverDatabaseWebhook({ appId, ownerId, webhook, change }) {
+  if (!SERVICE_ROLE_KEY || SECRET_ENCRYPTION_KEY.length < 32) {
+    throw Object.assign(new Error("Webhook secret storage is unavailable."), { code: "WEBHOOK_SECRET_UNAVAILABLE" });
+  }
+  const secretResult = await serviceRequest("/rest/v1/rpc/feltus_read_project_secret", {
+    method: "POST",
+    body: {
+      p_app_id: appId,
+      p_owner_id: ownerId,
+      p_name: webhook.secret_name,
+      p_encryption_key: SECRET_ENCRYPTION_KEY
+    }
+  });
+  const secret = typeof secretResult.data === "string"
+    ? secretResult.data
+    : Array.isArray(secretResult.data)
+      ? secretResult.data[0]?.feltus_read_project_secret
+      : secretResult.data?.feltus_read_project_secret;
+  if (secretResult.status < 200 || secretResult.status >= 300 ||
+      typeof secret !== "string" || !secret.length) {
+    throw Object.assign(new Error("Webhook signing secret is unavailable."), { code: "WEBHOOK_SECRET_NOT_FOUND" });
+  }
+  const result = await dispatchDatabaseWebhook({
+    webhook,
+    change,
+    secret,
+    postEndpoint: postPublicHttpsEndpoint
+  });
+  if (result?.status < 200 || result?.status >= 300) {
+    throw Object.assign(new Error("Webhook endpoint returned an unsuccessful status."), { code: "WEBHOOK_ENDPOINT_REJECTED" });
+  }
+  return result;
+}
+
+async function dispatchDatabaseWebhooks(change) {
+  if (!change || !UUID_PATTERN.test(change.app_id || "") ||
+      !UUID_PATTERN.test(change.model_id || "") ||
+      !["INSERT", "UPDATE", "DELETE"].includes(change.event)) return;
+  const result = await serviceRequest(`/rest/v1/feltus_applications?${new URLSearchParams({
+    select: "id,owner_id,setup_data",
+    id: `eq.${change.app_id}`,
+    lifecycle_status: "eq.active",
+    limit: "1"
+  })}`);
+  if (result.status < 200 || result.status >= 300 || !Array.isArray(result.data)) {
+    throw Object.assign(new Error("Webhook configuration could not be loaded."), { code: "WEBHOOK_CONFIGURATION_UNAVAILABLE" });
+  }
+  const app = result.data[0];
+  if (!app) return;
+  const hooks = Array.isArray(app.setup_data?.backend_webhooks) ? app.setup_data.backend_webhooks : [];
+  const matching = hooks.filter(webhook =>
+    webhook.model_id === change.model_id && webhook.events?.includes(change.event)
+  );
+  await Promise.all(matching.map(async webhook => {
+    try {
+      await deliverDatabaseWebhook({ appId: app.id, ownerId: app.owner_id, webhook, change });
+    } catch (error) {
+      console.error("FELTUS database webhook delivery failed.", {
+        appId: app.id,
+        webhookId: webhook.id,
+        code: /^[A-Z0-9_]{1,64}$/.test(error?.code || "") ? error.code : "WEBHOOK_DELIVERY_FAILED"
+      });
+    }
+  }));
 }
 
 
@@ -2980,6 +3069,18 @@ async function handleFeltusCodeRequest(req, res, url) {
       return true;
     }
 
+    if (route === "/api/code/capabilities" && method === "GET") {
+      const currentUser = activeSession()?.user || {};
+      const userId = String(currentUser.id || "");
+      send(res, 200, {
+        ok: true,
+        role: app.studio_access.role,
+        capabilities: app.studio_access.capabilities,
+        is_app_owner: app.owner_id === userId,
+        current_actor: { id: userId, label: String(currentUser.email || `User ${userId.slice(0, 8)}`).slice(0, 160) }
+      }); return true;
+    }
+
     if (!fs.existsSync(repoRoot)) {
       send(res, 409, { code: "CODE_WORKSPACE_NOT_INITIALIZED", error: "Initialize this project's private code workspace first." });
       return true;
@@ -3079,17 +3180,6 @@ async function handleFeltusCodeRequest(req, res, url) {
       }
     }
 
-    if (route === "/api/code/capabilities" && method === "GET") {
-      const currentUser = activeSession()?.user || {};
-      const userId = String(currentUser.id || "");
-      send(res, 200, {
-        ok: true,
-        role: app.studio_access.role,
-        capabilities: app.studio_access.capabilities,
-        is_app_owner: app.owner_id === userId,
-        current_actor: { id: userId, label: String(currentUser.email || `User ${userId.slice(0, 8)}`).slice(0, 160) }
-      }); return true;
-    }
     if (route === "/api/code/activity" && method === "GET") {
       send(res, 200, { ok: true, actions: await loadCodeActivity(app.id, url.searchParams.get("limit")) }); return true;
     }
@@ -3469,6 +3559,7 @@ async function handleFeltusCodeRequest(req, res, url) {
         selectedPaths: input.paths,
         openPaths: input.open_paths,
         selectedText: input.selected_text,
+        contextReferences: input.context_refs,
         schema,
         preview: preview.status(),
         taskState: input.task_state,
@@ -3761,6 +3852,14 @@ async function handleFeltusCodeRequest(req, res, url) {
       if (![selectedPaths, openPaths].every(list => Array.isArray(list) && list.length <= 12 && list.every(filePath => typeof filePath === "string" && filePath.trim()))) {
         send(res, 400, { code: "INVALID_FILE_CONTEXT", error: "Select up to 12 project-relative files for FELTUS CODE AI." }); return true;
       }
+      const contextReferences = body.context_refs === undefined ? [] : body.context_refs;
+      if (!Array.isArray(contextReferences) || contextReferences.length > 12 || !contextReferences.every(reference =>
+        reference && typeof reference === "object" &&
+        (reference.type === "codebase" && (reference.path === undefined || reference.path === "") ||
+          ["file", "folder"].includes(reference.type) && typeof reference.path === "string" && reference.path.trim() && reference.path.length <= 500)
+      )) {
+        send(res, 400, { code: "INVALID_CONTEXT_REFERENCE", error: "Context references must name a project-relative file, folder, or codebase." }); return true;
+      }
       if (route.endsWith("/productionize")) {
         const productionCode = createFeltusCodeHandlers({ repoRoot });
         const overview = await productionCode.productionizationOverview({ applicationId: app.id });
@@ -3789,6 +3888,7 @@ async function handleFeltusCodeRequest(req, res, url) {
         paths: selectedPaths,
         open_paths: openPaths,
         selected_text: body.selected_text,
+        context_refs: contextReferences,
         task_state: body.task_state
       });
       const handlers = createFeltusCodeHandlers({ repoRoot, aiGateway: createFeltusCodeAIGateway(ai) });
@@ -3827,7 +3927,38 @@ async function handleFeltusCodeRequest(req, res, url) {
                 ? `${input.prompt}\n\nPrevious proposed change set:\n${JSON.stringify(input.previousChangeSet)}`
                 : input.prompt
             }, { signal: requestSignal }).then(value => value.result),
-            validate: ({ task, changeSet, signal }) => handlers.validateChangeSet({ task, changeSet }, { signal }).then(value => value.result)
+            validate: ({ task, changeSet, signal }) => handlers.validateChangeSet({ task, changeSet }, { signal }).then(value => value.result),
+            ...(body.auto_apply !== false && app.studio_access?.capabilities?.canApplyAIChanges === true
+              ? {
+                  apply: async ({ changeSet, signal }) => {
+                    if (!changeSet.operations.every(operation => ["create", "update"].includes(operation.type))) return null;
+                    const [reviewed, contractReview] = await Promise.all([
+                      handlers.reviewChangeSet({ changeSet }),
+                      handlers.classifyChangeSetContracts({ changeSet })
+                    ]);
+                    if (
+                      (contractReview.result.blocked_operations || []).length ||
+                      (contractReview.result.review_required_operations || []).length
+                    ) {
+                      return null;
+                    }
+                    const applied = await handlers.applyChangeSet({ changeSet }, { signal });
+                    const appliedResult = applied.result;
+                    await recordCodeAction(app, session, {
+                      actionType: "ai.change_set.apply",
+                      summary: appliedResult.summary,
+                      details: {
+                        change_set_id: appliedResult.change_set_id,
+                        paths: appliedResult.applied.map(operation => operation.path),
+                        validation_task: selectedTask,
+                        validation_code: 0,
+                        undo_token: appliedResult.undo_token
+                      }
+                    });
+                    return { ...appliedResult, review: reviewed.result };
+                  }
+                }
+              : {})
           })
         };
         actionType = "ai.studio_agent";
@@ -4064,6 +4195,23 @@ const handleGeneratedAppAuth = createGeneratedAppAuthHandler({
   authRequest: generatedAppAuthRequest,
   adminAuthRequest: generatedAppAdminAuthRequest,
   dataRequest: tableRequest,
+  realtimeHub: appRealtimeHub,
+  publishChange: publishAppRealtimeChange,
+  storageRoot: STORAGE_ROOT,
+  readBuffer,
+  loadAppFunction: async (appId, name) => {
+    const result = await serviceRequest(`/rest/v1/feltus_applications?${new URLSearchParams({
+      select: "setup_data",
+      id: `eq.${appId}`,
+      lifecycle_status: "eq.active",
+      limit: "1"
+    })}`);
+    if (result.status < 200 || result.status >= 300 || !Array.isArray(result.data)) return null;
+    const functions = Array.isArray(result.data[0]?.setup_data?.backend_functions)
+      ? result.data[0].setup_data.backend_functions
+      : [];
+    return functions.find(item => item.name === name) || null;
+  },
   prepareApp: prepareGeneratedAppAuth,
   isProduction: IS_PRODUCTION,
   allowRegistration: (req, email, appId) => consumeOperationRateLimit(
@@ -4074,6 +4222,193 @@ const handleGeneratedAppAuth = createGeneratedAppAuthHandler({
   ).allowed,
   allowLogin: (req, email, appId) => allowLoginAttempt(req, `${appId}:${email}`)
 });
+
+async function handleAppBackendOwnerRoutes(req, res, url) {
+  const usersMatch = /^\/api\/apps\/([0-9a-f-]{36})\/auth\/users$/i.exec(url.pathname);
+  const storageMatch = /^\/api\/apps\/([0-9a-f-]{36})\/storage\/files$/i.exec(url.pathname);
+  const realtimeMatch = /^\/api\/apps\/([0-9a-f-]{36})\/realtime$/i.exec(url.pathname);
+  const match = usersMatch || storageMatch || realtimeMatch;
+  if (!match) return false;
+  const appId = match[1];
+  if (!UUID_PATTERN.test(appId)) {
+    send(res, 400, { error: "Valid application ID required." });
+    return true;
+  }
+  const actorId = activeSession()?.user?.id || null;
+  const app = await authorizedCodeProject(appId, "canEditCode");
+  if (!app || app.owner_id !== actorId) {
+    send(res, 404, { error: "Application not found or access denied." });
+    return true;
+  }
+
+  if (realtimeMatch) {
+    if (req.method !== "GET") {
+      res.setHeader("Allow", "GET");
+      send(res, 405, { error: "Method not allowed." });
+      return true;
+    }
+    if (typeof req.on !== "function" || typeof res.write !== "function") {
+      send(res, 503, { error: "Application realtime is unavailable." });
+      return true;
+    }
+    const modelsResult = await tableRequest("feltus_models", "GET", {
+      query: `?select=logical_name,physical_table_name&app_id=eq.${encodeURIComponent(appId)}&rls_enabled=eq.true&limit=1000`
+    });
+    const models = modelsResult.status >= 200 && modelsResult.status < 300 && Array.isArray(modelsResult.data)
+      ? modelsResult.data.filter(model => /^fm_[0-9a-f]{8}_[a-z][a-z0-9_]{0,39}$/.test(model.physical_table_name || ""))
+      : [];
+    if (modelsResult.status < 200 || modelsResult.status >= 300) {
+      send(res, 502, { error: "Application tables could not be loaded for realtime." });
+      return true;
+    }
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-store",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
+      "X-Content-Type-Options": "nosniff"
+    });
+    res.write("retry: 3000\n\n");
+    const unsubscribe = appRealtimeHub.subscribe({
+      appId,
+      tables: models.map(model => model.physical_table_name)
+    }, event => {
+      const model = models.find(item => item.physical_table_name === event.physical_table_name);
+      if (!model) return;
+      res.write(`id: ${event.id}\ndata: ${JSON.stringify({
+        event: event.event,
+        table: model.logical_name,
+        commit_timestamp: event.commit_timestamp,
+        new: event.new,
+        old: event.old
+      })}\n\n`);
+    });
+    let closed = false;
+    const heartbeat = setInterval(async () => {
+      const currentActorId = activeSession()?.user?.id || null;
+      const currentApp = await authorizedCodeProject(appId, "canEditCode");
+      if (!currentApp || currentApp.owner_id !== currentActorId) {
+        closed = true;
+        clearInterval(heartbeat);
+        unsubscribe();
+        res.end();
+        return;
+      }
+      res.write(": keep-alive\n\n");
+    }, 15000);
+    heartbeat.unref?.();
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      unsubscribe();
+    };
+    req.on("close", close);
+    res.on?.("close", close);
+    return true;
+  }
+
+  if (usersMatch) {
+    if (req.method === "GET") {
+      const result = await tableRequest("feltus_app_user_memberships", "GET", {
+        query: `?select=user_id,normalized_identifier,status,created_at&app_id=eq.${encodeURIComponent(appId)}&order=created_at.desc&limit=500`
+      });
+      if (result.status < 200 || result.status >= 300) {
+        send(res, 502, { error: "App users could not be loaded." });
+      } else {
+        send(res, 200, { users: Array.isArray(result.data) ? result.data : [] });
+      }
+      return true;
+    }
+    if (req.method !== "PATCH") {
+      res.setHeader("Allow", "GET, PATCH");
+      send(res, 405, { error: "Method not allowed." });
+      return true;
+    }
+    const body = await readBody(req, 8192);
+    if (!UUID_PATTERN.test(String(body.user_id || "")) || !["active", "suspended"].includes(body.status)) {
+      send(res, 400, { error: "Provide a valid app user and active or suspended status." });
+      return true;
+    }
+    const result = await tableRequest("feltus_app_user_memberships", "PATCH", {
+      query: `?app_id=eq.${encodeURIComponent(appId)}&user_id=eq.${encodeURIComponent(body.user_id)}`,
+      body: { status: body.status },
+      prefer: "return=representation"
+    });
+    if (result.status < 200 || result.status >= 300 || !Array.isArray(result.data) || !result.data.length) {
+      send(res, result.status === 404 ? 404 : 502, { error: "App user status could not be updated." });
+    } else send(res, 200, { user: result.data[0] });
+    return true;
+  }
+
+  if (req.method !== "GET" && req.method !== "DELETE") {
+    res.setHeader("Allow", "GET, DELETE");
+    send(res, 405, { error: "Method not allowed." });
+    return true;
+  }
+  const root = path.resolve(STORAGE_ROOT, "app-user-storage", appId);
+  const rootParent = path.resolve(STORAGE_ROOT, "app-user-storage");
+  if (!root.startsWith(`${rootParent}${path.sep}`)) {
+    send(res, 400, { error: "Invalid storage path." });
+    return true;
+  }
+  if (req.method === "DELETE") {
+    const bucket = String(url.searchParams.get("bucket") || "");
+    const userId = String(url.searchParams.get("user_id") || "");
+    let fileName = String(url.searchParams.get("file_name") || "");
+    try { fileName = decodeURIComponent(fileName); } catch { fileName = ""; }
+    if (!/^[a-z0-9_-]{1,40}$/.test(bucket) || !UUID_PATTERN.test(userId) ||
+        !fileName || fileName.length > 255 || /[\\/\0]/.test(fileName) || path.basename(fileName) !== fileName) {
+      send(res, 400, { error: "Provide a valid bucket, user, and file name." });
+      return true;
+    }
+    const directory = path.resolve(root, bucket, userId);
+    const target = path.resolve(directory, fileName);
+    if (!directory.startsWith(`${root}${path.sep}`) || !target.startsWith(`${directory}${path.sep}`)) {
+      send(res, 400, { error: "Invalid storage path." });
+      return true;
+    }
+    try {
+      const directoryStat = await fs.promises.lstat(directory);
+      const targetStat = await fs.promises.lstat(target);
+      if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory() || targetStat.isSymbolicLink() || !targetStat.isFile()) {
+        send(res, 404, { error: "Storage file not found." });
+        return true;
+      }
+      await fs.promises.unlink(target);
+      send(res, 200, { deleted: true });
+    } catch (error) {
+      send(res, error?.code === "ENOENT" ? 404 : 503, { error: error?.code === "ENOENT" ? "Storage file not found." : "Storage file could not be removed." });
+    }
+    return true;
+  }
+
+  const files = [];
+  try {
+    const bucketEntries = await fs.promises.readdir(root, { withFileTypes: true }).catch(error => error?.code === "ENOENT" ? [] : Promise.reject(error));
+    for (const bucketEntry of bucketEntries) {
+      if (!bucketEntry.isDirectory() || bucketEntry.isSymbolicLink() || !/^[a-z0-9_-]{1,40}$/.test(bucketEntry.name)) continue;
+      const bucketPath = path.join(root, bucketEntry.name);
+      for (const userEntry of await fs.promises.readdir(bucketPath, { withFileTypes: true })) {
+        if (!userEntry.isDirectory() || userEntry.isSymbolicLink() || !UUID_PATTERN.test(userEntry.name)) continue;
+        const userPath = path.join(bucketPath, userEntry.name);
+        for (const fileEntry of await fs.promises.readdir(userPath, { withFileTypes: true })) {
+          if (!fileEntry.isFile() || fileEntry.isSymbolicLink()) continue;
+          const stat = await fs.promises.lstat(path.join(userPath, fileEntry.name));
+          if (!stat.isFile() || stat.isSymbolicLink()) continue;
+          files.push({ bucket: bucketEntry.name, user_id: userEntry.name, name: fileEntry.name, size: stat.size, updated_at: stat.mtime.toISOString() });
+          if (files.length >= 1000) break;
+        }
+        if (files.length >= 1000) break;
+      }
+      if (files.length >= 1000) break;
+    }
+    send(res, 200, { files });
+  } catch {
+    send(res, 503, { error: "App storage could not be listed safely." });
+  }
+  return true;
+}
 
 async function handleInternalApplicationCleanup(req, res) {
   if (req.method !== "POST") return send(res, 405, { error: "Method not allowed." });
@@ -4105,7 +4440,8 @@ async function handleInternalApplicationCleanup(req, res) {
       appId,
       documentStorageRoot: DOCUMENT_STORAGE_ROOT,
       codeWorkspaceRoot: CODE_WORKSPACE_ROOT,
-      backupStorageRoot: path.join(STORAGE_ROOT, "app-backups")
+      backupStorageRoot: path.join(STORAGE_ROOT, "app-backups"),
+      appUserStorageRoot: path.join(STORAGE_ROOT, "app-user-storage")
     });
   } catch (error) {
     return send(res, 503, {
@@ -4124,6 +4460,63 @@ async function handleInternalApplicationCleanup(req, res) {
   return send(res, 200, completed.data || { status: "cleanup_complete" });
 }
 
+async function loadProjectContextMap({ organizationId, appId, app }) {
+  if (!UUID_PATTERN.test(String(organizationId || "")) ||
+      !UUID_PATTERN.test(String(appId || "")) ||
+      app?.id !== appId ||
+      String(app?.organization_id || "").toLowerCase() !== organizationId.toLowerCase()) {
+    throw Object.assign(new Error("The project context is outside the active organization."), {
+      status: 404,
+      publicCode: "PROJECT_CONTEXT_NOT_FOUND"
+    });
+  }
+
+  const repoRoot = codeRepositoryRoot(appId);
+  await assertNoSymlinkTraversal(CODE_WORKSPACE_ROOT, appId);
+  const workspaceStat = await fs.promises.lstat(repoRoot).catch(error =>
+    error?.code === "ENOENT" ? null : Promise.reject(error)
+  );
+  if (!workspaceStat) {
+    throw Object.assign(new Error("Initialize this project's private code workspace first."), {
+      status: 409,
+      publicCode: "CODE_WORKSPACE_NOT_INITIALIZED"
+    });
+  }
+  if (!workspaceStat.isDirectory() || workspaceStat.isSymbolicLink()) {
+    throw Object.assign(new Error("The project code workspace is not a safe directory."), {
+      status: 409,
+      publicCode: "CODE_WORKSPACE_UNSAFE"
+    });
+  }
+
+  const code = createFeltusCodeHandlers({ repoRoot });
+  const indexed = await code.repoIndex();
+  return indexed.files;
+}
+
+async function loadAIProjectContextMap(appId, policy) {
+  if (
+    !policy?.sendProjectContext ||
+    !["local_private", "private_managed"].includes(policy.trust)
+  ) {
+    return null;
+  }
+
+  const organizationId = sessionOrganizationId(activeSession());
+  if (!organizationId) return null;
+
+  const app = await authorizedCodeProject(appId, "canViewCode");
+  if (
+    !app ||
+    String(app.organization_id || "").toLowerCase() !== organizationId
+  ) {
+    return null;
+  }
+
+  if (!fs.existsSync(codeRepositoryRoot(appId))) return null;
+  return loadProjectContextMap({ organizationId, appId, app });
+}
+
 const handleApplicationStateApi = createApplicationStateHandler({
   tableRequest,
   serviceRequest,
@@ -4131,6 +4524,12 @@ const handleApplicationStateApi = createApplicationStateHandler({
   getUser: () => activeSession()?.user || null,
   prepareGeneratedAppAuth,
   generatedAppAuthReady,
+  dispatchWebhook: ({ app, webhook, change }) => deliverDatabaseWebhook({
+    appId: app.id,
+    ownerId: app.owner_id,
+    webhook,
+    change
+  }),
   authorizeApp: (appId, capability) => authorizedCodeProject(appId, capability),
   validateReconciliation: async ({ applicationId, sourceCommit, sourceCheckpointId }) => {
     const repoRoot = codeRepositoryRoot(applicationId);
@@ -4281,39 +4680,7 @@ const handleApplicationStateApi = createApplicationStateHandler({
     const changed = statusLines.slice(1).some(Boolean);
     return { available: true, clean: !changed, commit: head.commit, branch: workspaceBranch };
   },
-  loadProjectContextMap: async ({ organizationId, appId, app }) => {
-    if (!UUID_PATTERN.test(String(organizationId || "")) ||
-        !UUID_PATTERN.test(String(appId || "")) ||
-        app?.id !== appId ||
-        String(app?.organization_id || "").toLowerCase() !== organizationId.toLowerCase()) {
-      throw Object.assign(new Error("The project context is outside the active organization."), {
-        status: 404,
-        publicCode: "PROJECT_CONTEXT_NOT_FOUND"
-      });
-    }
-
-    const repoRoot = codeRepositoryRoot(appId);
-    await assertNoSymlinkTraversal(CODE_WORKSPACE_ROOT, appId);
-    const workspaceStat = await fs.promises.lstat(repoRoot).catch(error =>
-      error?.code === "ENOENT" ? null : Promise.reject(error)
-    );
-    if (!workspaceStat) {
-      throw Object.assign(new Error("Initialize this project's private code workspace first."), {
-        status: 409,
-        publicCode: "CODE_WORKSPACE_NOT_INITIALIZED"
-      });
-    }
-    if (!workspaceStat.isDirectory() || workspaceStat.isSymbolicLink()) {
-      throw Object.assign(new Error("The project code workspace is not a safe directory."), {
-        status: 409,
-        publicCode: "CODE_WORKSPACE_UNSAFE"
-      });
-    }
-
-    const code = createFeltusCodeHandlers({ repoRoot });
-    const indexed = await code.repoIndex();
-    return indexed.files;
-  },
+  loadProjectContextMap,
   verifyRemoteSource: ({ app, repositoryId, branch, expectedCommit }) =>
     handleGithubApi.verifyRemoteBranch({ app, repositoryId, branch, expectedCommit })
 });
@@ -5985,6 +6352,7 @@ async function handleHttpRequest(req, res) {
           return res.end(responseBody);
         }
 
+        if (await handleAppBackendOwnerRoutes(req, res, url)) return;
         if (await handleGeneratedAppAuth(req, res, url)) return;
 
         if (await serveLandingRequest(req, res, url)) return;
@@ -6115,7 +6483,9 @@ async function handleHttpRequest(req, res) {
 
           try {
             const [database, auth] = await Promise.all([
-              upstream("/rest/v1/"),
+              tableRequest("feltus_applications", "GET", {
+                query: "?select=id&limit=1"
+              }),
               upstream("/auth/v1/health")
             ]);
 
@@ -8514,7 +8884,7 @@ async function handleHttpRequest(req, res) {
 
             const result =
               await upstream(
-                "/rest/v1/"
+                "/auth/v1/health"
               );
 
 
@@ -8555,11 +8925,7 @@ async function handleHttpRequest(req, res) {
 
           /* Realtime has its own private gateway health endpoint. */
           try {
-            const result = await upstream("/realtime/v1/health", {
-              headers: {
-                Authorization: `Bearer ${activeSession()?.access_token || ""}`
-              }
-            });
+            const result = await upstream("/realtime/v1/api/ping");
             services.realtime = {
               status: result.status >= 200 && result.status < 300 ? "online" : "offline",
               http_status: result.status
@@ -9275,6 +9641,11 @@ async function handleHttpRequest(req, res) {
               conversationSettings.system_prompt ??
               (savedAssistantInstructions || "You are the AI assistant inside FELTUS LABS. Respond directly and concisely. Use only authorized project context included in this request for project-specific facts.")
             ).trim().slice(0, 12000);
+            const projectCodeMap = await loadAIProjectContextMap(appId, policy);
+            const runtimeSystemInstructions = appendCodebaseBlueprintToSystemPrompt(
+              systemInstructions,
+              projectCodeMap
+            );
             const contextBudget = Math.round(boundedNumber(
               conversationSettings.context_budget,
               16000,
@@ -9571,7 +9942,7 @@ async function handleHttpRequest(req, res) {
                   keepAlive:
                     "10m",
 
-                  systemPrompt: systemInstructions,
+                  systemPrompt: runtimeSystemInstructions,
 
                   signal: generationController.signal
                 }
@@ -10142,6 +10513,11 @@ res.write(
               conversationSettings.system_prompt ??
               (savedAssistantInstructions || "You are the AI assistant inside FELTUS LABS. Respond directly and concisely. Use only authorized project context included in this request for project-specific facts.")
             ).trim().slice(0, 12000);
+            const projectCodeMap = await loadAIProjectContextMap(appId, policy);
+            const runtimeSystemInstructions = appendCodebaseBlueprintToSystemPrompt(
+              systemInstructions,
+              projectCodeMap
+            );
             const contextBudget = Math.round(boundedNumber(
               conversationSettings.context_budget,
               16000,
@@ -10363,7 +10739,7 @@ res.write(
                   keepAlive:
                     "10m",
 
-                  systemPrompt: systemInstructions
+                  systemPrompt: runtimeSystemInstructions
                 }
               );
 
@@ -11040,11 +11416,20 @@ res.write(
         }
 
 
-        if (["/api/models", "/api/models/field-impact", "/api/models/deletion-impact"].includes(url.pathname)) {
+        if (["/api/models", "/api/models/field-impact", "/api/models/deletion-impact"].includes(url.pathname) ||
+            /^\/api\/models\/[0-9a-f-]{36}\/rows$/i.test(url.pathname) ||
+            /^\/api\/apps\/[0-9a-f-]{36}\/sql$/i.test(url.pathname)) {
           return handleDataModelApiRoute({
             req, url, res, send, readBody, modelRequest, modelColumnsRequest,
             stateRequest: readCanonicalApplicationState,
-            rpcRequest
+            rpcRequest,
+            tableRequest,
+            authorizeModelRows: async appId => {
+              const app = await authorizedCodeProject(appId, "canEditCode");
+              const actorId = activeSession()?.user?.id || null;
+              return app?.owner_id === actorId ? { ...app, actor_id: actorId } : null;
+              },
+              publishChange: publishAppRealtimeChange
           });
         }
 

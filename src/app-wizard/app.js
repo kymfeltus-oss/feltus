@@ -36,13 +36,13 @@ const typeIcons = { web_application: "◧", internal_tool: "▦", api_backend: "
 const stepLabels = { basics: "Basics", data: "Data", knowledge: "Knowledge", ai: "AI", code: "Code", environment: "Environment", review: "Review" };
 const platformServices = [
   { id: "hosting", name: "Hosting", description: "Keep your app or system online with FELTUS.", status: "Available for supported apps", details: "Uses the existing FELTUS hosting, health checks, and supported recovery controls. Availability is checked for your app before changes." },
-  { id: "data_sign_in", name: "Data & Sign-In", description: "Add data models and secure user accounts for your app.", status: "Available for selected apps", details: "Generated-app users sign in separately from FELTUS workspace users. Access is limited to this app and its row-level-secured data models." },
+  { id: "data_sign_in", name: "Data & Sign-In", description: "The app backend: data models, app sign-in, and private project files.", status: "Available for selected apps", details: "Generated-app users sign in separately from FELTUS workspace users. Access is limited to this app and its row-level-secured data models." },
   { id: "publish", name: "Publish", description: "Build, preview, update, and release your app.", status: "Available for supported apps", details: "Uses existing build, release-readiness, artifact, deployment, promotion, and recovery records. A build or release is never started by selecting this service." },
   { id: "domains", name: "Domains", description: "Connect the web address people use to reach your app.", status: "Available for supported environments", details: "Attach a public domain to an app environment and sync it to a linked Coolify target. You must own and configure the domain’s DNS; FELTUS does not purchase domains." },
   { id: "storage_backup", name: "Storage & Backup", description: "Save app data and private uploaded files in a backup you can restore.", status: "Available", details: "Create app-only backups and restore an available backup. FELTUS creates a safety backup before restoring. Source checkpoints and deployment rollback are separate." },
   { id: "my_services", name: "My Services", description: "Keep track of services your app already uses.", status: "Available from an app", details: "Add metadata-only records from an app’s My Services page. FELTUS does not sign in to or change those services.", workspaceOnly: true },
   { id: "my_environment", name: "My Environment", description: "Record where your app already runs.", status: "Available from an app", details: "Record and check one public endpoint from an app’s My Environment page. FELTUS does not log in, deploy, manage containers, or change the environment.", workspaceOnly: true },
-  { id: "developer_tools", name: "Developer Tools", description: "Work directly with your app's source when you want deeper technical control.", status: "Available from a project", details: "Opens the existing FELTUS CODE product for a selected project. CODE is not part of the ordinary Build experience." }
+  { id: "developer_tools", name: "FELTUS CODE", description: "An AI-assisted coding workspace for working directly with your app's source.", status: "Available from a project", details: "Opens the existing FELTUS CODE product for a selected project. CODE is not part of the ordinary Build experience." }
 ];
 const pageGroups = [
   { label: "OVERVIEW", pages: [["overview", "Overview", "⌂"]] },
@@ -235,17 +235,21 @@ function customerAppStatus(app) {
   return { label: "Active", className: "active" };
 }
 
-function projectRow(app, { actions = false } = {}) {
+function projectRow(app, { actions = false, feature = null } = {}) {
   const status = customerAppStatus(app);
   const isDraft = ["draft", "configuring"].includes(app.setup_status);
   const appPath = `/apps/${encodeURIComponent(app.id)}`;
   const updated = app.setup_updated_at || app.created_at;
+  const featurePath = feature === "code" ? `${appPath}/code` : feature === "backend" ? `${appPath}/data` : null;
+  const featureLabel = feature === "code" ? "Open FELTUS CODE" : feature === "backend" ? "Manage app data" : null;
   const actionMarkup = actions
     ? `<a class="button button-quiet" href="${appPath}/settings" data-nav>Settings</a>${app.lifecycle_status === "archived" || app.setup_status === "archived"
       ? `<button class="button button-quiet" type="button" data-restore="${esc(app.id)}">Restore</button>`
       : `<button class="button button-quiet" type="button" data-archive="${esc(app.id)}">Archive</button>`}`
     : "";
-  return `<article class="project-row"><div class="project-row-main"><div class="project-row-title"><h2>${esc(app.app_name)}</h2><span class="status-pill ${status.className}"><i class="status-dot"></i>${status.label}</span></div>${app.description ? `<p>${esc(app.description)}</p>` : ""}<span class="project-row-updated">Updated ${esc(dateLabel(updated))}</span></div><div class="project-row-actions"><a class="button ${isDraft ? "button-primary" : ""}" href="${isDraft ? resumeSetupPath(app) : appPath}" data-nav>${isDraft ? "Continue setup" : "Manage"}</a>${actionMarkup}</div></article>`;
+  const primaryHref = featurePath || (isDraft ? resumeSetupPath(app) : appPath);
+  const primaryLabel = featureLabel || (isDraft ? "Continue setup" : "Manage");
+  return `<article class="project-row"><div class="project-row-main"><div class="project-row-title"><h2>${esc(app.app_name)}</h2><span class="status-pill ${status.className}"><i class="status-dot"></i>${status.label}</span></div>${app.description ? `<p>${esc(app.description)}</p>` : ""}<span class="project-row-updated">Updated ${esc(dateLabel(updated))}</span></div><div class="project-row-actions"><a class="button ${isDraft || feature ? "button-primary" : ""}" href="${primaryHref}" data-nav>${primaryLabel}</a>${feature ? `<a class="button button-quiet" href="${appPath}" data-nav>Project overview</a>` : ""}${actionMarkup}</div></article>`;
 }
 
 function customerActivityLabel(eventType) {
@@ -301,18 +305,53 @@ function activitySection() {
 
 async function renderHome() {
   topCreate.hidden = true;
-  const activeApps = state.apps.filter(app => (app.lifecycle_status || (app.setup_status === "archived" ? "archived" : "active")) === "active");
-  state.activity = [];
-  state.activityError = false;
-  state.activityLoading = true;
-  if (!state.apps.length) {
-    view.innerHTML = `<div class="main-wrap customer-home"><div class="page-heading"><p class="eyebrow">FELTUS LABS</p><h1 class="page-title">What do you want to do?</h1><p class="page-lede">Start something new or bring what you already have to FELTUS.</p></div><section class="product-choice-grid" aria-label="Choose how to use FELTUS"><article class="product-choice-card"><span class="product-choice-mark" aria-hidden="true">✦</span><h2>Build with FELTUS</h2><p>Create an app with FELTUS. Describe what you want to build and FELTUS handles the technical setup behind the scenes.</p><a class="button button-primary" href="/apps/new" data-nav>Start building</a></article><article class="product-choice-card"><span class="product-choice-mark" aria-hidden="true">↗</span><h2>Use FELTUS Services</h2><p>Use FELTUS with something you already have. Run, connect, publish, or manage existing software with the services you need.</p><a class="button" href="/services" data-nav>Explore services</a></article></section></div>`;
-    return;
-  }
-  view.innerHTML = `<div class="main-wrap customer-home"><div class="page-heading returning-home-heading"><div><p class="eyebrow">Your workspace</p><h1 class="page-title">Pick up where you left off.</h1></div><div class="home-primary-actions"><a class="button button-primary" href="/apps/new" data-nav>Build with FELTUS</a><a class="button" href="/apps/import" data-nav>Bring an app</a></div></div><section class="home-section home-projects"><div class="section-head"><div><h2 class="section-title">Recent projects</h2><p class="section-subtitle">Your apps and their current status.</p></div><a class="button button-quiet" href="/apps" data-nav>All projects</a></div><div class="project-list">${activeApps.length ? activeApps.slice(0, 5).map(app => projectRow(app)).join("") : `<div class="empty-state"><strong>No active projects.</strong>Archived projects are available in Projects.<a class="button button-quiet" href="/apps" data-nav>Open projects</a></div>`}</div></section><section class="home-section home-activity"><div class="section-head"><div><h2 class="section-title">Recent activity</h2><p class="section-subtitle">What FELTUS has been doing.</p></div><a class="button button-quiet" href="/activity" data-nav>View activity</a></div><div id="home-activity-body" class="home-activity-body">${activityContent()}</div></section><div class="home-service-shortcut"><div><h2 class="section-title">Services for your apps</h2><p class="section-subtitle">Choose what you need, or connect services you already use.</p></div><a class="button" href="/services" data-nav>Explore services</a></div></div>`;
-  state.activityLoading = true;
-  scheduleHomeMetadata();
-  bindArchiveActions();
+  const startOptions = [
+    { category: "APP CREATION", title: "Build with FELTUS", description: "Start from an idea and shape a new app through guided setup.", href: "/apps/new", action: "Start building", icon: "✦", primary: true },
+    { category: "EXISTING APP", title: "Bring an app", description: "Connect an app you already have and continue in a FELTUS workspace.", href: "/apps/import", action: "Bring an app", icon: "↗" },
+    { category: "AI CODING WORKSPACE", title: "FELTUS CODE", description: "Plan and edit source with AI, review changes, run validations, use Design Studio, and checkpoint your work.", href: "/code", action: "Open FELTUS CODE", icon: "⌘" },
+    { category: "APP BACKEND", title: "FELTUS Backend", description: "A Supabase-style app backend: data models, app sign-in, and private files. Available components depend on the app.", href: "/backend", action: "Open FELTUS Backend", icon: "DB" },
+    { category: "APP HOSTING", title: "Host with FELTUS", description: "Use FELTUS runtime hosting, health checks, and supported recovery controls for eligible apps.", href: "/services?services=hosting", action: "Explore hosting", icon: "↗" }
+  ];
+  const startOptionCards = startOptions.map(option =>
+    `<article class="product-choice-card"><span class="product-choice-mark" aria-hidden="true">${option.icon}</span><p class="product-choice-category">${esc(option.category)}</p><h2>${esc(option.title)}</h2><p>${esc(option.description)}</p><a class="button ${option.primary ? "button-primary" : ""}" href="${option.href}" data-nav>${esc(option.action)}</a></article>`
+  ).join("");
+  const serviceCards = platformServices.map(service => {
+    const projectScoped = service.workspaceOnly === true || service.id === "developer_tools";
+    const href = service.id === "domains"
+      ? "/domains"
+      : service.id === "developer_tools"
+        ? "/code"
+        : service.id === "data_sign_in"
+          ? "/backend"
+          : projectScoped
+            ? "/apps"
+            : `/services?services=${encodeURIComponent(service.id)}`;
+    const action = service.id === "domains"
+      ? "Manage domains"
+      : service.id === "developer_tools"
+        ? "Open FELTUS CODE"
+        : service.id === "data_sign_in"
+          ? "Open FELTUS Backend"
+          : projectScoped
+            ? "Choose a project"
+            : "Explore service";
+    const title = service.id === "hosting"
+      ? "Host with FELTUS"
+      : service.name;
+    const supported = FELTUS_SUPPORTED_PLATFORM_SERVICE_IDS.includes(service.id) || projectScoped;
+    return `<article class="service-card card"><div class="service-card-top"><div><h3>${esc(title)}</h3><p>${esc(service.description)}</p></div><span class="service-status ${supported ? "available" : "unavailable"}">${esc(service.status)}</span></div><div class="service-card-actions"><a class="button button-quiet" href="${href}" data-nav>${action}</a></div></article>`;
+  }).join("");
+  const workspaceCards = pageGroups.map(group => {
+    const label = group.label[0] + group.label.slice(1).toLowerCase();
+    const features = group.pages.map(([key, name]) =>
+      key === "team" ? `${name} (feature-gated)` : name
+    ).join(" · ");
+    const description = group.label === "BUILD"
+      ? "Studio includes Create, Preview, Design, Connections, and Launch."
+      : "Open an app workspace to use these project features.";
+    return `<article class="service-card card"><div class="service-card-top"><div><h3>${esc(label)}</h3><p>${esc(features)}</p></div><span class="service-status available">Inside an app</span></div><p class="project-feature-description">${esc(description)}</p><div class="service-card-actions"><a class="button button-quiet" href="/apps" data-nav>Choose a project</a></div></article>`;
+  }).join("");
+  view.innerHTML = `<div class="main-wrap customer-home"><section class="card hero" aria-labelledby="home-start-title"><p class="eyebrow">FELTUS / CONTROL PLANE</p><h1 id="home-start-title" class="page-title">From idea to owner-controlled application.</h1><p class="page-lede">Choose the FELTUS product that fits the job: create an app, work in code, add its backend, or host it.</p><div class="home-primary-actions"><a class="button button-primary" href="/apps/new" data-nav>Start building</a><a class="button" href="/apps" data-nav>View projects</a></div></section><section class="product-choice-grid" aria-label="FELTUS products and starting points">${startOptionCards}</section><section class="home-feature-section" aria-labelledby="home-services-title"><div class="section-head"><div><h2 id="home-services-title" class="section-title">All FELTUS services</h2><p class="section-subtitle">Data & Sign-In, hosting, publishing, domains, backups, and project operations.</p></div><a class="button button-quiet" href="/services" data-nav>View service catalog</a></div><div class="service-grid home-service-grid">${serviceCards}</div><p class="home-feature-note">Availability depends on the selected app, provider, environment, and required authorization. Selecting a service does not start a build or deployment.</p></section><section class="home-feature-section" aria-labelledby="home-project-features-title"><div class="section-head"><div><h2 id="home-project-features-title" class="section-title">Inside a project</h2><p class="section-subtitle">Choose a project to open its full workspace. People/team tools are feature-gated.</p></div><a class="button button-quiet" href="/apps" data-nav>View projects</a></div><div class="service-grid home-project-feature-grid">${workspaceCards}</div></section></div>`;
 }
 
 function selectedServicesFromLocation() {
@@ -566,13 +605,28 @@ function scheduleHomeMetadata() {
 
 function renderApps() {
   topCreate.hidden = true;
+  const requestedFeature = new URLSearchParams(location.search).get("feature");
+  const feature = requestedFeature === "code" || requestedFeature === "backend" ? requestedFeature : null;
+  const featureName = feature === "code" ? "FELTUS CODE" : "FELTUS Backend";
   const filters = ["active", "draft", "archived", "all"];
   const apps = state.apps.filter(app => {
     const lifecycle = app.lifecycle_status || (app.setup_status === "archived" ? "archived" : "active");
     return state.filter === "all" || (state.filter === "archived" ? lifecycle === "archived" : state.filter === "active" ? lifecycle === "active" && !["draft", "configuring"].includes(app.setup_status) : lifecycle === "active" && ["draft", "configuring"].includes(app.setup_status));
   });
   const noProjects = state.apps.length === 0;
-  view.innerHTML = `<div class="main-wrap"><div class="page-heading"><p class="eyebrow">Workspace</p><h1 class="page-title">Projects</h1><p class="page-lede">Apps you build or bring to FELTUS.</p></div>${noProjects ? `<div class="empty-state"><strong>No projects yet.</strong>Build something with FELTUS or bring an app you already have.<div class="action-row" style="justify-content:center"><a class="button button-primary" href="/apps/new" data-nav>Build with FELTUS</a><a class="button" href="/apps/import" data-nav>Bring an app</a></div></div>` : `<div><div class="filter-row" role="group" aria-label="Filter projects">${filters.map(filter => `<button class="filter-button ${state.filter === filter ? "active" : ""}" type="button" data-filter="${filter}" aria-pressed="${state.filter === filter}">${filter === "all" ? "All projects" : filter === "draft" ? "Drafts" : filter[0].toUpperCase() + filter.slice(1)}</button>`).join("")}</div><section class="project-list home-section">${apps.length ? apps.map(app => projectRow(app, { actions: true })).join("") : `<div class="empty-state"><strong>No ${state.filter === "draft" ? "draft" : esc(state.filter)} projects</strong>Projects in this category will appear here.</div>`}</section>${deletionQueueSection()}</div>`}</div>`;
+  const heading = feature ? `Choose a project for ${featureName}` : "Projects";
+  const lede = feature === "code"
+    ? "Open FELTUS CODE in any project, or create/bring an app first."
+    : feature === "backend"
+      ? "Open this project’s backend data tools, or create/bring an app first."
+      : "Apps you build or bring to FELTUS.";
+  const featureActions = feature && !noProjects
+    ? `<div class="action-row"><a class="button button-primary" href="/apps/new" data-nav>Build a new app</a><a class="button" href="/apps/import" data-nav>Bring an app</a><a class="button button-quiet" href="/apps" data-nav>All projects</a></div>`
+    : "";
+  const emptyDescription = feature
+    ? `Create or bring an app to start using ${featureName}.`
+    : "Build something with FELTUS or bring an app you already have.";
+  view.innerHTML = `<div class="main-wrap"><div class="page-heading"><p class="eyebrow">${feature ? esc(featureName) : "Workspace"}</p><h1 class="page-title">${esc(heading)}</h1><p class="page-lede">${esc(lede)}</p>${featureActions}</div>${noProjects ? `<div class="empty-state"><strong>No projects yet.</strong>${esc(emptyDescription)}<div class="action-row" style="justify-content:center"><a class="button button-primary" href="/apps/new" data-nav>Build with FELTUS</a><a class="button" href="/apps/import" data-nav>Bring an app</a></div></div>` : `<div><div class="filter-row" role="group" aria-label="Filter projects">${filters.map(filter => `<button class="filter-button ${state.filter === filter ? "active" : ""}" type="button" data-filter="${filter}" aria-pressed="${state.filter === filter}">${filter === "all" ? "All projects" : filter === "draft" ? "Drafts" : filter[0].toUpperCase() + filter.slice(1)}</button>`).join("")}</div><section class="project-list home-section">${apps.length ? apps.map(app => projectRow(app, { actions: true, feature })).join("") : `<div class="empty-state"><strong>No ${state.filter === "draft" ? "draft" : esc(state.filter)} projects</strong>Projects in this category will appear here.</div>`}</section>${deletionQueueSection()}</div>`}</div>`;
   view.querySelectorAll("[data-filter]").forEach(button => button.addEventListener("click", () => { state.filter = button.dataset.filter; renderApps(); }));
   bindArchiveActions();
 }
@@ -980,7 +1034,8 @@ async function renderOverview(app) {
   const openAppControl = openAppUrl
     ? `<a class="button button-primary" href="${esc(openAppUrl)}" target="_blank" rel="noopener noreferrer">Open App</a>`
     : `<span class="button" aria-disabled="true" title="A healthy deployment and verified HTTPS domain are required">Open App · unavailable</span>`;
-  const page = `<div class="overview-grid"><section class="overview-card card"><div class="overview-identity"><span class="app-icon" style="color:${esc(app.accent_color || "var(--accent)")};background:${esc(app.accent_color || "#62D6C9")}18;border-color:${esc(app.accent_color || "#62D6C9")}35">${esc(app.app_icon || "✦")}</span><div><h1>${esc(app.app_name)}</h1><p>${esc(typeLabels[app.app_type] || "Application")}</p></div></div><div class="meta-list"><div class="meta-row"><span>App status</span><strong><i class="status-dot ${healthGood ? "online" : ""}"></i> ${esc(draft ? "Setup in progress" : healthLabel)}</strong></div><div class="meta-row"><span>Running in</span><strong>${esc(deployed ? ({ development: "Development", preview: "Preview", staging: "Staging", production: "Production" }[deployed.kind] || deployed.kind) : "No deployed environment")}</strong></div><div class="meta-row"><span>Created</span><strong>${esc(dateLabel(app.created_at))}</strong></div><div class="meta-row"><span>Last updated</span><strong>${esc(dateLabel(app.setup_updated_at || app.created_at))}</strong></div></div><div class="action-row">${draft ? `<a class="button button-primary" href="${resumeSetupPath(app)}" data-nav>Continue Setup</a>` : openAppControl}<a class="button" href="/apps/${encodeURIComponent(app.id)}/setup/basics" data-nav>Edit Setup</a></div></section><section class="overview-card card"><h2 class="section-title">What should I do next?</h2><p class="section-subtitle">${draft ? "Finish reviewing your app setup." : healthGood ? "Your latest environment reports healthy." : deployed ? "The latest environment is not reporting healthy." : "No deployment has been recorded for this app."}</p><div class="action-row">${nextAction}</div><div class="detail-grid" style="grid-template-columns:1fr 1fr;margin-top:20px"><div class="detail-tile"><span>Setup progress</span><strong>${draft ? `${progress} of ${SETUP_STEPS.length} steps` : "Complete"}</strong></div><div class="detail-tile"><span>Blueprint</span><strong>${blueprint ? `v${blueprint.version}` : stateResult ? "Not saved" : "State unavailable"}</strong></div><div class="detail-tile"><span>Repository</span><strong>${esc(repositoryStatus)}</strong></div><div class="detail-tile"><span>Information categories</span><strong>${Number.isInteger(modelCount) ? modelCount : "Not verified"}</strong></div><div class="detail-tile"><span>AI runtime</span><strong>${esc(aiHealth.status || "Unknown")}</strong></div><div class="detail-tile"><span>Environment health</span><strong>${esc(healthLabel)}</strong></div></div></section></div><section class="overview-card card" style="margin-top:16px"><div class="section-head"><div><h2 class="section-title">Recent activity</h2><p class="section-subtitle">Updates for this application.</p></div>${state.activity.length ? `<a class="button button-quiet" href="/apps/${encodeURIComponent(app.id)}/activity" data-nav>View activity</a>` : ""}</div>${activitySection()}</section>`;
+  const projectProductDirectory = `<section class="overview-card project-product-directory" aria-labelledby="project-products-title"><div class="section-head"><div><h2 id="project-products-title" class="section-title">FELTUS products for this app</h2><p class="section-subtitle">The coding workspace and app backend are separate tools.</p></div></div><div class="project-product-grid"><article class="project-product-card"><p class="eyebrow">AI CODING WORKSPACE</p><h3>FELTUS CODE</h3><p>Work with app source using AI-assisted plans and edits, reviewable changes, validations, Preview, Design Studio, and checkpoints.</p><a class="button button-primary" href="/apps/${encodeURIComponent(app.id)}/code" data-nav>Open FELTUS CODE</a></article><article class="project-product-card"><p class="eyebrow">APP BACKEND · DATA & SIGN-IN</p><h3>FELTUS Backend</h3><p>Supabase-style capabilities include app data models and row-level access. App sign-in and private files are backend components when enabled; they are not configured on the data-model screen.</p><div class="action-row"><a class="button button-primary" href="/apps/${encodeURIComponent(app.id)}/data" data-nav>Manage app data</a><a class="button button-quiet" href="/services?services=data_sign_in" data-nav>Backend services</a></div><p class="project-product-note">Relationships and Storage & Backup are under Project features.</p></article></div></section>`;
+  const page = `<div class="overview-grid"><section class="overview-card card"><div class="overview-identity"><span class="app-icon" style="color:${esc(app.accent_color || "var(--accent)")};background:${esc(app.accent_color || "#62D6C9")}18;border-color:${esc(app.accent_color || "#62D6C9")}35">${esc(app.app_icon || "✦")}</span><div><h1>${esc(app.app_name)}</h1><p>${esc(typeLabels[app.app_type] || "Application")}</p></div></div><div class="meta-list"><div class="meta-row"><span>App status</span><strong><i class="status-dot ${healthGood ? "online" : ""}"></i> ${esc(draft ? "Setup in progress" : healthLabel)}</strong></div><div class="meta-row"><span>Running in</span><strong>${esc(deployed ? ({ development: "Development", preview: "Preview", staging: "Staging", production: "Production" }[deployed.kind] || deployed.kind) : "No deployed environment")}</strong></div><div class="meta-row"><span>Created</span><strong>${esc(dateLabel(app.created_at))}</strong></div><div class="meta-row"><span>Last updated</span><strong>${esc(dateLabel(app.setup_updated_at || app.created_at))}</strong></div></div><div class="action-row">${draft ? `<a class="button button-primary" href="${resumeSetupPath(app)}" data-nav>Continue Setup</a>` : openAppControl}<a class="button" href="/apps/${encodeURIComponent(app.id)}/setup/basics" data-nav>Edit Setup</a></div></section><section class="overview-card card"><h2 class="section-title">What should I do next?</h2><p class="section-subtitle">${draft ? "Finish reviewing your app setup." : healthGood ? "Your latest environment reports healthy." : deployed ? "The latest environment is not reporting healthy." : "No deployment has been recorded for this app."}</p><div class="action-row">${nextAction}</div><div class="detail-grid" style="grid-template-columns:1fr 1fr;margin-top:20px"><div class="detail-tile"><span>Setup progress</span><strong>${draft ? `${progress} of ${SETUP_STEPS.length} steps` : "Complete"}</strong></div><div class="detail-tile"><span>Blueprint</span><strong>${blueprint ? `v${blueprint.version}` : stateResult ? "Not saved" : "State unavailable"}</strong></div><div class="detail-tile"><span>Repository</span><strong>${esc(repositoryStatus)}</strong></div><div class="detail-tile"><span>Information categories</span><strong>${Number.isInteger(modelCount) ? modelCount : "Not verified"}</strong></div><div class="detail-tile"><span>AI runtime</span><strong>${esc(aiHealth.status || "unknown")}</strong></div><div class="detail-tile"><span>Environment health</span><strong>${esc(healthLabel)}</strong></div></div></section></div>${projectProductDirectory}<section class="overview-card card" style="margin-top:16px"><div class="section-head"><div><h2 class="section-title">Recent activity</h2><p class="section-subtitle">Updates for this application.</p></div>${state.activity.length ? `<a class="button button-quiet" href="/apps/${encodeURIComponent(app.id)}/activity" data-nav>View activity</a>` : ""}</div>${activitySection()}</section>`;
   renderWorkspaceShell(app, "overview", page);
 }
 
@@ -1005,19 +1060,206 @@ function renderWorkspaceShell(app, page, content) {
   }).join("");
   const primaryPages = [
     { key: "home", label: "Home", href: "/apps", active: false },
-    { key: "create", label: "Create", href: `${appPath}/code`, active: page === "code" && !["preview", "design", "data", "launch"].includes(requestedPane) },
+    { key: "create", label: "Create", displayLabel: "FELTUS CODE", href: `${appPath}/code`, active: page === "code" && !["preview", "design", "data", "launch"].includes(requestedPane) },
     { key: "preview", label: "Preview", href: `${appPath}/code?pane=preview`, active: page === "code" && requestedPane === "preview" },
     { key: "design", label: "Design", href: `${appPath}/code?pane=design`, active: page === "code" && requestedPane === "design" },
     { key: "connections", label: "Connections", href: `${appPath}/relationships`, active: page === "relationships" },
     { key: "launch", label: "Launch", href: `${appPath}/code?pane=launch`, active: page === "code" && requestedPane === "launch" },
     { key: "my-app", label: "My App", href: appPath, active: page === "overview" }
   ];
-  const primaryNav = primaryPages.map(item => `<a class="primary-app-link ${item.active ? "active" : ""}" href="${item.href}" data-nav ${item.active ? 'aria-current="page"' : ""}>${item.label}</a>`).join("");
+  const primaryNav = primaryPages.map(item => `<a class="primary-app-link ${item.active ? "active" : ""}" href="${item.href}" data-nav ${item.active ? 'aria-current="page"' : ""}>${item.displayLabel || item.label}</a>`).join("");
   const groups = pageGroups.map(group => ({
     ...group,
     pages: group.pages.filter(([key]) => key !== "team" || state.features.teams === true)
   })).filter(group => group.pages.length).map(group => `<div class="workspace-nav-label">${group.label}</div><nav>${group.pages.map(([key, label, icon]) => `<a class="workspace-link ${page === key ? "active" : ""}" href="${key === "overview" ? appPath : `${appPath}/${key}`}" data-nav ${page === key ? 'aria-current="page"' : ""}><span class="workspace-link-icon">${icon}</span>${label}</a>`).join("")}</nav>`).join("");
-  view.innerHTML = `<div class="workspace-layout"><header class="workspace-topbar"><a class="workspace-heading" href="${appPath}" data-nav><span class="app-icon" style="color:${esc(app.accent_color || "var(--accent)")}">${esc(app.app_icon || "✦")}</span><span><strong>${esc(app.app_name)}</strong><small>Application workspace</small></span></a><nav class="primary-app-nav" aria-label="Application">${primaryNav}</nav><label class="workspace-switcher"><span>Project</span><select class="select" data-workspace-switcher aria-label="Switch project">${projectOptions}</select></label><details class="workspace-advanced"><summary>Advanced</summary><div class="workspace-advanced-menu">${groups}<a class="muted-line" href="/apps" data-nav>All apps</a></div></details></header><section class="workspace-content">${content}</section></div>`;
+  view.innerHTML = `<div class="workspace-layout"><header class="workspace-topbar"><a class="workspace-heading" href="${appPath}" data-nav><span class="app-icon" style="color:${esc(app.accent_color || "var(--accent)")}">${esc(app.app_icon || "✦")}</span><span><strong>${esc(app.app_name)}</strong><small>Application workspace</small></span></a><nav class="primary-app-nav" aria-label="Application">${primaryNav}</nav><label class="workspace-switcher"><span>Project</span><select class="select" data-workspace-switcher aria-label="Switch project">${projectOptions}</select></label><details class="workspace-advanced"><summary>Project features</summary><div class="workspace-advanced-menu">${groups}<a class="muted-line" href="/apps" data-nav>All apps</a></div></details></header><section class="workspace-content">${content}</section></div>`;
+}
+
+const standaloneBackendSections = [
+  ["tables", "Table Editor & Schema"],
+  ["sql", "SQL Editor"],
+  ["auth", "Authentication & Users"],
+  ["storage", "Storage Buckets"],
+  ["realtime", "Realtime Inspector"],
+  ["webhooks", "Webhooks"],
+  ["functions", "Functions"],
+  ["api", "API & SDK Docs"]
+];
+
+function activeStandaloneApps() {
+  return state.apps
+    .filter(app => (app.lifecycle_status || "active") === "active" &&
+      app.setup_status !== "archived")
+    .sort((left, right) =>
+      Date.parse(right.setup_updated_at || right.updated_at || right.created_at || "") -
+      Date.parse(left.setup_updated_at || left.updated_at || left.created_at || "")
+    );
+}
+
+function standaloneProjectOptions(apps, app) {
+  return apps.map(item =>
+    `<option value="${esc(item.id)}" ${item.id === app?.id ? "selected" : ""}>${esc(item.app_name)}</option>`
+  ).join("");
+}
+
+function standaloneHeader(product, apps, app, section) {
+  const isCode = product === "code";
+  const projectPath = app
+    ? isCode
+      ? `/code/${encodeURIComponent(app.id)}`
+      : `/backend/${encodeURIComponent(app.id)}/${encodeURIComponent(section)}`
+    : isCode ? "/code" : `/backend?section=${encodeURIComponent(section)}`;
+  const options = standaloneProjectOptions(apps, app);
+  const switcher = `<label class="standalone-project-switcher"><span>Project</span><select class="select" data-standalone-project-switcher data-product="${product}" data-section="${esc(section)}" aria-label="Switch project" ${apps.length ? "" : "disabled"}>${apps.length ? options : '<option value="">No active projects</option>'}</select></label>`;
+  const productStatus = !isCode && app
+    ? app.setup_data?.platform_services?.selected_service_ids?.includes("data_sign_in")
+      ? `<span class="cap-status ready">Data &amp; Sign-In enabled</span>`
+      : `<button class="button button-quiet" type="button" data-enable-backend>Enable Data &amp; Sign-In</button>`
+    : !isCode ? `<span class="cap-status">Choose a project</span>` : "";
+  const connectHref = app ? `/apps/${encodeURIComponent(app.id)}/source` : "/apps/import";
+  return `<header class="standalone-header"><a class="standalone-product-title" href="${projectPath}" data-nav>${isCode ? "FELTUS CODE" : "FELTUS Backend"}</a>${switcher}<div class="standalone-header-actions">${productStatus}${isCode ? `<a class="button button-quiet" href="${connectHref}" data-nav>Connect GitHub Repo</a>` : ""}<button class="button button-primary" type="button" data-standalone-create="${product}">${isCode ? "+ New Coding Workspace" : "+ New Backend Project"}</button></div></header>`;
+}
+
+async function ensureCodeWorkspace(app) {
+  const status = await api(`/api/code/workspace?app_id=${encodeURIComponent(app.id)}`);
+  if (status.initialized === true && status.git_available === true) return;
+  await api("/api/code/workspace", {
+    method: "POST",
+    body: JSON.stringify({ app_id: app.id, action: "initialize", title: app.app_name })
+  });
+}
+
+async function renderStandaloneWorkspace(route) {
+  topCreate.hidden = true;
+  const product = route.kind === "standalone-code" ? "code" : "backend";
+  const isCode = product === "code";
+  const apps = activeStandaloneApps();
+  const requestedSection = !isCode
+    ? route.section || new URLSearchParams(location.search).get("section") || "tables"
+    : "tables";
+  const section = standaloneBackendSections.some(([key]) => key === requestedSection) ? requestedSection : "tables";
+  let app = route.appId ? apps.find(item => item.id === route.appId) || null : apps[0] || null;
+  if (route.appId && !app) {
+    view.innerHTML = `<div class="standalone-product-shell">${standaloneHeader(product, apps, null, section)}<div class="main-wrap"><div class="error-banner" role="alert">This project is unavailable or is not active.</div><a class="button button-quiet" href="${isCode ? "/code" : "/backend"}" data-nav>Choose another project</a></div></div>`;
+    return;
+  }
+  if (app) {
+    state.app = app;
+    if (UUID_PATTERN.test(String(app.organization_id || ""))) state.activeOrganizationId = app.organization_id;
+  }
+
+  if (isCode) {
+    let workspaceError = "";
+    if (app) {
+      try { await ensureCodeWorkspace(app); }
+      catch (error) { workspaceError = error.message || "The private code workspace could not be initialized."; }
+    }
+    const workspace = app
+      ? workspaceError
+        ? `<div class="standalone-code-message"><div class="error-banner" role="alert">${esc(workspaceError)}</div><button class="button button-primary" type="button" data-retry-code-workspace>Retry workspace setup</button><a class="button button-quiet" href="/apps/${encodeURIComponent(app.id)}/source" data-nav>Connect GitHub Repo</a></div>`
+        : `<iframe title="FELTUS CODE workspace for ${esc(app.app_name)}" src="/api/code/ui?app_id=${encodeURIComponent(app.id)}&amp;embedded=1" referrerpolicy="no-referrer"></iframe>`
+      : `<div class="empty-state"><strong>No active project yet.</strong>Create a coding workspace to open FELTUS CODE, or connect an existing GitHub repository.<div class="action-row" style="justify-content:center"><button class="button button-primary" type="button" data-standalone-create="code">+ New Coding Workspace</button><a class="button" href="/apps/import" data-nav>Connect GitHub Repo</a></div></div>`;
+    view.innerHTML = `<div class="standalone-product-shell standalone-code-shell">${standaloneHeader(product, apps, app, section)}<main class="standalone-code-content">${workspace}</main></div>`;
+    view.querySelector("[data-retry-code-workspace]")?.addEventListener("click", () => renderStandaloneWorkspace(route));
+    return;
+  }
+
+  const enabled = app?.setup_data?.platform_services?.selected_service_ids?.includes("data_sign_in") === true;
+  view.innerHTML = `<div class="standalone-product-shell standalone-backend-shell">${standaloneHeader(product, apps, app, section)}<div class="standalone-backend-layout"><aside class="standalone-backend-sidebar"><nav aria-label="Backend features">${standaloneBackendSections.map(([key, label]) => {
+    const href = app ? `/backend/${encodeURIComponent(app.id)}/${key}` : `/backend?section=${key}`;
+    return `<a class="standalone-backend-link ${key === section ? "active" : ""}" href="${href}" data-nav ${key === section ? 'aria-current="page"' : ""}>${label}</a>`;
+  }).join("")}</nav></aside><main class="standalone-backend-content">${app ? `<div class="standalone-backend-heading"><div><p class="eyebrow">${esc(app.app_name)}</p><h1>${esc(standaloneBackendSections.find(([key]) => key === section)?.[1] || "Table Editor & Schema")}</h1></div>${enabled ? `<span class="cap-status ready">Data &amp; Sign-In enabled</span>` : `<span class="cap-status unavailable">Data &amp; Sign-In not enabled</span>`}</div><div class="standalone-backend-panel" data-standalone-backend-panel><div class="loading-card">Loading ${esc(standaloneBackendSections.find(([key]) => key === section)?.[1] || "backend")}…</div></div>` : `<div class="empty-state"><strong>No active project yet.</strong>Create a Backend project to open the table editor, SQL, auth, storage, realtime, webhooks, functions, and SDK tools.<div class="action-row" style="justify-content:center"><button class="button button-primary" type="button" data-standalone-create="backend">+ New Backend Project</button><a class="button button-quiet" href="/apps" data-nav>Browse projects</a></div></div>`}</main></div></div>`;
+  if (!app) return;
+  if (!enabled) {
+    view.querySelector("[data-enable-backend]")?.addEventListener("click", async event => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      const status = view.querySelector(".standalone-backend-heading .cap-status");
+      try {
+        const serviceIds = [...new Set([...(app.setup_data?.platform_services?.selected_service_ids || []), "data_sign_in", "storage_backup"])];
+        await api(`/api/apps/${encodeURIComponent(app.id)}/services`, {
+          method: "PUT",
+          body: JSON.stringify({ service_ids: serviceIds })
+        });
+        const refreshedApp = await loadApp(app.id);
+        state.apps = state.apps.map(item => item.id === refreshedApp.id ? refreshedApp : item);
+        await renderStandaloneWorkspace({ ...route, appId: app.id, section });
+      } catch (error) {
+        if (status) {
+          status.textContent = error.message || "Could not enable Data & Sign-In";
+          status.classList.add("unavailable");
+        }
+        button.disabled = false;
+      }
+    });
+  }
+  const panelRoot = view.querySelector("[data-standalone-backend-panel]");
+  if (panelRoot) {
+    const capabilityUi = await loadCapabilityUI();
+    panelRoot.innerHTML = await capabilityUi.renderStandaloneBackendPanel(app, section);
+    await capabilityUi.mountCapabilityPanel(panelRoot, app, "data", "workspace", () => renderRoute());
+  }
+}
+
+function openStandaloneCreate(product) {
+  view.querySelector("[data-standalone-create-dialog]")?.remove();
+  const isCode = product === "code";
+  const title = isCode ? "New Coding Workspace" : "New Backend Project";
+  view.insertAdjacentHTML("beforeend", `<div class="standalone-modal-backdrop" data-standalone-create-dialog><section class="standalone-create-dialog" role="dialog" aria-modal="true" aria-labelledby="standalone-create-title"><button class="standalone-modal-close" type="button" data-standalone-close aria-label="Close">×</button><p class="eyebrow">${isCode ? "FELTUS CODE" : "FELTUS BACKEND"}</p><h2 id="standalone-create-title">${title}</h2><p class="section-subtitle">${isCode ? "Create a project and initialize its private Git workspace." : "Create a project with Data & Sign-In and Storage & Backup enabled."}</p><form data-standalone-create-form="${product}"><label class="field"><span>Project name</span><input class="input" name="app_name" maxlength="200" required placeholder="${isCode ? "My coding workspace" : "My backend project"}"></label><label class="field"><span>Description <small>(optional)</small></span><textarea class="textarea" name="description" maxlength="2000"></textarea></label><p class="field-error" data-standalone-create-error role="alert"></p><div class="action-row"><button class="button button-primary" type="submit">${isCode ? "Create workspace" : "Create Backend project"}</button><button class="button button-quiet" type="button" data-standalone-close>Cancel</button></div></form></section></div>`);
+  view.querySelector('[data-standalone-create-form] [name="app_name"]')?.focus();
+  const form = view.querySelector("[data-standalone-create-form]");
+  form?.addEventListener("submit", async event => {
+    event.preventDefault();
+    const submit = form.querySelector('[type="submit"]');
+    const feedback = form.querySelector("[data-standalone-create-error]");
+    submit.disabled = true;
+    submit.textContent = "Creating…";
+    if (feedback) feedback.textContent = "";
+    try {
+      let app = form.dataset.createdAppId
+        ? state.apps.find(item => item.id === form.dataset.createdAppId)
+        : null;
+      if (!app) {
+        const result = await api("/api/apps", {
+          method: "POST",
+          body: JSON.stringify({
+            app_name: form.elements.app_name.value,
+            description: form.elements.description.value,
+            app_type: isCode ? "web_application" : "data_application",
+            app_icon: isCode ? "⌘" : "▤",
+            accent_color: "#62D6C9",
+            creation_path: "build_with_feltus",
+            standalone_product: product,
+            continue_setup: false
+          })
+        });
+        app = result.app;
+        form.dataset.createdAppId = app.id;
+        state.apps.unshift(app);
+      }
+      if (isCode) {
+        await api("/api/code/workspace", {
+          method: "POST",
+          body: JSON.stringify({ app_id: app.id, action: "initialize", title: app.app_name })
+        });
+      } else {
+        await api(`/api/apps/${encodeURIComponent(app.id)}/services`, {
+          method: "PUT",
+          body: JSON.stringify({ service_ids: ["data_sign_in", "storage_backup"] })
+        });
+        app = await loadApp(app.id);
+      }
+      view.querySelector("[data-standalone-create-dialog]")?.remove();
+      navigate(isCode ? `/code/${encodeURIComponent(app.id)}` : `/backend/${encodeURIComponent(app.id)}/tables`);
+      showToast(isCode ? "Coding workspace is ready." : "Backend project is ready.");
+    } catch (error) {
+      if (feedback) feedback.textContent = form.dataset.createdAppId
+        ? `Project created, but product setup did not finish. ${error.message}`
+        : error.message;
+      submit.disabled = false;
+      submit.textContent = form.dataset.createdAppId ? "Retry setup" : isCode ? "Create workspace" : "Create Backend project";
+    }
+  });
 }
 
 function replaceWorkspaceContent(content) {
@@ -1327,8 +1569,24 @@ async function renderRoute() {
   const route = resolveAppRoute(location.pathname);
   state.route = route;
   document.body.classList.toggle("code-workspace-route", route.kind === "workspace-page" && route.page === "code");
+  document.body.classList.toggle("standalone-code-route", route.kind === "standalone-code");
+  document.body.classList.toggle("standalone-backend-route", route.kind === "standalone-backend");
+  document.body.classList.toggle("backend-workspace-route", route.kind === "standalone-backend" || route.kind === "workspace-page" && route.page === "data");
   document.body.classList.toggle("app-workspace-route", ["new-basics", "setup-step", "app-overview", "workspace-page", "deletion-status"].includes(route.kind));
-  const navSection = route.kind === "home" ? "home"
+  const projectFeature = route.kind === "apps"
+    ? new URLSearchParams(location.search).get("feature")
+    : route.kind === "standalone-code"
+      ? "code"
+      : route.kind === "standalone-backend"
+        ? "backend"
+    : route.kind === "workspace-page" && route.page === "code"
+      ? "code"
+      : route.kind === "workspace-page" && route.page === "data"
+        ? "backend"
+        : null;
+  const navSection = projectFeature === "code" ? "code"
+    : projectFeature === "backend" ? "backend"
+      : route.kind === "home" ? "home"
     : ["services", "services-use"].includes(route.kind) ? "services"
       : route.kind === "domains" ? "domains"
         : route.kind === "activity" ? "activity"
@@ -1344,14 +1602,15 @@ async function renderRoute() {
   if (route.kind !== "home") homeMetadataGeneration += 1;
   view.setAttribute("aria-busy", "true");
   try {
-    if (["home", "apps", "services-use", "domains", "activity"].includes(route.kind)) {
+    if (["home", "apps", "services-use", "domains", "activity", "standalone-code", "standalone-backend"].includes(route.kind)) {
       await loadApps();
       if (route.kind === "home") {
         await renderHome();
       } else if (route.kind === "apps") renderApps();
       else if (route.kind === "services-use") await renderServicesUse();
       else if (route.kind === "domains") await renderDomains();
-      else await renderActivityPage();
+      else if (route.kind === "activity") await renderActivityPage();
+      else await renderStandaloneWorkspace(route);
     } else if (route.kind === "usage") {
       renderUsage();
     } else if (route.kind === "settings") {
@@ -1375,6 +1634,15 @@ async function renderRoute() {
 }
 
 document.addEventListener("click", event => {
+  const standaloneCreate = event.target.closest("[data-standalone-create]");
+  if (standaloneCreate) {
+    openStandaloneCreate(standaloneCreate.dataset.standaloneCreate);
+    return;
+  }
+  if (event.target.closest("[data-standalone-close]")) {
+    view.querySelector("[data-standalone-create-dialog]")?.remove();
+    return;
+  }
   const serviceToggle = event.target.closest("[data-service-toggle]");
   if (serviceToggle) {
     const id = serviceToggle.dataset.serviceToggle;
@@ -1398,6 +1666,18 @@ document.addEventListener("click", event => {
 });
 
 document.addEventListener("change", event => {
+  const standaloneSwitcher = event.target.closest("[data-standalone-project-switcher]");
+  if (standaloneSwitcher) {
+    const app = state.apps.find(item => item.id === standaloneSwitcher.value);
+    if (!app) return;
+    state.activeOrganizationId = UUID_PATTERN.test(String(app.organization_id || ""))
+      ? app.organization_id
+      : state.session?.tenant?.organization_id || null;
+    navigate(standaloneSwitcher.dataset.product === "code"
+      ? `/code/${encodeURIComponent(app.id)}`
+      : `/backend/${encodeURIComponent(app.id)}/${encodeURIComponent(standaloneSwitcher.dataset.section || "tables")}`);
+    return;
+  }
   const switcher = event.target.closest("[data-workspace-switcher]");
   if (!switcher) return;
   const app = state.apps.find(item => item.id === switcher.value);

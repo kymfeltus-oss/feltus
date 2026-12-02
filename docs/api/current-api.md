@@ -25,6 +25,15 @@ Requests with an unapproved `Origin` are rejected. Mutating operations use JSON 
 | `GET`, `POST` | `/api/apps` | Owner | List owned applications or create an application. |
 | `GET` | `/api/apps/:id` | Owner | Read one owned application and its persisted setup state. |
 | `PATCH` | `/api/apps/:id/setup` | Owner | Save app basics, setup choices, completed steps, and the resume step. Secret-like setup keys are rejected. |
+| `GET` | `/api/apps/:id/sdk.js` | Public module; app calls require an active generated-app session | Serve the zero-dependency generated-app SDK for that app. |
+| `GET` | `/api/apps/:id/auth/realtime` | Active generated-app user | Subscribe to registered model changes through an app-scoped SSE stream; row visibility is rechecked with the user's access token. |
+| `POST` | `/api/apps/:id/auth/functions/:name` | Active generated-app user | Invoke a configured declarative CRUD function through the user's RLS-scoped access token; updates and deletes require explicit equality filters. Arbitrary JavaScript is not executed. |
+| `GET`, `POST`, `DELETE` | `/api/apps/:id/webhooks` | Application owner | Read, register, or delete signed database webhooks; endpoints must use public HTTPS, and signing keys are referenced by Project Secret name. |
+| `POST` | `/api/apps/:id/webhooks/:id/test` | Application owner | Send a test event to one configured webhook. |
+| `GET`, `POST`, `DELETE` | `/api/apps/:id/functions` | Application owner | Read, add, or delete bounded declarative database functions stored in app setup data. |
+| `POST` | `/api/apps/:id/functions/:name/invoke` | Application owner | Test a configured declarative CRUD function under the owner's database identity. |
+| `GET` | `/api/apps/:id/realtime` | Application owner | Subscribe to registered model changes through an owner-authorized SSE stream. |
+| `POST` | `/api/apps/:id/sql` | Application owner | Execute one bounded SQL statement against only this app's registered `fm_*` tables through the SQL RPC. |
 | `GET`, `PUT` | `/api/apps/:id/infrastructure` | Application owner | Read or explicitly configure component ownership in `feltus.infrastructure/v1`; managed build/deployment mutations are blocked for customer- or externally managed components. |
 | `GET` | `/api/apps/:id/infrastructure-registrations` | Authorized app user | Read this app's registered services and environments, including ownership and the latest endpoint observation. |
 | `POST` | `/api/apps/:id/infrastructure-registrations` | Application owner | Save a metadata-only service or environment record. Only explicitly entered public HTTP(S) base addresses receive a bounded, unauthenticated `HEAD` check. |
@@ -85,6 +94,7 @@ Requests with an unapproved `Origin` are rejected. Mutating operations use JSON 
 | `GET`, `POST`, `PATCH`, `DELETE` | `/api/models` | Owner | Read/create models, update custom fields, or remove one confirmed custom field after dependency and state checks. |
 | `GET` | `/api/models/field-impact` | Owner | Inspect stored values and relationship dependencies before removing a custom field. |
 | `POST` | `/api/models/rls` | Owner | Update row-level security settings for an authorized model. |
+| `GET`, `POST`, `PATCH`, `DELETE` | `/api/models/:id/rows` | Application owner | Browse or change rows in a registered physical model table with app scoping and explicit filters for mutations. |
 | `GET`, `POST` | `/api/assets` | Owner | Read or create project assets. |
 
 My Services and My Environment records are stored app-scoped in application setup data and are also returned by `feltus.infrastructure/v1`. Database, sign-in, and storage entries are metadata only; no external credentials or provider mutations are supported. Endpoint statuses mean `Not checked`, `Reachable`, `Needs attention`, or `Unavailable` and reflect the saved observation, not an integration or deployment claim.

@@ -6,7 +6,11 @@ import { fileURLToPath } from "node:url";
 import { AI_CAPABILITIES, routeModel } from "../src/lib/feltus-ai-router.js";
 import { resolveAIEndpointPolicy } from "../src/lib/feltus-ai-policy.js";
 import { loadAuthorizedAIHistory } from "../src/lib/feltus-ai-history.js";
-import { composeAIPrompt } from "../src/lib/feltus-ai-prompt.js";
+import {
+  appendCodebaseBlueprintToSystemPrompt,
+  composeAIPrompt,
+  formatCodebaseBlueprint
+} from "../src/lib/feltus-ai-prompt.js";
 import { FeltusAI } from "../src/lib/feltus-ai.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -567,6 +571,42 @@ await checkAsync("external trusted endpoint requires HTTPS and an exact approved
   assert.equal(policy.sendProjectContext, true);
 });
 
+check("AI project code context is delimited, bounded, and loaded through project-code authorization", () => {
+  const contextMap = [{
+    path: "src/app.js",
+    name: "app.js",
+    size: 128,
+    exportsAndFunctions: ["startApp", "renderWorkspace"]
+  }];
+  const blueprint = formatCodebaseBlueprint(contextMap);
+  assert.match(blueprint, /^<PROJECT_CODE_BLUEPRINT>/);
+  assert.match(blueprint, /FILE_PATH: `src\/app\.js` \(128 bytes\)/);
+  assert.match(blueprint, /`startApp` — `src\/app\.js`/);
+  assert.match(blueprint, /parameter signatures are not provided/);
+
+  const truncated = formatCodebaseBlueprint(
+    Array.from({ length: 20 }, (_, index) => ({
+      path: `src/file-${index}.js`,
+      size: 1,
+      exportsAndFunctions: [`run${index}`]
+    })),
+    512
+  );
+  assert.ok(truncated.length <= 512);
+  assert.match(truncated, /<\/PROJECT_CODE_BLUEPRINT>$/);
+  assert.throws(
+    () => formatCodebaseBlueprint([{ path: "../outside.js", exportsAndFunctions: [] }]),
+    /relative to the workspace/
+  );
+  assert.match(server, /authorizedCodeProject\(appId, "canViewCode"\)/);
+  assert.match(server, /loadAIProjectContextMap\(appId, policy\)/);
+  assert.equal((server.match(/systemPrompt: runtimeSystemInstructions/g) || []).length, 2);
+
+  const systemPrompt = appendCodebaseBlueprintToSystemPrompt("Existing system instructions", contextMap);
+  assert.ok(systemPrompt.startsWith("Existing system instructions\n\n<PROJECT_CODE_BLUEPRINT>"));
+  assert.ok(systemPrompt.length <= 12000);
+});
+
 await checkAsync("cross-project AI conversation history cannot load or enter a prompt", async () => {
   const projectId = "project-a";
   const otherProjectId = "project-b";
@@ -708,7 +748,7 @@ check("AI endpoint trust and data-sharing configuration is documented and bounde
   assert.match(history, /slice\(0, maxMessages\)/);
   assert.match(prompt, /RECENT AUTHORIZED CONVERSATION/);
   assert.match(prompt, /RETRIEVED PROJECT\/DOCUMENT CONTEXT/);
-  assert.match(compose, /FELTUS_AI_ENDPOINT_TRUST: \$\{FELTUS_AI_ENDPOINT_TRUST:-external_unverified\}/);
+  assert.match(compose, /FELTUS_AI_ENDPOINT_TRUST: \$\{FELTUS_AI_ENDPOINT_TRUST:-private_managed\}/);
   assert.match(compose, /FELTUS_AI_SEND_HISTORY: \$\{FELTUS_AI_SEND_HISTORY:-false\}/);
 });
 

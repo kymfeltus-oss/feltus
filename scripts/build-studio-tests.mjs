@@ -12,7 +12,7 @@ import { applyChangeSet, resolveChangeSetSelection, reviewChangeSet, undoChangeS
 import { createFileTools } from "../src/feltus-code/server/file-tools.mjs";
 import { createTaskRunner } from "../src/feltus-code/server/task-runner.mjs";
 import { buildStudioContext } from "../src/feltus-code/server/studio-context.mjs";
-import { createCodeAgent } from "../src/feltus-code/server/agent.mjs";
+import { createCodeAgent, looksLikePlaceholderImplementation } from "../src/feltus-code/server/agent.mjs";
 import { createFeltusCodeAIGateway } from "../src/feltus-code/server/ai-gateway.mjs";
 import { runStudioAgent } from "../src/feltus-code/server/studio-workflow.mjs";
 import { createPreviewManager } from "../src/feltus-code/server/preview-manager.mjs";
@@ -95,6 +95,28 @@ const localGitHistory = await localCode.gitLog({ limit: 100 });
 assert.match(localGitStatus.stdout, /^## main\s*$/m);
 assert.match(localGitHistory.stdout, /Initialize local CODE fixture/);
 
+const placeholderAssetWorkspace = path.join(tempRoot, "placeholder-assets");
+await fs.mkdir(placeholderAssetWorkspace, { recursive: true });
+await fs.writeFile(path.join(placeholderAssetWorkspace, "index.html"), "<!doctype html><html><body><main><h1>Asset checks</h1></main></body></html>\n");
+await fs.writeFile(path.join(placeholderAssetWorkspace, "empty.css"), "/* TODO */\n");
+await fs.writeFile(path.join(placeholderAssetWorkspace, "stub.js"), "// TODO\n");
+const placeholderAssetCode = createFeltusCodeHandlers({ repoRoot: placeholderAssetWorkspace });
+const placeholderAssetFiles = createFileTools({ repoRoot: placeholderAssetWorkspace });
+const placeholderAssetSource = await placeholderAssetFiles.inspect("index.html");
+for (const assetRef of ["empty.css", "stub.js"]) {
+  const htmlWithAsset = `<!doctype html><html><head>${assetRef.endsWith(".css") ? `<link rel="stylesheet" href="${assetRef}">` : ""}</head><body><main><h1>Asset checks</h1>${assetRef.endsWith(".js") ? `<script src="${assetRef}"></script>` : ""}</main></body></html>\n`;
+  await assert.rejects(
+    () => placeholderAssetCode.validateChangeSet({
+      task: "npm-check",
+      changeSet: {
+        summary: "Reference an existing placeholder asset",
+        operations: [{ id: "index", type: "update", path: "index.html", before_sha256: placeholderAssetSource.sha256, content: htmlWithAsset, reason: "Validate referenced assets", agent: "code-agent" }]
+      }
+    }),
+    error => error.code === "AI_CHANGE_SET_PLACEHOLDER_RESPONSE"
+  );
+}
+
 const emptyWorkspace = path.join(tempRoot, "empty-new-app-workspace");
 await fs.mkdir(emptyWorkspace, { recursive: true });
 const emptyCode = createFeltusCodeHandlers({ repoRoot: emptyWorkspace });
@@ -116,6 +138,20 @@ const genericContext = await buildStudioContext({
   capabilities: owner,
   prompt: "Create the initial responsive application structure"
 });
+const backendContext = await buildStudioContext({
+  repoRoot: genericWorkspace,
+  app: {
+    ...genericApp,
+    setup_data: {
+      platform_services: { selected_service_ids: ["data_sign_in"] },
+      backend_functions: [{ name: "lookup_customer" }, { name: "invalid name" }]
+    }
+  },
+  capabilities: owner,
+  prompt: "Add realtime customer updates"
+});
+assert.equal(backendContext.app.realtime, true);
+assert.deepEqual(backendContext.app.functions, ["lookup_customer"]);
 const structuredRequests = [];
 const focusedRequests = [];
 let genericCompletion = 0;
@@ -162,8 +198,10 @@ const genericProposal = await genericAgent.proposeChangeSet({ prompt: "Implement
 assert.ok(genericProposal.operations.every(operation => operation.type === "create"), "an empty workspace can receive reviewable create operations without a seeded manifest");
 assert.deepEqual(focusedRequests.map(request => [request.target, request.refinement]), [
   ["package.json", false],
-  ["src/app.js", false]
-], "clean planned files receive one focused generation without an unnecessary refinement pass");
+  ["package.json", true],
+  ["src/app.js", false],
+  ["src/app.js", true]
+], "every build file receives focused generation followed by senior refinement");
 assert.deepEqual(genericProposal.operations.map(operation => operation.path), ["package.json", "src/app.js"], "harmless ./ prefixes normalize without changing the planned target");
 const genericReview = await reviewChangeSet({ repoRoot: genericWorkspace, changeSet: genericProposal });
 assert.equal(genericReview.operations.length, 2, "the initial generated files remain reviewable before application");
@@ -172,6 +210,42 @@ assert.equal(await genericFiles.read("src/app.js"), "export const applicationRea
 const generatedTasks = createTaskRunner({ repoRoot: genericWorkspace });
 assert.ok(generatedTasks.list().includes("npm-check"), "validation tasks are detected after the generated manifest is applied");
 assert.equal((await generatedTasks.run("npm-check")).code, 0, "the dynamically detected validation runs against generated source");
+
+const coordinatedPaths = ["page-one.html", "styles-one.css", "script-one.js", "page-two.html", "styles-two.css", "script-two.js"];
+const coordinationContexts = [];
+const coordinatedAgent = createCodeAgent({
+  repoRoot: emptyWorkspace,
+  fileTools: createFileTools({ repoRoot: emptyWorkspace }),
+  aiGateway: {
+    async complete(options) {
+      const userMessage = options.messages.find(message => message.role === "user")?.content || "";
+      const target = userMessage.match(/Target file: ([^\n]+)/)?.[1];
+      const refinement = options.messages.some(message => /senior FELTUS Code Agent performing the mandatory refinement pass/i.test(message.content));
+      const prior = userMessage.match(/Previously generated files in this proposal:\n([\s\S]*?)\n\nImplementation request:/)?.[1];
+      if (!refinement) coordinationContexts.push({ target, prior: prior ? JSON.parse(prior) : [] });
+      const content = target === "page-one.html"
+        ? `<main><h1>Coordinated page</h1><p>${"Complete implementation content. ".repeat(400)}</p></main>\n`
+        : target.endsWith(".css")
+          ? ":root { color: #222; }\n"
+          : target.endsWith(".js")
+            ? 'document.documentElement.dataset.ready = "true";\n'
+            : "<main><h1>Coordinated page</h1><p>Complete page content.</p></main>\n";
+      return { content: JSON.stringify({
+        summary: `Generate ${target}`,
+        operations: [{ id: "file", type: "create", path: target, content, reason: "Coordinate generated files", agent: "code-agent" }]
+      }) };
+    }
+  }
+});
+await coordinatedAgent.proposeChangeSet({
+  prompt: "Create coordinated pages and assets",
+  context: { editor: { selected_files: [], related_files: [] } },
+  plan: { title: "Coordinated files", summary: "Coordinate six planned files", files: coordinatedPaths }
+});
+assert.equal(coordinationContexts.find(item => item.target === "styles-two.css").prior[0].content.length, 8000, "prior generated file context is capped at 8000 characters");
+const lastCoordination = coordinationContexts.find(item => item.target === "script-two.js");
+assert.equal(lastCoordination.prior.length, 4, "up to four recent generated files are shared for coordination");
+assert.deepEqual(lastCoordination.prior.map(item => item.path), coordinatedPaths.slice(1, 5), "the latest four files, not the earliest files, coordinate the final pass");
 
 const iterativeContext = await buildStudioContext({
   repoRoot: genericWorkspace,
@@ -323,6 +397,14 @@ await assert.rejects(
   error => error.code === "AI_CHANGE_SET_PLACEHOLDER_RESPONSE"
 );
 assert.equal(placeholderCalls, 2, "obvious stub source is rejected after exactly one corrective retry");
+for (const placeholder of [
+  "<p>...</p>",
+  "<select><option></option></select>",
+  "<h2>Service 1</h2>"
+]) {
+  assert.equal(looksLikePlaceholderImplementation(placeholder), true, `${placeholder} is rejected as placeholder content`);
+}
+assert.equal(looksLikePlaceholderImplementation("<main><h1>Service details</h1><p>Real service description.</p></main>"), false);
 
 let providerOptions = null;
 const structuredGateway = createFeltusCodeAIGateway({
@@ -603,6 +685,10 @@ try {
   await assert.rejects(() => files.read("new.js"), error => error.code === "ENOENT");
   console.log("PASS proposed create/update validation runs in a temporary project snapshot");
 
+  await fs.mkdir(path.join(project, "context", "nested"), { recursive: true });
+  await fs.writeFile(path.join(project, "context", "view.js"), "export const view = true;\n");
+  await fs.writeFile(path.join(project, "context", "nested", "model.js"), "export const model = true;\n");
+  await fs.writeFile(path.join(project, "context", ".env"), "SECRET=folder-context-secret\n");
   const context = await buildStudioContext({
     repoRoot: project,
     app: { id: "11111111-1111-4111-8111-111111111111", app_name: "Test App", app_type: "web_application" },
@@ -619,6 +705,28 @@ try {
   assert.doesNotMatch(JSON.stringify(context), /do-not-leak/);
   assert.equal(context.data.models[0].logical_name, "customers");
   assert.equal(context.recent_activity[0].actor_id, "actor");
+  const referencedContext = await buildStudioContext({
+    repoRoot: project,
+    prompt: "Update the selected feature",
+    selectedPaths: ["app.js"],
+    contextReferences: [
+      { type: "file", path: "rename.js" },
+      { type: "folder", path: "context" },
+      { type: "codebase" }
+    ]
+  });
+  assert.deepEqual(
+    referencedContext.editor.selected_files.map(file => file.path),
+    ["rename.js", "context/view.js", "context/nested/model.js", "app.js"],
+    "file, nested folder, and active-file references are bounded and included in requested context"
+  );
+  assert.equal(referencedContext.editor.codebase_requested, true);
+  assert.equal(referencedContext.editor.context_references[1].included_files.length, 2);
+  assert.doesNotMatch(JSON.stringify(referencedContext), /folder-context-secret/);
+  await assert.rejects(
+    () => buildStudioContext({ repoRoot: project, contextReferences: [{ type: "folder", path: "../project-b" }] }),
+    error => error.code === "INVALID_REPO_PATH"
+  );
   await assert.rejects(
     () => buildStudioContext({ repoRoot: project, app: { id: "a" }, selectedPaths: ["../project-b/private.js"] }),
     error => error.code === "INVALID_REPO_PATH"
@@ -691,6 +799,130 @@ try {
   assert.equal(repairedWorkflow.ready_for_review, true);
   assert.equal(repairedWorkflow.blocker, undefined);
   console.log("PASS bounded repair succeeds after validation failure and returns the repaired change set for review");
+
+  for (const [index, placeholder] of ["<p>...</p>", "<select><option></option></select>", "<h2>Service 1</h2>"].entries()) {
+    const placeholderPath = `placeholder-repair-${index}.html`;
+    const placeholderChangeSet = {
+      summary: "Reject placeholder HTML",
+      operations: [{ id: "page", type: "create", path: placeholderPath, content: placeholder, reason: "Test placeholder rejection", agent: "code-agent" }]
+    };
+    const repairedChangeSet = {
+      summary: "Repair placeholder HTML",
+      operations: [{ id: "page", type: "create", path: placeholderPath, content: "<!doctype html><html><body><main><h1>Complete page</h1><p>Real content.</p></main></body></html>\n", reason: "Replace placeholder content", agent: "code-agent" }]
+    };
+    const proposalModes = [];
+    const repairedPlaceholder = await runStudioAgent({
+      prompt: "Build complete page content",
+      context,
+      model: "fixture",
+      task: "fixture-check",
+      plan,
+      architect: async () => plan,
+      propose: async ({ mode }) => {
+        proposalModes.push(mode);
+        return mode === "fix" ? repairedChangeSet : placeholderChangeSet;
+      },
+      validate: ({ task, changeSet }) => localCode.validateChangeSet({ task: "npm-check", changeSet }).then(result => result.result)
+    });
+    assert.deepEqual(proposalModes, ["build", "fix"], `${placeholder} triggers one automatic repair`);
+    assert.equal(repairedPlaceholder.validation.skipped, true, "valid repaired content passes structural checks before the absent npm test script is reported");
+    assert.equal(repairedPlaceholder.validation.code, 0);
+    assert.equal(repairedPlaceholder.changeSet.operations[0].content, repairedChangeSet.operations[0].content);
+  }
+  console.log("PASS placeholder markup is rejected and automatically repaired within the validation budget");
+
+  for (const assetPath of ["styles.css", "script.js"]) {
+    const assetWorkspace = path.join(tempRoot, `asset-repair-${assetPath.replace(".", "-")}`);
+    await fs.mkdir(assetWorkspace, { recursive: true });
+    await fs.writeFile(path.join(assetWorkspace, "index.html"), "<!doctype html><html><body><main><h1>Asset page</h1></main></body></html>\n");
+    const assetFiles = createFileTools({ repoRoot: assetWorkspace });
+    const originalHtml = await assetFiles.inspect("index.html");
+    const previousHtml = assetPath.endsWith(".css")
+      ? `<!doctype html><html><head><link rel="stylesheet" href="${assetPath}"></head><body><main><h1>Asset page</h1><p>Page content.</p></main></body></html>\n`
+      : `<!doctype html><html><body><main><h1>Asset page</h1><p>Page content.</p></main><script src="${assetPath}"></script></body></html>\n`;
+    const repairedHtml = previousHtml;
+    const previousChangeSet = {
+      summary: "Add the page and its local asset",
+      operations: [{
+        id: "page",
+        type: "update",
+        path: "index.html",
+        before_sha256: originalHtml.sha256,
+        content: previousHtml,
+        reason: "Reference the planned local asset",
+        agent: "code-agent"
+      }]
+    };
+    const assetPlan = { title: "Repair missing asset", summary: "Create referenced asset", files: [{ path: "index.html", operation: "update" }] };
+    const assetContext = { editor: { selected_files: [{ path: "index.html", sha256: originalHtml.sha256 }], related_files: [] } };
+    const assetAgent = createCodeAgent({
+      repoRoot: assetWorkspace,
+      fileTools: assetFiles,
+      aiGateway: {
+        async complete() {
+          return { content: JSON.stringify({
+            summary: `Repair ${assetPath}`,
+            operations: [
+              { id: "page", type: "update", path: "index.html", before_sha256: originalHtml.sha256, content: repairedHtml, reason: "Keep the local asset reference", agent: "code-agent" },
+              { id: "asset", type: "create", path: assetPath, content: assetPath.endsWith(".css") ? "main { display: block; }\n" : "document.documentElement.dataset.ready = \"true\";\n", reason: "Create the referenced asset", agent: "code-agent" }
+            ]
+          }) };
+        }
+      }
+    });
+    const assetCode = createFeltusCodeHandlers({ repoRoot: assetWorkspace });
+    let repairProposalCount = 0;
+    const assetRepair = await runStudioAgent({
+      prompt: "Build a complete page",
+      context: assetContext,
+      model: "fixture",
+      task: "npm-check",
+      plan: assetPlan,
+      architect: async () => assetPlan,
+      propose: async options => {
+        if (options.mode === "build") return previousChangeSet;
+        repairProposalCount += 1;
+        assert.equal(options.repairValidation.error_code, "MISSING_LOCAL_ASSET");
+        return assetAgent.proposeChangeSet({ ...options, plan: assetPlan });
+      },
+      validate: ({ task, changeSet }) => assetCode.validateChangeSet({ task, changeSet }).then(result => result.result)
+    });
+    assert.equal(repairProposalCount, 1, `${assetPath} receives one targeted repair`);
+    assert.equal(assetRepair.validation.skipped, true, "structural checks run even when this workspace has no npm test script");
+    assert.equal(assetRepair.validation.code, 0);
+    assert.ok(assetRepair.changeSet.operations.some(operation => operation.type === "create" && operation.path === assetPath), `${assetPath} is created alongside the existing planned HTML update`);
+  }
+  console.log("PASS missing local CSS and JavaScript assets trigger bounded repair even without an npm test script");
+
+  const localOriginalHtml = await createFileTools({ repoRoot: localWorkspace }).inspect("index.html");
+  const autoApplySet = {
+    summary: "Apply validated local change",
+    operations: [{
+      id: "update-index",
+      type: "update",
+      path: "index.html",
+      before_sha256: localOriginalHtml.sha256,
+      content: "<!doctype html><html><body><main><h1>Validated page</h1><p>Complete content.</p></main></body></html>\n",
+      reason: "Update the page",
+      agent: "code-agent"
+    }]
+  };
+  const appliedWorkflow = await runStudioAgent({
+    prompt: "Update the page",
+    context,
+    model: "fixture",
+    task: "fixture-check",
+    plan,
+    architect: async () => plan,
+    propose: async () => autoApplySet,
+    validate: ({ changeSet }) => localCode.validateChangeSet({ task: "npm-check", changeSet }).then(result => result.result),
+    apply: async ({ changeSet }) => (await localCode.applyChangeSet({ changeSet })).result
+  });
+  assert.ok(appliedWorkflow.applied.undo_token, "successful validation preserves the change-set undo token");
+  assert.match(await fs.readFile(path.join(localWorkspace, "index.html"), "utf8"), /Validated page/, "the validated proposal is applied to the workspace");
+  await localCode.undoChangeSet({ token: appliedWorkflow.applied.undo_token, confirm: true });
+  assert.equal(await fs.readFile(path.join(localWorkspace, "index.html"), "utf8"), localOriginalHtml.content, "the returned undo token restores the exact prior file");
+  console.log("PASS validated agent changes apply automatically with the existing backup and undo token");
 
   await fs.writeFile(path.join(project, "package.json"), JSON.stringify({ scripts: { dev: "vite" } }));
   const children = [];
@@ -945,6 +1177,13 @@ for (const destination of ["Home", "Create", "Preview", "Design", "Connections",
   assert.ok(primaryNavigation.includes(destination), `primary navigation must include ${destination}`);
 }
 assert.match(webHtml, /id="prompt"[\s\S]*id="send-ai"/, "the conversational composer stays available on the primary screen");
+assert.match(webHtml, /class="active"[^>]*data-ai-mode="Build"/, "CODE starts in its agentic build mode");
+assert.match(webSource, /aiMode: "Build"/, "new CODE conversations default to agentic build behavior");
+assert.match(webSource, /async function handleAI\(\)[\s\S]*?if \(state\.aiMode === "Build"\) return runStudioAgent\(prompt\)/, "Build prompts run the validated agent workflow instead of stopping at an architecture plan");
+assert.match(webHtml, /id="context-reference-picker"[\s\S]*id="context-reference-type"[\s\S]*id="context-reference-path"/, "the composer supports explicit file, folder, and codebase context references");
+assert.match(webSource, /context_refs: state\.contextReferences/, "chat requests send selected context references to the authenticated CODE API");
+assert.match(serverSource, /const contextReferences = body\.context_refs === undefined \? \[\] : body\.context_refs/);
+assert.match(serverSource, /contextReferences: input\.context_refs/, "the project-scoped AI route forwards validated context references to the existing context builder");
 assert.match(webHtml, /<details class="advanced-controls">[\s\S]*id="context-chips"/, "technical AI context is tucked under Advanced by default");
 assert.doesNotMatch(webHtml.match(/<div class="chat-composer-footer">[\s\S]*?<\/div>/)?.[0] || "", /context-chips|Git state|Data model|Project map/, "the customer-facing composer does not surface developer context");
 assert.match(webSource, /function appendMessage\(kind, label, content\)[\s\S]*?\$\("chat-welcome"\)\.hidden = true/, "message rendering hides the existing welcome node");
@@ -952,7 +1191,7 @@ const staticHtmlIds = new Set([...webHtml.matchAll(/\bid="([^"]+)"/g)].map(match
 const staticIdLookups = new Set([...webSource.matchAll(/(?<!\$)\$\("([^"]+)"\)/g)].map(match => match[1]));
 assert.deepEqual([...staticIdLookups].filter(id => id !== "chat-progress" && !staticHtmlIds.has(id)), [], "every static DOM lookup resolves; chat-progress is created before use");
 assert.match(webHtml, /id="chat-welcome"/, "chat welcome has the ID required by appendMessage");
-assert.match(webHtml, /<button[^>]*id="send-ai"[^>]*>Create my app/, "the default composer action uses customer-facing language");
+assert.match(webHtml, /<button[^>]*id="send-ai"[^>]*>Run agent/, "the default composer action invokes the CODE agent");
 assert.doesNotMatch(webHtml, /Maya Beauty|Maya salon/i, "the chat UI does not hardcode a specific application");
 assert.match(webSource, /state\.appName = appResult\.app\?\.app_name \|\| sessionResult\.session\?\.title/, "application identity comes from the selected application or conversation");
 assert.match(webHtml, /id="advanced-tools" class="advanced-tools"/, "developer project tools are grouped under Advanced");
@@ -961,7 +1200,16 @@ assert.match(webSource, /api\(`\/api\/apps\/\$\{encodeURIComponent\(projectId\)\
 assert.match(webHtml, /id="assistant-error"[\s\S]*role="alert"/, "assistant failures have a dedicated accessible alert");
 assert.match(webSource, /function renderFriendlyError\(node, error\)[\s\S]*Technical details[\s\S]*errorMessage\(error\)/, "friendly errors retain the technical detail for diagnostics");
 assert.match(webSource, /async function applyChanges\(selectedOnly\)[\s\S]*?if \(!window\.confirm\(wording\)\) return;[\s\S]*?\/api\/code\/change-set\/apply/, "AI changes remain subject to explicit approval before application");
+const runStudioAgentSource = webSource.match(/async function runStudioAgent\([\s\S]*?\n\}/)?.[0] || "";
+assert.doesNotMatch(runStudioAgentSource, /window\.confirm/, "sending a Build request starts the agent without a redundant confirmation");
+assert.match(runStudioAgentSource, /auto_apply: true/, "Build opts into automatic apply after validation");
+assert.match(runStudioAgentSource, /applied\.undo_token[\s\S]*renderChangeSet\(applied\.review, \{ readOnly: true \}\)/, "the validated diff and undo token are surfaced after automatic apply");
+assert.match(webSource, /!state\.undo\.autoApplied && !window\.confirm/, "automatically applied changes have one-click Undo");
+assert.match(serverSource, /body\.auto_apply !== false[\s\S]*canApplyAIChanges/, "automatic apply respects the explicit opt-out and existing apply capability");
+assert.match(serverSource, /actionType: "ai\.change_set\.apply"[\s\S]*undo_token: appliedResult\.undo_token/, "automatic apply is recorded with its existing undo token");
+assert.match(serverSource, /reviewChangeSet\(\{ changeSet \}\)[\s\S]*classifyChangeSetContracts\(\{ changeSet \}\)/, "automatic apply captures a review diff and checks protected contracts first");
 assert.match(webCss, /\.embedded-studio \.primary-nav \{ display: none; \}/, "embedded mode hides duplicate inner navigation");
+assert.match(webCss, /\.embedded-studio \.ai-panel \{[^}]*position: static;[^}]*visibility: visible;/, "embedded CODE keeps the agent composer available below the desktop breakpoint");
 assert.match(webCss, /@media \(min-width: 761px\) \{\s*\.embedded-studio \.app-shell \{ grid-template-rows: minmax\(0, 1fr\); \}/, "embedded desktop layout allocates the viewport to the workspace rather than hidden chrome");
 assert.match(webCss, /\.conversation \{[^}]*overflow: auto/, "conversation history remains independently scrollable");
 assert.match(webCss, /\.ai-panel \{[^}]*flex: 0 0 auto/, "composer remains anchored below the scrollable conversation");

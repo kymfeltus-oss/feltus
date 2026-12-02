@@ -20,7 +20,7 @@ const state = {
   isAppOwner: false,
   tasks: [],
   unavailableTasks: [],
-  aiMode: "Plan",
+  aiMode: "Build",
   plan: null,
   appName: "Your application",
   appDescription: "",
@@ -28,6 +28,7 @@ const state = {
   appliedSummary: "",
   changeSet: null,
   selectedChangeIds: new Set(),
+  contextReferences: [],
   aiRequest: null,
   taskRequest: null,
   context: null,
@@ -120,7 +121,7 @@ function updateAssistantAction() {
   const label = state.aiMode === "Plan"
     ? "Create my app"
     : state.aiMode === "Build"
-      ? state.plan ? "Continue" : "Create my app"
+      ? "Run agent"
       : `Send ${state.aiMode.toLowerCase()}`;
   const icon = document.createElement("span");
   icon.textContent = "↑";
@@ -139,6 +140,10 @@ function escapeHtml(value) {
 function switchPane(name) {
   if (!$("pane-" + name)) return;
   state.activePane = name;
+  const splitPanes = ["chat", "changes", "preview", "design", "launch"];
+  const splitWorkspace = splitPanes.includes(name);
+  document.querySelector(".workspace-panel").classList.toggle("split-workspace", splitWorkspace);
+  const inspectionPane = name === "chat" ? "preview" : name;
   $$('[data-workspace-tab]').forEach(button => {
     const active = button.dataset.workspaceTab === name;
     button.classList.toggle("active", active);
@@ -146,12 +151,14 @@ function switchPane(name) {
     else button.removeAttribute("aria-current");
   });
   $$('[data-pane]').forEach(pane => {
-    const active = pane.dataset.pane === name;
+    const active = splitWorkspace
+      ? pane.dataset.pane === "chat" || pane.dataset.pane === inspectionPane
+      : pane.dataset.pane === name;
     pane.hidden = !active;
     pane.classList.toggle("active", active);
   });
   if (name === "data") renderSchema();
-  if (name === "preview") renderPreview();
+  if (inspectionPane === "preview") renderPreview();
   if (name === "design") loadDesign().catch(showError);
 }
 
@@ -210,7 +217,7 @@ function setAgentState(agent = null) {
 }
 
 function prepareAppChange() {
-  state.aiMode = state.plan ? "Build" : "Plan";
+  state.aiMode = "Build";
   $$("[data-ai-mode]").forEach(item => item.classList.toggle("active", item.dataset.aiMode === state.aiMode));
   updateAssistantAction();
   switchPane("chat");
@@ -475,12 +482,66 @@ function updateContextChips() {
   const values = ["Project map", "Git state", "Data model"];
   if (state.activePath) values.unshift(state.activePath);
   if (selectedText()) values.unshift("Selected code");
+  values.unshift(...state.contextReferences.map(reference =>
+    reference.type === "codebase" ? "@codebase" : `@${reference.type} ${reference.path}`
+  ));
   if (state.preview.errors?.length) values.push(`${state.preview.errors.length} preview error(s)`);
   for (const value of values) {
     const chip = document.createElement("span");
     chip.textContent = value;
     chips.append(chip);
   }
+}
+
+function renderContextReferences() {
+  const list = $("context-reference-list");
+  list.replaceChildren();
+  state.contextReferences.forEach((reference, index) => {
+    const chip = document.createElement("span");
+    chip.className = "context-reference-chip";
+    chip.append(document.createTextNode(reference.type === "codebase"
+      ? "@codebase"
+      : `@${reference.type} ${reference.path}`));
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "×";
+    remove.setAttribute("aria-label", `Remove ${reference.type} context`);
+    remove.onclick = () => {
+      state.contextReferences.splice(index, 1);
+      renderContextReferences();
+      updateContextChips();
+    };
+    chip.append(remove);
+    list.append(chip);
+  });
+}
+
+function updateContextReferencePath() {
+  const type = $("context-reference-type").value;
+  const path = $("context-reference-path");
+  path.disabled = type === "codebase";
+  path.placeholder = type === "folder" ? "Project-relative folder" : "Project-relative file";
+  if (type === "codebase") path.value = "";
+}
+
+function addContextReference() {
+  const type = $("context-reference-type").value;
+  const path = $("context-reference-path").value.trim().replaceAll("\\", "/");
+  if (type !== "codebase" && (!path || path.startsWith("/") || path.includes(":") || path.split("/").includes("..") || path.length > 500)) {
+    setAssistantError(Object.assign(new Error("Enter a safe project-relative file or folder path."), { code: "INVALID_CONTEXT_REFERENCE" }));
+    return;
+  }
+  const reference = type === "codebase" ? { type } : { type, path };
+  if (state.contextReferences.some(item => item.type === reference.type && item.path === reference.path)) return;
+  if (state.contextReferences.length >= 12) {
+    setAssistantError(Object.assign(new Error("Add no more than 12 context references."), { code: "CONTEXT_REFERENCE_LIMIT" }));
+    return;
+  }
+  state.contextReferences.push(reference);
+  $("context-reference-path").value = "";
+  renderContextReferences();
+  updateContextChips();
+  setAssistantError();
 }
 
 function selectedText() {
@@ -610,20 +671,21 @@ function changePath(operation) {
   return operation.type === "rename" ? `${operation.from} → ${operation.to}` : operation.path;
 }
 
-function renderChangeSet(changeSet) {
-  state.changeSet = changeSet;
-  state.selectedChangeIds = new Set((changeSet?.operations || []).map(operation => operation.id));
+function renderChangeSet(changeSet, { readOnly = false } = {}) {
+  state.changeSet = readOnly ? null : changeSet;
+  state.selectedChangeIds = new Set(readOnly ? [] : (changeSet?.operations || []).map(operation => operation.id));
   const count = changeSet?.operations?.length || 0;
   $("change-count").hidden = !count;
   $("change-count").textContent = count;
   $("changes-empty").hidden = Boolean(count);
   $("changes-review").hidden = !count;
   $("change-files").replaceChildren();
+  $("changes-review").querySelector(".sticky-actions").hidden = readOnly;
   if (!count) return;
   const protectedChanges = changeSet.contract_review?.blocked_operations || changeSet.productionization?.contract_review?.blocked_operations || [];
   const protectedPaths = [...new Set(protectedChanges.map(item => item.path))];
   const reviewRequired = changeSet.contract_review?.review_required_operations || changeSet.productionization?.contract_review?.review_required_operations || [];
-  $("changes-summary").textContent = `FELTUS proposed ${count} file change${count === 1 ? "" : "s"} · ${changeSet.summary || "Review before applying"}${reviewRequired.length ? ` · ${reviewRequired.length} medium-risk change(s) require explicit review` : ""}${protectedPaths.length ? ` · Protected paths excluded: ${protectedPaths.join(", ")}` : ""}`;
+  $("changes-summary").textContent = `FELTUS ${readOnly ? "applied" : "proposed"} ${count} file change${count === 1 ? "" : "s"} · ${changeSet.summary || "Review before applying"}${reviewRequired.length ? ` · ${reviewRequired.length} medium-risk change(s) require explicit review` : ""}${protectedPaths.length ? ` · Protected paths excluded: ${protectedPaths.join(", ")}` : ""}`;
   for (const operation of changeSet.operations) {
     const details = document.createElement("details");
     details.className = "change-card";
@@ -631,9 +693,13 @@ function renderChangeSet(changeSet) {
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.checked = true;
+    checkbox.hidden = readOnly;
+    checkbox.disabled = readOnly;
     checkbox.setAttribute("aria-label", `Select ${changePath(operation)}`);
-    checkbox.onclick = event => event.stopPropagation();
-    checkbox.onchange = () => checkbox.checked ? state.selectedChangeIds.add(operation.id) : state.selectedChangeIds.delete(operation.id);
+    if (!readOnly) {
+      checkbox.onclick = event => event.stopPropagation();
+      checkbox.onchange = () => checkbox.checked ? state.selectedChangeIds.add(operation.id) : state.selectedChangeIds.delete(operation.id);
+    }
     const type = document.createElement("span");
     type.className = `operation-type ${operation.type}`;
     type.textContent = ({ create: "+", update: "~", rename: "→", delete: "−" })[operation.type];
@@ -643,6 +709,7 @@ function renderChangeSet(changeSet) {
     agent.textContent = `${String(operation.agent || "code-agent").replaceAll("-", " ")} · ${operation.reason || "Project change"}`;
     summary.append(checkbox, type, name, agent);
     const diff = document.createElement("pre");
+    diff.className = `diff-content ${operation.type}`;
     const before = operation.before_content ?? state.files.get(operation.path || operation.from)?.original ?? "";
     diff.textContent = operation.type === "create"
       ? `+++ ${operation.path}\n${operation.content}`
@@ -651,7 +718,10 @@ function renderChangeSet(changeSet) {
         : operation.type === "rename"
           ? `rename ${operation.from}\n   to ${operation.to}`
           : `--- current/${operation.path}\n${before}\n\n+++ proposed/${operation.path}\n${operation.content}`;
-    details.append(summary, diff);
+    const hunk = document.createElement("div");
+    hunk.className = "diff-hunk";
+    hunk.textContent = `@@ ${operation.type} ${changePath(operation)} @@`;
+    details.append(summary, hunk, diff);
     $("change-files").append(details);
   }
   applyPermissions();
@@ -666,6 +736,7 @@ function requestBody(prompt) {
     paths: selectedPaths(),
     open_paths: openPaths(),
     selected_text: selectedText(),
+    context_refs: state.contextReferences,
     task_state: state.taskResult || null
   };
 }
@@ -784,7 +855,6 @@ async function requestChangeSet(prompt, mode = "build") {
 async function runStudioAgent(promptOverride = null) {
   const prompt = String(promptOverride ?? $("prompt").value).trim();
   if (!prompt) throw new Error("Describe what you want FELTUS to build.");
-  if (!window.confirm("Run the four-agent workflow and validate its proposed changes? No files will be applied until you review them.")) return;
   const controller = beginAI("app-architect");
   if (!controller) return;
   appendMessage("user", "You", prompt);
@@ -794,20 +864,45 @@ async function runStudioAgent(promptOverride = null) {
     const result = await api(projectQuery("/api/code/ai/studio-agent"), {
       method: "POST",
       signal: controller.signal,
-      body: JSON.stringify({ ...requestBody(prompt), plan: state.plan, task: $("agent-task").value, repair_limit: 2 })
+      body: JSON.stringify({ ...requestBody(prompt), plan: state.plan, task: $("agent-task").value, repair_limit: 2, auto_apply: true })
     });
     renderPlan(result.result.plan);
-    const reviewed = await api(projectQuery("/api/code/change-set/review"), {
-      method: "POST",
-      signal: controller.signal,
-      body: JSON.stringify({ app_id: projectId, change_set: result.result.changeSet })
-    });
-    renderChangeSet(reviewed.result);
     const validation = result.result.validation;
     state.taskResult = validation;
-    showTaskOutput(validation, validation?.skipped ? "Unavailable" : validation?.code === 0 ? "Passed" : "Failed");
-    appendMessage("assistant", "Studio agents", result.result.blocker || `${result.result.changeSet.summary}\nValidation ${validation?.code === 0 ? "passed" : validation?.skipped ? "was unavailable" : "failed"}. Review the proposed files.`);
-    setStatus(result.result.blocker || "Agent work is ready for review.", Boolean(result.result.blocker));
+    const validationLabel = validation?.skipped && validation?.code === 0
+      ? "Structural checks passed"
+      : validation?.skipped ? "Unavailable" : validation?.code === 0 ? "Passed" : "Failed";
+    showTaskOutput(validation, validationLabel);
+    const applied = result.result.applied;
+    if (applied) {
+      state.undo = { token: applied.undo_token, summary: applied.summary, autoApplied: true };
+      state.applicationCreated = true;
+      state.appliedSummary = applied.summary || result.result.changeSet.summary || "";
+      state.lastAppliedPaths = applied.applied.flatMap(operation => operation.type === "rename" ? [operation.from, operation.to] : [operation.path]);
+      $("undo-section").hidden = false;
+      const validationSummary = validation?.skipped
+        ? "Structural checks passed; no project test task was available."
+        : `Validation passed (${validation.task}).`;
+      $("undo-description").textContent = `${applied.summary} ${validationSummary}`;
+      state.files.clear();
+      state.activePath = null;
+      renderTabs();
+      renderEditor();
+      renderChangeSet(applied.review, { readOnly: true });
+      await Promise.all([loadTree(), refreshGitStatus(), loadCheckpoints(), refreshStudioActivity(), loadPreviewStatus()]);
+      if (state.preview.status === "running") await restartPreview();
+      appendMessage("assistant", "Studio agents", `${applied.summary}\n${validationSummary} Applied ${applied.applied.length} file change(s). Use Undo to roll back this change set.`);
+      setStatus(`${applied.applied.length} validated change(s) applied. One-click Undo is available.`);
+    } else {
+      const reviewed = await api(projectQuery("/api/code/change-set/review"), {
+        method: "POST",
+        signal: controller.signal,
+        body: JSON.stringify({ app_id: projectId, change_set: result.result.changeSet })
+      });
+      renderChangeSet(reviewed.result);
+      appendMessage("assistant", "Studio agents", result.result.blocker || `${result.result.changeSet.summary}\nValidation ${validation?.code === 0 ? "passed" : validation?.skipped ? "was unavailable" : "failed"}. Review the proposed files.`);
+      setStatus(result.result.blocker || "Agent work is ready for review.", Boolean(result.result.blocker));
+    }
     await refreshStudioActivity();
   } finally {
     finishAI(controller);
@@ -817,7 +912,8 @@ async function runStudioAgent(promptOverride = null) {
 async function handleAI() {
   const prompt = $("prompt").value.trim();
   if (!prompt) throw new Error("Describe what you want FELTUS to do.");
-  if (state.aiMode === "Plan" || (state.aiMode === "Build" && !state.plan)) return requestArchitectPlan(prompt);
+  if (state.aiMode === "Plan") return requestArchitectPlan(prompt);
+  if (state.aiMode === "Build") return runStudioAgent(prompt);
   if (["Explain", "Review"].includes(state.aiMode)) return streamFileAction(state.aiMode, prompt);
   if (state.aiMode === "Test") {
     switchPane("terminal");
@@ -923,7 +1019,7 @@ async function rejectChanges() {
 }
 
 async function undoChanges() {
-  if (!state.undo || !window.confirm("Undo the last applied change set? FELTUS will stop if any affected file changed afterward.")) return;
+  if (!state.undo || (!state.undo.autoApplied && !window.confirm("Undo the last applied change set? FELTUS will stop if any affected file changed afterward."))) return;
   const result = await api(projectQuery("/api/code/change-set/undo"), {
     method: "POST",
     body: JSON.stringify({ app_id: projectId, undo_token: state.undo.token, confirm: true })
@@ -942,8 +1038,12 @@ async function undoChanges() {
 
 function showTaskOutput(result, label) {
   $("output-title").textContent = result?.task || "Project task";
-  $("task-result").textContent = label;
-  $("task-result").style.color = label === "Passed" ? "var(--green)" : label === "Failed" ? "var(--danger)" : "";
+  const exitCode = Number.isInteger(result?.code) ? result.code : null;
+  const resultBadge = $("task-result");
+  resultBadge.textContent = exitCode === null ? label : `EXIT ${exitCode}`;
+  resultBadge.classList.toggle("success", exitCode === 0 || ["Passed", "Structural checks passed"].includes(label));
+  resultBadge.classList.toggle("failed", exitCode !== null && exitCode !== 0 || label === "Failed");
+  resultBadge.classList.remove("running");
   $("output").textContent = result?.skipped
     ? result.reason
     : [`$ ${result?.task || "task"}`, result?.stdout || "", result?.stderr || "", `Exit code: ${result?.code ?? "not available"}`].filter(Boolean).join("\n");
@@ -962,6 +1062,8 @@ async function runTask(taskName) {
   switchPane("terminal");
   $("output-title").textContent = taskName;
   $("task-result").textContent = "Running";
+  $("task-result").classList.remove("success", "failed");
+  $("task-result").classList.add("running");
   $("output").textContent = `$ ${taskName}\nRunning…`;
   setStatus(`Running ${taskName}…`);
   try {
@@ -2402,6 +2504,15 @@ function bindEvents() {
       handleAI().catch(showError);
     }
   });
+  $("context-reference-type").addEventListener("change", updateContextReferencePath);
+  $("context-reference-path").addEventListener("keydown", event => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      addContextReference();
+    }
+  });
+  $("add-context-reference").onclick = addContextReference;
+  updateContextReferencePath();
   $("chat-start-preview").onclick = () => startPreview().catch(showError);
   $("run-agent").onclick = () => runStudioAgent().catch(showError);
   $("cancel-ai").onclick = () => state.aiRequest?.abort();

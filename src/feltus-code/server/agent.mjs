@@ -1,6 +1,8 @@
 import { buildRepoMap } from "./repo-map.mjs";
-import { normalizeChangeSet } from "./change-set.mjs";
+import { looksLikePlaceholderImplementation, normalizeChangeSet } from "./change-set.mjs";
 import { serializeStudioContext } from "./studio-context.mjs";
+
+export { looksLikePlaceholderImplementation };
 
 const AI_CHANGE_TYPES = new Set(["create", "update", "rename", "delete"]);
 
@@ -56,26 +58,6 @@ function focusedOperationFromCompletion(completion, { targetPath, requiredType }
   };
 }
 
-function looksLikePlaceholderImplementation(content) {
-  const text = String(content ?? "").trim();
-  if (!text) return true;
-  const withoutComments = text
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/^\s*\/\/.*$/gm, "")
-    .trim();
-  if (!withoutComments) return true;
-  return [
-    /\{\s*\.\.\.\s*\}/,
-    /(?:^|\n)\s*(?:\/\/|\/\*+|<!--|#)\s*(?:TODO|FIXME|PLACEHOLDER|STUB)\b/im,
-    /<!--[\s\S]*\b(?:content|links?|markup|implementation)\s+(?:goes\s+)?here\b[\s\S]*-->/i,
-    /<(main|nav)\b[^>]*>\s*<\/\1>/i,
-    /\b(?:lorem ipsum|implementation goes here|code goes here|not implemented yet)\b/i,
-    /\bthrow\s+new\s+(?:Error|TypeError)\s*\(\s*["'`](?:not implemented|todo|stub)\b[^"'`]*["'`]\s*\)/i,
-    /\bfunction\s+[A-Za-z_$][\w$]*\s*\([^)]*\)\s*\{\s*\}/,
-    /\b(?:addEventListener|on(?:click|submit|change|input|load))\b[^\n]*=>\s*\{\s*\}/i
-  ].some(pattern => pattern.test(text));
-}
 export function createCodeAgent({ repoRoot, aiGateway, fileTools }) {
   if (!aiGateway?.complete) {
     throw new Error("FELTUS AI Gateway adapter with complete() is required.");
@@ -257,6 +239,9 @@ export function createCodeAgent({ repoRoot, aiGateway, fileTools }) {
   }
 
   async function architectPlan({ prompt, context, model, signal }) {
+    const backendInstruction = context?.app?.data_sign_in
+      ? ` The active app has FELTUS Data & Sign-In enabled. For real persistence, user authentication, uploads, realtime subscriptions, and configured declarative functions, use the app-bound zero-dependency SDK at "/api/apps/${context.app.id}/sdk.js". Use supabase.channel(name).on("postgres_changes", { event: "*", schema: "public", table }, callback).subscribe() and unsubscribe during cleanup. Invoke only configured functions with supabase.functions.invoke(name, { body }); functions are restricted declarative database operations, not arbitrary server JavaScript. Do not use mock localStorage, hardcoded arrays as persistent storage, or fake authentication/storage flows.`
+      : "";
     const completion = await aiGateway.complete({
       messages: [
         {
@@ -264,7 +249,8 @@ export function createCodeAgent({ repoRoot, aiGateway, fileTools }) {
           content:
             "You are the FELTUS App Architect. Translate the product request into a safe implementation plan, then delegate work to project-agent, code-agent, or devops-agent. " +
             "Return ONLY JSON with title, summary, significant, steps, pages, components, data_models, relationships, roles, permissions, apis, workflows, files, tests, deployment_considerations. " +
-            "steps must be objects with id, title, agent, status='planned', and details. For an empty workspace, produce an implementation-ready plan: identify the concrete project-relative files required for a complete usable application, appropriate validation/tests, and supported local preview/runtime setup based only on the authoritative active-project context and user request. Do not propose placeholder-only scaffolds, empty files, TODO implementations, or comments standing in for working behavior. For an existing workspace, preserve unrelated source and plan only the files relevant to the requested change. Do not claim that work ran. Do not include secrets. Production deployment is outside this task."
+            "steps must be objects with id, title, agent, status='planned', and details. For an empty workspace, produce an implementation-ready plan: identify the concrete project-relative files required for a complete usable application, appropriate validation/tests, and supported local preview/runtime setup based only on the authoritative active-project context and user request. Do not propose placeholder-only scaffolds, empty files, TODO implementations, or comments standing in for working behavior. For an existing workspace, preserve unrelated source and plan only the files relevant to the requested change. Do not claim that work ran. Do not include secrets. Production deployment is outside this task." +
+            backendInstruction
         },
         {
           role: "user",
@@ -311,13 +297,16 @@ export function createCodeAgent({ repoRoot, aiGateway, fileTools }) {
     };
   }
 
-  async function proposeChangeSet({ prompt, context, plan, model, signal, mode = "build" }) {
+  async function proposeChangeSet({ prompt, context, plan, model, signal, mode = "build", previousChangeSet = null, repairValidation = null }) {
+    const backendInstruction = context?.app?.data_sign_in
+      ? `Use the app-bound FELTUS client SDK at "/api/apps/${context.app.id}/sdk.js" for real persistence, authentication, file uploads, realtime subscriptions, and configured declarative functions. Subscribe with supabase.channel(name).on("postgres_changes", { event: "*", schema: "public", table }, callback).subscribe() and unsubscribe during cleanup. Invoke only configured functions with supabase.functions.invoke(name, { body }); these functions are restricted declarative database operations, not arbitrary server JavaScript. Do not mock these with localStorage, hardcoded persistent arrays, or fake auth/storage.\n\n`
+      : "";
     const available = new Map([
       ...(context?.editor?.selected_files || []),
       ...(context?.editor?.related_files || [])
     ].map(file => [file.path, file.sha256]));
 
-    const plannedFiles = Array.isArray(plan?.files)
+    let plannedFiles = Array.isArray(plan?.files)
       ? plan.files.map(file => {
           if (typeof file === "string") {
             return { name: normalizeHarmlessPathPrefix(file), description: "" };
@@ -333,6 +322,25 @@ export function createCodeAgent({ repoRoot, aiGateway, fileTools }) {
           };
         }).filter(file => file?.name && !file.name.endsWith("/") && file.name.split("/").pop().includes("."))
       : [];
+
+    if (mode === "fix" && repairValidation?.error_code === "MISSING_LOCAL_ASSET") {
+      const missingAsset = String(repairValidation.stderr || "").match(/missing local asset:\s*(.+)$/i)?.[1]?.trim();
+      const assetPath = normalizeHarmlessPathPrefix(missingAsset);
+      if (
+        assetPath &&
+        !assetPath.startsWith("/") &&
+        !assetPath.split("/").includes("..") &&
+        /\.(?:css|m?js)$/i.test(assetPath) &&
+        !available.has(assetPath) &&
+        !plannedFiles.some(file => file.name === assetPath)
+      ) {
+        plannedFiles = [...plannedFiles, {
+          name: assetPath,
+          description: "Create the missing local asset referenced by the previous HTML proposal.",
+          operation: "create"
+        }];
+      }
+    }
 
     const plannedRequirements = new Map(plannedFiles.map(file => [
       file.name,
@@ -417,10 +425,10 @@ export function createCodeAgent({ repoRoot, aiGateway, fileTools }) {
         const requiredType = available.has(target.name) ? "update" : "create";
 
         const priorGenerated = generatedOperations
-          .slice(-2)
+          .slice(-4)
           .map(operation => ({
             path: operation.path,
-            content: String(operation.content || "").slice(0, 3500)
+            content: String(operation.content || "").slice(0, 8000)
           }));
 
         const lowerTargetName = target.name.toLowerCase();
@@ -454,7 +462,9 @@ export function createCodeAgent({ repoRoot, aiGateway, fileTools }) {
                 `Approved plan:\n${JSON.stringify(compactPlan)}\n\n` +
                 `Active-project context:\n${serializeStudioContext(context).slice(0, 3500)}\n\n` +
                 `Previously generated files in this proposal:\n${JSON.stringify(priorGenerated)}\n\n` +
-                `Implementation request:\n${prompt}`
+                `${previousChangeSet ? `Previous proposed change set:\n${JSON.stringify(previousChangeSet)}\n\n` : ""}` +
+                `${repairValidation ? `Validation failure (${repairValidation.error_code || "validation"}):\n${String(repairValidation.stderr || "").slice(-12000)}\n\n` : ""}` +
+                `Implementation request:\n${backendInstruction}${prompt}`
             }
           ];
         const generationCorrectionMessages = [
@@ -474,7 +484,9 @@ export function createCodeAgent({ repoRoot, aiGateway, fileTools }) {
                   `Target description: ${target.description}\n` +
                   `File-specific requirements: ${fileRequirements}\n\n` +
                   `Approved plan:\n${JSON.stringify(compactPlan)}\n\n` +
-                  `Implementation request:\n${prompt}\n\n` +
+                  `${previousChangeSet ? `Previous proposed change set:\n${JSON.stringify(previousChangeSet)}\n\n` : ""}` +
+                  `${repairValidation ? `Validation failure (${repairValidation.error_code || "validation"}):\n${String(repairValidation.stderr || "").slice(-12000)}\n\n` : ""}` +
+                  `Implementation request:\n${backendInstruction}${prompt}\n\n` +
                   `Your previous response was rejected because it had invalid structure, the wrong path/type, or incomplete/placeholder implementation. Return the exact required ${requiredType} operation for this target path with the FULL working file content. Replace all placeholders, TODOs, stubs, empty sections, comment-only implementations, fake handlers, and abbreviated content with the complete implementation required by the approved plan.`
               }
             ];
@@ -490,7 +502,7 @@ export function createCodeAgent({ repoRoot, aiGateway, fileTools }) {
         const draftOperation = generation.operation;
         let operation = draftOperation;
         let refinement = null;
-        const shouldRefine = generation.completions.length > 1;
+        const shouldRefine = mode === "build";
 
         if (shouldRefine) {
 
@@ -514,7 +526,7 @@ export function createCodeAgent({ repoRoot, aiGateway, fileTools }) {
                 `Approved plan:\n${JSON.stringify(compactPlan)}\n\n` +
                 `Previously generated coordinated files:\n${JSON.stringify(priorGenerated)}\n\n` +
                 `Current draft requiring refinement:\n${String(draftOperation.content || "").slice(0, 14000)}\n\n` +
-                `Implementation request:\n${prompt}`
+                `Implementation request:\n${backendInstruction}${prompt}`
             }
           ];
         const refinementCorrectionMessages = [
@@ -534,7 +546,7 @@ export function createCodeAgent({ repoRoot, aiGateway, fileTools }) {
               `File-specific requirements: ${fileRequirements}\n\n` +
               `Approved plan:\n${JSON.stringify(compactPlan)}\n\n` +
               `Current draft requiring refinement:\n${String(draftOperation.content || "").slice(0, 14000)}\n\n` +
-              `Implementation request:\n${prompt}\n\n` +
+              `Implementation request:\n${backendInstruction}${prompt}\n\n` +
               "Your previous refinement response was rejected because it had invalid structure, the wrong path/type, or incomplete/placeholder implementation. Return exactly one " + requiredType + " operation for the required target path with the FULL refined working file. Replace all placeholders, TODOs, stubs, empty sections, comment-only implementations, fake handlers, and abbreviated content with complete production-quality implementation."
           }
         ];
@@ -597,7 +609,7 @@ export function createCodeAgent({ repoRoot, aiGateway, fileTools }) {
             role: "user",
             content:
               `Mode: ${mode}\nAuthoritative project context:\n${serializeStudioContext(context)}\n\n` +
-              `Approved plan:\n${JSON.stringify(approvedPlanForGeneration)}\n\nImplementation request:\n${prompt}`
+              `Approved plan:\n${JSON.stringify(approvedPlanForGeneration)}\n\nImplementation request:\n${backendInstruction}${prompt}`
           }
         ];
       const correctionMessages = [
@@ -616,7 +628,7 @@ export function createCodeAgent({ repoRoot, aiGateway, fileTools }) {
             `Required planned files and operation types:\n${JSON.stringify([...plannedRequirements].map(([path, type]) => ({ path, type })))}\n\n` +
             `Authoritative project context:\n${serializeStudioContext(context)}\n\n` +
             `Approved plan:\n${JSON.stringify(approvedPlanForGeneration)}\n\n` +
-            `Implementation request:\n${prompt}\n\n` +
+            `Implementation request:\n${backendInstruction}${prompt}\n\n` +
             "Your previous response had invalid JSON, a wrong path or operation type, extra paths, or missing planned build files. Correct it now."
         }
       ];

@@ -1,6 +1,13 @@
 # FELTUS go-live status
 
-Status for the production recovery work as of 2026-11-07. Local code checks do not verify a public deployment. FELTUS remains a **production candidate**, not a production-ready service, until the blocked staging and production gates below are completed.
+Status for the production recovery work as of 2026-12-01. Local runtime and code checks do not verify a public deployment. FELTUS remains a **production candidate**, not a production-ready service, until the blocked staging and production gates below are completed.
+
+## Latest local verification — 2026-12-01
+
+- Local runtime checks passed: `/api/health` is healthy, `/api/ready` is ready, and `/api/system-health` is healthy with 8/8 services online. This confirms the local development stack only.
+- `npm run check` and `npm run regression` passed.
+- All 13 focused acceptance suites passed: `npm run test:state-contract`, `npm run test:core`, `npm run test:artifact`, `npm run test:build-worker`, `npm run test:infrastructure-worker`, `npm run test:release-readiness`, `npm run test:day2-reconciliation`, `npm run test:code`, `npm run test:productionization`, `npm run test:state-api`, `npm run test:design-studio`, `npm run test:github`, and `npm run test:teams`.
+- Phase G Release Readiness is **VERIFIED within this local test boundary**. No live Staging or Production provider verification, artifact-backed deployment, or observed-runtime lineage was performed; those gates remain open.
 
 ## Recovery update — 2026-11-03
 
@@ -11,7 +18,7 @@ Status for the production recovery work as of 2026-11-07. Local code checks do n
 - A private infrastructure-outbox consumer and server-side Coolify v1 client were added. Local tests cover lease RPCs, scope/artifact checks, exact environment-to-resource mapping, digest pinning, production gating, server-only credentials, HTTPS enforcement, and redirect refusal. This is code-level verification only; no Coolify API or real deployment was contacted.
 - `npm run check`, `npm run test:core`, `npm run test:code`, `npm run test:infrastructure-worker`, `npm run regression`, and the disposable-database `npm run test:deployment-control-plane` passed. Compose configuration parsing and local image builds for `app`, `worker`, and `evidence-extractor` passed.
 
-## Repository finalization and Day-2 update — 2026-11-07
+## Repository finalization and Day-2 update — 2026-11-07 (historical snapshot)
 
 ### Implemented locally
 

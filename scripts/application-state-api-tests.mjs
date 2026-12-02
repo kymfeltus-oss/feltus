@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import {
   createApplicationStateHandler,
+  dispatchDatabaseWebhook,
   enqueueDomainSyncJob,
   pendingDomainSyncJobs,
   processPendingDomainSyncJobs
@@ -1578,3 +1579,97 @@ try {
     else data[key] = value;
   }
 }
+
+const backendApp = {
+  ...app,
+  owner_id: USER_ID,
+  setup_updated_at: null,
+  setup_data: { platform_services: { selected_service_ids: ["data_sign_in"] } }
+};
+const backendModel = {
+  id: MODEL_ID,
+  app_id: APP_ID,
+  owner_id: USER_ID,
+  logical_name: "customers",
+  physical_table_name: "fm_aaaaaaaa_customers",
+  rls_enabled: true
+};
+const backendRows = [{ id: "row-1", email: "owner@example.test" }];
+let webhookTestChange = null;
+const backendConfigHandler = createApplicationStateHandler({
+  tableRequest: async (table, method, options = {}) => {
+    if (table === "feltus_models") return { status: 200, data: [backendModel] };
+    if (table === "feltus_model_columns") return { status: 200, data: [{ column_name: "email" }, { column_name: "name" }] };
+    if (table === "feltus_applications" && method === "PATCH") {
+      Object.assign(backendApp, structuredClone(options.body));
+      return { status: 200, data: [{ id: APP_ID, setup_updated_at: backendApp.setup_updated_at }] };
+    }
+    if (table === "fm_aaaaaaaa_customers") return { status: 200, data: backendRows };
+    return { status: 200, data: [] };
+  },
+  serviceRequest: async () => ({ status: 200, data: [] }),
+  readBody: async request => request.body || {},
+  getUser: () => ({ id: USER_ID }),
+  authorizeApp: async (applicationId, capability) => applicationId === APP_ID && capability === "canEditCode"
+    ? backendApp
+    : null,
+  validateDomain: async value => value,
+  dispatchWebhook: async ({ change }) => { webhookTestChange = change; }
+});
+const invokeBackendConfig = (pathname, method = "GET", body = {}) => {
+  const result = { status: null, headers: {}, text: "" };
+  const res = {
+    writeHead(status, headers) { result.status = status; result.headers = headers; },
+    end(text) { result.text = String(text || ""); }
+  };
+  const req = { method, headers: {}, body };
+  return backendConfigHandler(req, res, new URL(`http://feltus.test${pathname}`)).then(handled => ({
+    handled,
+    ...result,
+    body: result.text ? JSON.parse(result.text) : null
+  }));
+};
+const configuredWebhook = await invokeBackendConfig(`/api/apps/${APP_ID}/webhooks`, "POST", {
+  model_id: MODEL_ID,
+  url: "https://hooks.example.test/feltus",
+  secret_name: "WEBHOOK_SIGNING_KEY",
+  events: ["INSERT", "UPDATE"]
+});
+assert.equal(configuredWebhook.status, 201);
+assert.equal(backendApp.setup_data.backend_webhooks[0].secret_name, "WEBHOOK_SIGNING_KEY");
+const webhookTest = await invokeBackendConfig(
+  `/api/apps/${APP_ID}/webhooks/${configuredWebhook.body.webhook.id}/test`,
+  "POST",
+  {}
+);
+assert.equal(webhookTest.status, 200);
+assert.equal(webhookTestChange.test, true);
+assert.equal(webhookTestChange.app_id, APP_ID);
+let capturedWebhookRequest = null;
+const webhookSecret = "synthetic-webhook-secret-123";
+await dispatchDatabaseWebhook({
+  webhook: { url: "https://hooks.example.test/feltus", model_id: MODEL_ID },
+  change: { app_id: APP_ID, table: "customers", event: "INSERT", new: { id: "row-1" } },
+  secret: webhookSecret,
+  postEndpoint: async (url, body, signature) => {
+    capturedWebhookRequest = { url, body, signature };
+    return { status: 202 };
+  }
+});
+assert.equal(capturedWebhookRequest.url, "https://hooks.example.test/feltus");
+assert.equal(capturedWebhookRequest.signature, `sha256=${createHmac("sha256", webhookSecret).update(capturedWebhookRequest.body).digest("hex")}`);
+const configuredFunction = await invokeBackendConfig(`/api/apps/${APP_ID}/functions`, "POST", {
+  name: "lookup_customer",
+  model_id: MODEL_ID,
+  operation: "select",
+  columns: ["email"],
+  filters: ["email"]
+});
+assert.equal(configuredFunction.status, 201);
+const ownerFunctionResult = await invokeBackendConfig(`/api/apps/${APP_ID}/functions/lookup_customer/invoke`, "POST", {
+  email: "owner@example.test"
+});
+assert.equal(ownerFunctionResult.status, 200);
+assert.equal(ownerFunctionResult.body.data[0].email, "owner@example.test");
+assert.equal((await invokeBackendConfig(`/api/apps/${APP_ID}/functions`, "DELETE", { name: "lookup_customer" })).body.removed, true);
+console.log("PASS owner-only webhook/function configuration, HMAC-signed dispatch, and declarative app function execution");

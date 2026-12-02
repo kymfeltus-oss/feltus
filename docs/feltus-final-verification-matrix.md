@@ -2,6 +2,8 @@
 
 This matrix consolidates existing documented phase status and evidence only. It does not re-audit completed phases. `VERIFIED` below means verified within the documented boundary; it does not imply live Production verification unless the evidence says so.
 
+**Verification date:** 2026-12-01. Local runtime and repository checks are recorded separately from live provider verification.
+
 | Capability | Phase | Status | Required Evidence | Remaining Gate |
 |---|---|---|---|---|
 | Application Intelligence | Application Intelligence | VERIFIED | Canonical application profile, capability graph, Blueprint normalization, and existing local application-state test evidence | Preserve source-to-Blueprint identity in later release and runtime evidence |
@@ -13,7 +15,7 @@ This matrix consolidates existing documented phase status and evidence only. It 
 | Productionization | Phase F | VERIFIED | Disposable Git/CODE acceptance for classification, bounded planning, isolated validation, protected-contract blocking, checkpointing, and undo | Runtime/provider verification is not supplied by Phase F and must remain separately gated |
 | Design Studio | Phase F.5 | VERIFIED | Tested Design State binding, component ownership, supported reconciliation, Developer Managed preservation, exact-path validation/checkpoint, and undo | Real authenticated browser/model-provider execution remains outside the fixture boundary |
 | Preview | Phase F.5 | VERIFIED | Live isolated Docker Preview of exact reviewed source, matching source identity, served-content hashes, and verified teardown | Preview is local validation evidence only; it is not build, artifact, deployment, or observed-runtime proof |
-| Release Readiness | Phase G | PREPARED | Approved architecture, exact source-binding contract, six readiness states, gate semantics, progressive disclosure, and deterministic acceptance-test design | Implement Phase G and pass its acceptance suite plus applicable established suites |
+| Release Readiness | Phase G | VERIFIED | `npm run check` and `npm run regression` passed; all 13 focused suites passed: `state-contract`, `core`, `artifact`, `build-worker`, `infrastructure-worker`, `release-readiness`, `day2-reconciliation`, `code`, `productionization`, `state-api`, `design-studio`, `github`, and `teams`. Local `/api/health`, `/api/ready`, and `/api/system-health` passed; system health reported 8/8 online | Live Staging/Production provider verification, artifact-backed deployment, and observed-runtime lineage remain open; local verification does not close these gates |
 | Build | Phase H | PARTIAL | Existing build records/contracts, local build-related tests, Compose image-build evidence, and explicit build-eligibility boundary | No verified production build runner or source-bound Phase G readiness-to-build execution exists |
 | Artifact | Phase H.5 | BLOCKED | Immutable artifact record tied to build, Blueprint, full commit, registry reference, and digest | Build and publish a real immutable artifact; OCI publishing/promotion and artifact-to-runtime proof remain absent |
 | Deployment | Phase I | BLOCKED | Artifact-backed deployment with exact Blueprint/commit/digest lineage, authorized environment target, provider event, and health evidence | Isolated staging, target mapping, provider credentials, Coolify execution, domain/TLS, and health verification have not been completed |

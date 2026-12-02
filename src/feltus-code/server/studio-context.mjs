@@ -9,7 +9,9 @@ const CONTEXT_LIMITS = Object.freeze({
   selectedBytes: 160000,
   repoMapBytes: 40000,
   errors: 30,
-  taskOutputBytes: 30000
+  taskOutputBytes: 30000,
+  folderDirectories: 48,
+  folderDepth: 8
 });
 
 function uniqueStrings(values, max) {
@@ -34,6 +36,69 @@ async function selectedContext(files, paths) {
     context.push({ path: relativePath, content: file.content, sha256: file.sha256 });
   }
   return context;
+}
+
+async function resolveContextReferences(files, references) {
+  const paths = [];
+  const resolved = [];
+  const seen = new Set();
+  let codebaseRequested = false;
+  let truncated = false;
+  let visitedDirectories = 0;
+  const addPath = value => {
+    if (!seen.has(value) && paths.length < CONTEXT_LIMITS.selectedFiles) {
+      seen.add(value);
+      paths.push(value);
+    } else if (!seen.has(value)) {
+      truncated = true;
+    }
+  };
+
+  for (const reference of Array.isArray(references) ? references.slice(0, 12) : []) {
+    if (reference?.type === "codebase") {
+      codebaseRequested = true;
+      resolved.push({ type: "codebase" });
+      continue;
+    }
+    if (!["file", "folder"].includes(reference?.type) || typeof reference.path !== "string" || !reference.path.trim()) {
+      throw Object.assign(new Error("A context reference must name a project-relative file, folder, or codebase."), { code: "INVALID_CONTEXT_REFERENCE" });
+    }
+    const relativePath = reference.path.trim();
+    if (reference.type === "file") {
+      addPath(relativePath);
+      resolved.push({ type: "file", path: relativePath });
+      continue;
+    }
+
+    const queue = [{ path: relativePath, depth: 0 }];
+    const included = [];
+    while (queue.length && paths.length < CONTEXT_LIMITS.selectedFiles) {
+      if (visitedDirectories >= CONTEXT_LIMITS.folderDirectories) {
+        truncated = true;
+        break;
+      }
+      const directory = queue.shift();
+      visitedDirectories += 1;
+      const entries = await files.list(directory.path);
+      for (const entry of entries) {
+        if (entry.type === "file") {
+          addPath(entry.path);
+          if (seen.has(entry.path)) included.push(entry.path);
+          if (paths.length >= CONTEXT_LIMITS.selectedFiles) {
+            truncated = queue.length > 0 || entries.indexOf(entry) < entries.length - 1;
+            break;
+          }
+        } else if (directory.depth < CONTEXT_LIMITS.folderDepth) {
+          queue.push({ path: entry.path, depth: directory.depth + 1 });
+        } else {
+          truncated = true;
+        }
+      }
+    }
+    if (queue.length) truncated = true;
+    resolved.push({ type: "folder", path: relativePath, included_files: [...new Set(included)] });
+  }
+  return { paths, references: resolved, codebaseRequested, truncated };
 }
 
 async function relatedContext(files, prompt, selectedPaths) {
@@ -71,12 +136,14 @@ export async function buildStudioContext({
   schema = {},
   preview = {},
   taskState = {},
+  contextReferences = [],
   recentActions = [],
   currentVersion = null
 }) {
   const files = createFileTools({ repoRoot });
   const git = createGitTools({ repoRoot });
-  const requestedPaths = uniqueStrings([...selectedPaths, ...openPaths], CONTEXT_LIMITS.selectedFiles);
+  const references = await resolveContextReferences(files, contextReferences);
+  const requestedPaths = uniqueStrings([...references.paths, ...selectedPaths, ...openPaths], CONTEXT_LIMITS.selectedFiles);
   const selectedFiles = await selectedContext(files, requestedPaths);
   const relatedFiles = await relatedContext(files, prompt, selectedFiles.map(file => file.path));
   const [repoMap, gitStatus, gitDiff] = await Promise.all([
@@ -90,9 +157,20 @@ export async function buildStudioContext({
     source: redactSecrets(String(error.source || "")).slice(0, 1000),
     at: error.at || null
   }));
+  const dataSignInEnabled = app?.setup_data?.platform_services?.selected_service_ids?.includes("data_sign_in") === true;
+  const backendFunctions = dataSignInEnabled && Array.isArray(app?.setup_data?.backend_functions)
+    ? app.setup_data.backend_functions.map(item => String(item?.name || "")).filter(name => /^[a-z][a-z0-9_-]{0,39}$/.test(name)).slice(0, 50)
+    : [];
 
   return {
-    app: app ? { id: app.id, name: app.app_name, type: app.app_type || null } : null,
+    app: app ? {
+      id: app.id,
+      name: app.app_name,
+      type: app.app_type || null,
+      data_sign_in: dataSignInEnabled,
+      realtime: dataSignInEnabled,
+      functions: backendFunctions
+    } : null,
     workspace: { project_id: app?.id || null, isolated: true },
     capabilities: capabilities || {},
     repo: {
@@ -105,7 +183,10 @@ export async function buildStudioContext({
       open_files: selectedFiles.map(file => file.path),
       selected_text: redactSecrets(String(selectedText || "")).slice(0, 12000),
       selected_files: selectedFiles,
-      related_files: relatedFiles
+      related_files: relatedFiles,
+      context_references: references.references,
+      codebase_requested: references.codebaseRequested,
+      context_truncated: references.truncated
     },
     data: {
       models: safeArray(schema.models, 100),

@@ -11,6 +11,7 @@ import {
 import {
   APP_TYPES,
   SETUP_STEPS,
+  STANDALONE_BACKEND_SECTIONS,
   WORKSPACE_PAGES,
   createAppWizardHandler,
   isAppShellRoute,
@@ -31,7 +32,8 @@ import {
   loadEnvironments,
   mountCapabilityPanel,
   renderCapabilityPanel,
-  renderEnvironmentLoadingPanel
+  renderEnvironmentLoadingPanel,
+  renderStandaloneBackendPanel
 } from "../src/app-wizard/capabilities.js";
 
 const appWizardSource = readFileSync(new URL("../src/app-wizard/app.js", import.meta.url), "utf8");
@@ -340,6 +342,12 @@ for (const destination of ["Home", "Create", "Preview", "Design", "Connections",
   assert.ok(workspacePrimaryNav.includes(`label: "${destination}"`), `workspace navigation must render ${destination}`);
 }
 assert.match(appWizardSource, /href: `\$\{appPath\}\/relationships`/, "Connections navigation preserves the existing app route");
+const codeCapabilitiesRouteIndex = productServerSource.indexOf('if (route === "/api/code/capabilities" && method === "GET")');
+const uninitializedCodeWorkspaceGateIndex = productServerSource.indexOf("if (!fs.existsSync(repoRoot)) {", codeCapabilitiesRouteIndex);
+assert.ok(
+  codeCapabilitiesRouteIndex >= 0 && uninitializedCodeWorkspaceGateIndex > codeCapabilitiesRouteIndex,
+  "CODE permissions remain readable so an authorized owner can initialize an uninitialized workspace"
+);
 assert.match(appWizardSource, /X-Feltus-Organization-Id/, "API requests carry active tenant context");
 assert.match(appWizardSource, /X-Feltus-Project-Id/, "app-scoped requests carry project context");
 assert.match(appWizardSource, /data-workspace-switcher/, "workspace navigation includes a project switcher");
@@ -359,6 +367,36 @@ assert.equal(resolveAppRoute("/activity").kind, "activity");
 assert.equal(resolveAppRoute("/usage").kind, "usage");
 assert.equal(resolveAppRoute("/settings").kind, "settings");
 assert.equal(resolveAppRoute("/apps/import").kind, "existing-app-import");
+assert.deepEqual(resolveAppRoute("/code"), { kind: "standalone-code" });
+assert.deepEqual(resolveAppRoute(`/code/${ids[0]}`), { kind: "standalone-code", appId: ids[0] });
+assert.deepEqual(resolveAppRoute("/backend"), { kind: "standalone-backend", section: "tables" });
+assert.deepEqual(resolveAppRoute(`/backend/${ids[0]}`), { kind: "standalone-backend", appId: ids[0], section: "tables" });
+for (const section of STANDALONE_BACKEND_SECTIONS) {
+  const route = resolveAppRoute(`/backend/${ids[0]}/${section}`);
+  assert.deepEqual(route, { kind: "standalone-backend", appId: ids[0], section });
+  assert.equal(isAppShellRoute(`/backend/${ids[0]}/${section}`), true);
+}
+assert.equal(isAppShellRoute("/code"), true);
+assert.equal(isAppShellRoute(`/code/${ids[0]}`), true);
+assert.equal(isAppShellRoute(`/backend/${ids[0]}/unknown`), false);
+assert.match(appShellHtml, /href="\/code" data-nav data-nav-section="code"/);
+assert.match(appShellHtml, /href="\/backend" data-nav data-nav-section="backend"/);
+assert.match(appWizardSource, /standaloneHeader\(product, apps, app, section\)/);
+assert.match(appWizardSource, /\/api\/code\/ui\?app_id=\$\{encodeURIComponent\(app\.id\)\}&amp;embedded=1/);
+assert.match(appWizardSource, /action: "initialize"/, "standalone CODE initializes the private workspace");
+assert.match(appWizardSource, /standalone_product: product/);
+assert.match(appWizardSource, /service_ids: \["data_sign_in", "storage_backup"\]/);
+assert.match(appWizardSource, /role="dialog" aria-modal="true"/, "quick-create uses an accessible modal");
+assert.match(appWizardSource, /Connect GitHub Repo/, "standalone CODE keeps a direct repository connection shortcut");
+assert.match(appWizardSource, /New Coding Workspace/);
+assert.match(appWizardSource, /New Backend Project/);
+assert.match(appWizardSource, /link\.dataset\.navSection === navSection/, "standalone product routes activate their top-level navigation items");
+assert.match(capabilitiesSource, /export async function renderStandaloneBackendPanel/);
+for (const [, label] of [
+  ["tables", "Table Editor & Schema"], ["sql", "SQL Editor"], ["auth", "Authentication & Users"],
+  ["storage", "Storage Buckets"], ["realtime", "Realtime Inspector"], ["webhooks", "Webhooks"],
+  ["functions", "Functions"], ["api", "API & SDK Docs"]
+]) assert.ok(appWizardSource.includes(label), `standalone Backend navigation includes ${label}`);
 assert.deepEqual(resolveAppRoute(`/apps/${ids[0]}/deletion`), { kind: "deletion-status", appId: ids[0] });
 for (const step of SETUP_STEPS) {
   const route = resolveAppRoute(`/apps/${ids[0]}/setup/${step}`);
@@ -741,6 +779,17 @@ try {
   assert.match(dataPanel, /Save Draft.*only saves your setup for later/);
   assert.match(dataPanel, /data-form="model"/);
   assert.match(dataPanel, /type="submit">Add Category<\/button>/);
+  assert.match(dataPanel, /data-form="sql-editor"/);
+  assert.match(dataPanel, /data-sql-template="SELECT \* FROM public\.fm_customers LIMIT 100"/);
+  assert.match(dataPanel, /Ctrl\/Cmd \+ Enter runs the query/);
+  assert.match(dataPanel, /Database Webhooks/);
+  assert.match(dataPanel, /data-form="webhook-config"/);
+  assert.match(dataPanel, /data-form="function-config"/);
+  assert.match(dataPanel, /restricted declarative database operation/);
+  assert.match(capabilitiesSource, /data-function-invoke/);
+  assert.match(capabilitiesSource, /data-webhook-test/);
+  assert.match(capabilitiesSource, /event\.target\.form\.requestSubmit\(\)/,
+    "the SQL editor supports the Ctrl/Cmd+Enter shortcut");
   assert.match(appWizardSource, /currentStep === "data" \? "Save for later" : "Save Draft"/);
   assert.match(appWizardSource, /To create the category now, choose Add Category/);
   const fieldRow = dataPanel.match(/<div class="cap-column-row">([\s\S]*?)<\/div>/)?.[1] || "";
@@ -1264,6 +1313,54 @@ try {
   globalThis.fetch = originalFetch;
 }
 
+{
+  const savedFetch = globalThis.fetch;
+  const modelId = randomUUID();
+  const backendApp = {
+    id: ids[1],
+    app_name: "Standalone Backend",
+    description: "Owner data workspace",
+    setup_data: { platform_services: { selected_service_ids: ["data_sign_in", "storage_backup"] } }
+  };
+  const model = {
+    id: modelId,
+    logical_name: "tasks",
+    physical_table_name: "fm_1234abcd_tasks",
+    rls_enabled: true,
+    _columns: [{ column_name: "title", data_type: "text", is_nullable: true }]
+  };
+  globalThis.fetch = async input => {
+    const url = String(input);
+    let payload = [];
+    if (url.startsWith("/api/models?")) payload = { models: [model] };
+    else if (url.startsWith("/api/model-columns?")) payload = { columns: model._columns };
+    else if (url.includes("/rows?")) payload = { rows: [] };
+    else if (url.endsWith("/webhooks")) payload = { webhooks: [] };
+    else if (url.endsWith("/functions")) payload = { functions: [] };
+    else if (url.endsWith("/auth/users")) payload = { users: [] };
+    else if (url.endsWith("/storage/files")) payload = { files: [] };
+    else throw new Error(`Unexpected standalone Backend render request: ${url}`);
+    return new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  try {
+    const sectionAssertions = [
+      ["tables", /Table Editor &amp; Schema|Table Editor ·/],
+      ["sql", /data-sql-editor/],
+      ["auth", /App Users &amp; Auth/],
+      ["storage", /App User Storage/],
+      ["realtime", /data-realtime-inspector/],
+      ["webhooks", /data-form="webhook-config"/],
+      ["functions", /data-form="function-config"/],
+      ["api", /Client SDK/]
+    ];
+    for (const [section, expected] of sectionAssertions) {
+      assert.match(await renderStandaloneBackendPanel(backendApp, section), expected, `${section} renders as a standalone Backend panel`);
+    }
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+}
+
 const existingAppResponse = await dispatch("POST", "/api/apps", {
   app_name: "Existing Support Portal",
   description: "An app that already exists",
@@ -1298,5 +1395,34 @@ await unavailableExistingAppHandler({ method: "POST", body: { app_name: "Unavail
   unavailableExistingAppResponse, new URL("http://feltus.test/api/apps"));
 assert.equal(unavailableExistingAppResponse.status, 503);
 assert.equal(unavailableExistingAppResponse.json().error_code, "GITHUB_INTEGRATION_UNAVAILABLE");
+
+const standaloneCodeResponse = await dispatch("POST", "/api/apps", {
+  app_name: "Standalone CODE Workspace",
+  app_type: "web_application",
+  standalone_product: "code",
+  continue_setup: false
+});
+assert.equal(standaloneCodeResponse.status, 201);
+const standaloneCodeApp = standaloneCodeResponse.json().app;
+assert.equal(standaloneCodeApp.setup_data.standalone_product, "code");
+assert.deepEqual(standaloneCodeApp.setup_data.platform_service_defaults, ["hosting", "publish"]);
+assert.equal(standaloneCodeApp.setup_status, "draft");
+
+const standaloneBackendResponse = await dispatch("POST", "/api/apps", {
+  app_name: "Standalone Backend Project",
+  app_type: "data_application",
+  standalone_product: "backend",
+  continue_setup: false
+});
+assert.equal(standaloneBackendResponse.status, 201);
+const standaloneBackendApp = standaloneBackendResponse.json().app;
+assert.equal(standaloneBackendApp.setup_data.standalone_product, "backend");
+assert.deepEqual(standaloneBackendApp.setup_data.platform_services.selected_service_ids, ["data_sign_in", "storage_backup"]);
+assert.equal(standaloneBackendApp.setup_status, "draft");
+const invalidStandaloneProductResponse = await dispatch("POST", "/api/apps", {
+  app_name: "Invalid Standalone Product",
+  standalone_product: "unknown"
+});
+assert.equal(invalidStandaloneProductResponse.status, 400);
 
 process.stdout.write("PASS app wizard routes, draft persistence, ownership, capability panel API mapping, schema rendering, action availability, and phase boundary\n");

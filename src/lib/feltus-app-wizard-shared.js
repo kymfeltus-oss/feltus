@@ -38,6 +38,17 @@ export const WORKSPACE_PAGES = Object.freeze([
   "settings"
 ]);
 
+export const STANDALONE_BACKEND_SECTIONS = Object.freeze([
+  "tables",
+  "sql",
+  "auth",
+  "storage",
+  "realtime",
+  "webhooks",
+  "functions",
+  "api"
+]);
+
 export const FELTUS_PLATFORM_SERVICE_COMPONENTS = Object.freeze({
   hosting: Object.freeze(["runtime_hosting", "monitoring_health", "backups_recovery"]),
   data_sign_in: Object.freeze(["database", "authentication", "object_storage"]),
@@ -79,6 +90,19 @@ export function resolveAppRoute(pathname) {
   if (path === "/apps/import") return { kind: "existing-app-import" };
   if (path === "/apps/new") return { kind: "new-app" };
   if (path === "/apps/new/basics") return { kind: "new-basics" };
+  if (path === "/code") return { kind: "standalone-code" };
+  const standaloneCode = /^\/code\/([0-9a-f-]{36})$/i.exec(path);
+  if (standaloneCode && UUID_PATTERN.test(standaloneCode[1])) {
+    return { kind: "standalone-code", appId: standaloneCode[1] };
+  }
+  if (path === "/backend") return { kind: "standalone-backend", section: "tables" };
+  const standaloneBackend = /^\/backend\/([0-9a-f-]{36})(?:\/([a-z-]+))?$/i.exec(path);
+  if (standaloneBackend && UUID_PATTERN.test(standaloneBackend[1])) {
+    const section = standaloneBackend[2] || "tables";
+    if (STANDALONE_BACKEND_SECTIONS.includes(section)) {
+      return { kind: "standalone-backend", appId: standaloneBackend[1], section };
+    }
+  }
   if (path === "/services") return { kind: "services" };
   if (path === "/services/use") return { kind: "services-use" };
   if (path === "/domains") return { kind: "domains" };

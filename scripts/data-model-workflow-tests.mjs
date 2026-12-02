@@ -14,6 +14,7 @@ const ownerApp = { id: APP_ID, owner_id: USER_ID, app_name: "RETAIL THERAPY", ap
 const models = [];
 const modelColumns = [];
 const relationships = [];
+const tableEditorRows = [];
 let rpcCalls = [];
 let stateHandler = null;
 
@@ -52,6 +53,14 @@ function columnsFromPayload(modelId, ownerId, columns) {
 async function rpcRequest(name, body) {
   rpcCalls.push({ name, body });
   if (body.p_app_id !== APP_ID) return { status: 403, data: { message: "Application unavailable or not owned by current identity" } };
+  if (name === "feltus_execute_app_sql") {
+    const operation = /^(insert|update|delete)\b/i.exec(body.p_sql.trim())?.[1]?.toUpperCase() || "SELECT";
+    const physicalTable = models.find(model => body.p_sql.includes(model.physical_table_name))?.physical_table_name;
+    return { status: 200, data: {
+      columns: ["id"], rows: [{ id: "sql-row" }], rowCount: 1, durationMs: 2,
+      operation, physical_table_name: physicalTable
+    } };
+  }
   if (name === "feltus_model_field_deletion_impact") {
     const model = models.find(item => item.id === body.p_model_id && item.app_id === body.p_app_id);
     const saved = modelColumns.find(item => item.model_id === body.p_model_id && item.column_name === body.p_field_name);
@@ -96,7 +105,7 @@ async function rpcRequest(name, body) {
   }
   if (name === "feltus_create_model") {
     const id = body.p_table_name === "shoppers" ? SHOPPERS_ID : PRODUCTS_ID;
-    const model = { id, app_id: APP_ID, owner_id: USER_ID, logical_name: body.p_table_name, physical_table_name: `fm_${body.p_table_name}`, rls_enabled: body.p_enable_rls, created_at: "2026-11-07T00:01:00.000Z" };
+    const model = { id, app_id: APP_ID, owner_id: USER_ID, logical_name: body.p_table_name, physical_table_name: `fm_${APP_ID.slice(0, 8)}_${body.p_table_name}`, rls_enabled: body.p_enable_rls, created_at: "2026-11-07T00:01:00.000Z" };
     models.push(model);
     modelColumns.push(...columnsFromPayload(id, USER_ID, body.p_columns));
     return { status: 200, data: model };
@@ -142,7 +151,29 @@ async function invoke(method, pathname, body = {}) {
     modelRequest: async appId => ({ status: 200, data: { models: models.filter(model => model.app_id === appId) } }),
     modelColumnsRequest: async modelId => ({ status: 200, data: modelColumns.filter(column => column.model_id === modelId) }),
     stateRequest: async appId => stateSnapshot(appId),
-    rpcRequest
+    rpcRequest,
+    authorizeModelRows: async appId => appId === APP_ID ? { ...ownerApp, actor_id: USER_ID } : null,
+    tableRequest: async (table, method, options) => {
+      const query = new URLSearchParams(options.query.slice(1));
+      const model = models.find(item => item.physical_table_name === table);
+      if (!model || query.get("__feltus_app_id") !== `eq.${model.app_id}`) return { status: 403, data: [] };
+      if (method === "GET") return { status: 200, data: tableEditorRows.filter(row => row.__feltus_app_id === model.app_id) };
+      const filter = query.get("id")?.replace(/^eq\./, "");
+      if (method === "POST") {
+        const row = { id: randomUUID(), ...options.body };
+        tableEditorRows.push(row);
+        return { status: 201, data: [row] };
+      }
+      if (method === "PATCH") {
+        const row = tableEditorRows.find(item => item.id === filter && item.__feltus_app_id === model.app_id);
+        if (!row) return { status: 200, data: [] };
+        Object.assign(row, options.body);
+        return { status: 200, data: [row] };
+      }
+      const index = tableEditorRows.findIndex(item => item.id === filter && item.__feltus_app_id === model.app_id);
+      if (index >= 0) tableEditorRows.splice(index, 1);
+      return { status: 200, data: [] };
+    }
   });
   return { handled, status: res.status, body: res.body };
 }
@@ -329,10 +360,113 @@ assert.equal(modelColumns.some(column => column.model_id === SHOPPERS_ID && colu
 assert.equal(rpcCalls.at(-1).name, "feltus_delete_model_field");
 assert.equal(rpcCalls.at(-1).body.p_confirm, true);
 
+async function invokeRows(method, pathname, body = {}) {
+  const res = response();
+  const handled = await handleDataModelApiRoute({
+    req: { method },
+    url: new URL(`http://feltus.test${pathname}`),
+    res,
+    send: (target, status, payload) => {
+      target.writeHead(status, { "Content-Type": "application/json" });
+      target.end(JSON.stringify(payload));
+    },
+    readBody: async () => body,
+    modelRequest: async appId => ({ status: 200, data: models.filter(model => model.app_id === appId) }),
+    modelColumnsRequest: async modelId => ({ status: 200, data: modelColumns.filter(column => column.model_id === modelId) }),
+    authorizeModelRows: async appId => appId === APP_ID ? { ...ownerApp, actor_id: USER_ID } : null,
+    tableRequest: async (...args) => {
+      const [table, verb, options] = args;
+      assert.equal(table, models.find(model => model.id === SHOPPERS_ID).physical_table_name);
+      assert.match(options.query, /__feltus_app_id=eq\./, "owner row requests stay scoped to the owning application");
+      if (verb === "GET") return { status: 200, data: tableEditorRows };
+      if (verb === "POST") {
+        const row = { id: randomUUID(), ...options.body };
+        tableEditorRows.push(row);
+        return { status: 201, data: [row] };
+      }
+      const query = new URLSearchParams(options.query.slice(1));
+      const row = tableEditorRows.find(item => item.id === query.get("id")?.replace(/^eq\./, ""));
+      if (verb === "PATCH" && row) Object.assign(row, options.body);
+      if (verb === "DELETE" && row) tableEditorRows.splice(tableEditorRows.indexOf(row), 1);
+      return { status: 200, data: row ? [row] : [] };
+    }
+  });
+  return { handled, status: res.status, body: res.body };
+}
+const shoppersRowRoute = `/api/models/${SHOPPERS_ID}/rows`;
+assert.equal((await invokeRows("GET", `${shoppersRowRoute}?app_id=${APP_ID}&limit=10`)).status, 200);
+const ownerRow = await invokeRows("POST", shoppersRowRoute, { app_id: APP_ID, name: "Table editor row", email: "row@example.test" });
+assert.equal(ownerRow.status, 201);
+const ownerRowId = ownerRow.body[0].id;
+assert.equal(ownerRow.body[0].owner_id, USER_ID, "owner-created table rows are explicitly associated with the app owner");
+assert.equal((await invokeRows("PATCH", shoppersRowRoute, { app_id: APP_ID, name: "Unfiltered edit" })).status, 400,
+  "owner row updates require an explicit row filter");
+const editedOwnerRow = await invokeRows("PATCH", `${shoppersRowRoute}?app_id=${APP_ID}&id=eq.${ownerRowId}`, {
+  app_id: APP_ID, id: "ignored", owner_id: "ignored", name: "Edited from table editor"
+});
+assert.equal(editedOwnerRow.status, 200);
+assert.equal(editedOwnerRow.body[0].name, "Edited from table editor");
+assert.equal(editedOwnerRow.body[0].owner_id, USER_ID, "system ownership fields cannot be overwritten");
+assert.equal((await invokeRows("DELETE", shoppersRowRoute, { app_id: APP_ID })).status, 400,
+  "owner row deletes require an explicit row filter");
+assert.equal((await invokeRows("DELETE", `${shoppersRowRoute}?app_id=${APP_ID}&id=eq.${ownerRowId}`, { app_id: APP_ID })).status, 200);
+assert.equal((await invokeRows("GET", `${shoppersRowRoute}?app_id=${OTHER_APP_ID}`)).status, 404,
+  "owners cannot access another application's physical rows");
+
+async function invokeSql(sql, appId = APP_ID, publishChange = null) {
+  const res = response();
+  const handled = await handleDataModelApiRoute({
+    req: { method: "POST" },
+    url: new URL(`http://feltus.test/api/apps/${appId}/sql`),
+    res,
+    send: (target, status, payload) => {
+      target.writeHead(status, { "Content-Type": "application/json" });
+      target.end(JSON.stringify(payload));
+    },
+    readBody: async () => ({ sql }),
+    modelRequest: async requestedAppId => ({ status: 200, data: models.filter(model => model.app_id === requestedAppId) }),
+    rpcRequest,
+    authorizeModelRows: async requestedAppId => requestedAppId === APP_ID ? { ...ownerApp, actor_id: USER_ID } : null,
+    publishChange
+  });
+  return { handled, status: res.status, body: res.body };
+}
+const shoppersTable = models.find(model => model.id === SHOPPERS_ID).physical_table_name;
+const sqlResult = await invokeSql(`SELECT id, name FROM public.${shoppersTable} WHERE name = 'O''Reilly'`);
+assert.equal(sqlResult.status, 200);
+assert.deepEqual(sqlResult.body, {
+  columns: ["id"], rows: [{ id: "sql-row" }], rowCount: 1, durationMs: 2,
+  operation: "SELECT", physical_table_name: shoppersTable
+});
+assert.equal(rpcCalls.at(-1).name, "feltus_execute_app_sql");
+let sqlChange = null;
+const sqlMutation = await invokeSql(
+  `UPDATE public.${shoppersTable} SET name = 'Changed' WHERE id = 'row-1' RETURNING *`,
+  APP_ID,
+  change => { sqlChange = change; }
+);
+assert.equal(sqlMutation.status, 200);
+assert.equal(sqlChange.event, "UPDATE");
+assert.equal(sqlChange.model_id, SHOPPERS_ID);
+assert.equal(sqlChange.new.id, "sql-row");
+const sqlCallCount = rpcCalls.length;
+assert.equal((await invokeSql("SELECT * FROM fm_deadbeef_customers")).status, 400,
+  "SQL rejects tables that are not registered to the current app");
+assert.equal((await invokeSql("SELECT * FROM public.feltus_models")).status, 400,
+  "SQL rejects FELTUS control-plane tables");
+assert.equal((await invokeSql(`SELECT * FROM ${shoppersTable}; DROP TABLE public.feltus_models`)).status, 400,
+  "SQL rejects statement chaining");
+assert.equal((await invokeSql(`SELECT pg_sleep(5) FROM ${shoppersTable}`)).status, 400,
+  "SQL rejects unsafe function calls");
+assert.equal(rpcCalls.length, sqlCallCount, "invalid SQL is rejected before the RPC executes");
+assert.equal((await invokeSql(`SELECT * FROM ${shoppersTable}`, OTHER_APP_ID)).status, 404,
+  "SQL execution is owner-authorized and app-scoped");
+
 const routeSource = readFileSync(new URL("../src/lib/feltus-data-model-api.js", import.meta.url), "utf8");
 const createMigration = readFileSync(new URL("../supabase/migrations/20261025193000_fix_model_creation_order.sql", import.meta.url), "utf8");
 const updateMigration = readFileSync(new URL("../supabase/migrations/20261107010000_feltus_update_model_schema.sql", import.meta.url), "utf8");
 const deletionMigration = readFileSync(new URL("../supabase/migrations/20261107020000_feltus_safe_schema_deletion.sql", import.meta.url), "utf8");
+const sqlMigration = readFileSync(new URL("../supabase/migrations/20261201010000_feltus_app_sql_editor.sql", import.meta.url), "utf8");
 assert.match(routeSource, /req\.method === "PATCH"/);
 assert.match(routeSource, /feltus_update_model_schema/);
 assert.match(createMigration, /auth\.uid\(\)/);
@@ -352,5 +486,9 @@ assert.match(deletionMigration, /a\.owner_id = v_owner/);
 assert.match(deletionMigration, /DROP CONSTRAINT %I/);
 assert.doesNotMatch(deletionMigration, /DROP COLUMN[^;]*CASCADE|DROP CONSTRAINT[^;]*CASCADE/i,
   "field and relationship deletion never use broad CASCADE behavior");
+assert.match(sqlMigration, /SECURITY INVOKER/);
+assert.match(sqlMigration, /statement_timeout/);
+assert.match(sqlMigration, /model\.physical_table_name/);
+assert.match(sqlMigration, /pg_catalog/);
 
 process.stdout.write("PASS Data page model create/edit/delete routes, app ownership, relationship safeguards, persisted state/hash reconstruction, multi-model saves, and fail-closed validation\n");

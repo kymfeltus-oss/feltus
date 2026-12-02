@@ -13,6 +13,7 @@ export async function runStudioAgent({
   architect,
   propose,
   validate,
+  apply,
   signal,
   repairLimit = DEFAULT_REPAIR_LIMIT
 }) {
@@ -32,7 +33,15 @@ export async function runStudioAgent({
     try {
       validation = await validate({ task, changeSet, signal });
     } catch (error) {
-      if (error?.code === "TASK_UNAVAILABLE") {
+      if (["MISSING_LOCAL_ASSET", "AI_CHANGE_SET_PLACEHOLDER_RESPONSE"].includes(error?.code)) {
+        validation = {
+          task,
+          code: 1,
+          stdout: "",
+          stderr: error.message,
+          error_code: error.code
+        };
+      } else if (error?.code === "TASK_UNAVAILABLE") {
         return {
           plan: implementationPlan,
           changeSet,
@@ -41,8 +50,9 @@ export async function runStudioAgent({
           repair_limit: repairLimit,
           ready_for_review: true
         };
+      } else {
+        throw error;
       }
-      throw error;
     }
     attempts.push({
       attempt: attempt + 1,
@@ -52,9 +62,13 @@ export async function runStudioAgent({
       stderr: validation.stderr
     });
     if (!failedValidation(validation)) {
+      const applied = validation?.code === 0 && typeof apply === "function"
+        ? await apply({ changeSet, signal })
+        : null;
       return {
         plan: implementationPlan,
         changeSet,
+        applied,
         validation,
         attempts,
         repair_limit: repairLimit,
@@ -81,6 +95,7 @@ export async function runStudioAgent({
       context,
       plan: implementationPlan,
       previousChangeSet: changeSet,
+      repairValidation: validation,
       model,
       signal,
       mode: "fix"

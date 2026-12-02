@@ -5,6 +5,7 @@ import { isGithubIntegrationConfigured } from "./feltus-github.js";
 import {
   APP_TYPES,
   FELTUS_SUPPORTED_PLATFORM_SERVICE_IDS,
+  STANDALONE_BACKEND_SECTIONS,
   SETUP_STEPS,
   UUID_PATTERN,
   WORKSPACE_PAGES,
@@ -21,6 +22,7 @@ export {
   FELTUS_PLATFORM_SERVICE_IDS,
   FELTUS_SUPPORTED_PLATFORM_SERVICE_IDS,
   SETUP_STEPS,
+  STANDALONE_BACKEND_SECTIONS,
   WORKSPACE_PAGES,
   isAppShellRoute,
   nextSetupRoute,
@@ -201,8 +203,14 @@ export function createAppWizardHandler({ tableRequest, readBody, getUser, rpcReq
           return true;
         }
         const creationPath = body.creation_path || "build_with_feltus";
+        const standaloneProduct = body.standalone_product || null;
         if (!["build_with_feltus", "existing_application"].includes(creationPath)) {
           respond(res, 400, { error: "Choose a supported way to start this app." });
+          return true;
+        }
+        if (standaloneProduct !== null &&
+            (!["code", "backend"].includes(standaloneProduct) || creationPath !== "build_with_feltus")) {
+          respond(res, 400, { error: "Choose a supported standalone FELTUS product." });
           return true;
         }
         if (creationPath === "existing_application" && !isGithubIntegrationConfigured(env)) {
@@ -211,7 +219,9 @@ export function createAppWizardHandler({ tableRequest, readBody, getUser, rpcReq
         }
         const requestedServices = creationPath === "existing_application"
           ? body.service_ids || []
-          : ["hosting", "publish"];
+          : standaloneProduct === "backend"
+            ? ["data_sign_in", "storage_backup"]
+            : ["hosting", "publish"];
         if (!Array.isArray(requestedServices) ||
             requestedServices.some(id => !FELTUS_SUPPORTED_PLATFORM_SERVICE_IDS.includes(id))) {
           respond(res, 400, { error: "Choose only currently supported FELTUS services." });
@@ -222,7 +232,10 @@ export function createAppWizardHandler({ tableRequest, readBody, getUser, rpcReq
           ...setupData,
           product_path: creationPath,
           infrastructure,
-          ...(creationPath === "existing_application"
+          ...(standaloneProduct ? { standalone_product: standaloneProduct } : {}),
+          ...(standaloneProduct === "backend"
+            ? { platform_services: { selected_service_ids: [...new Set(requestedServices)] } }
+            : creationPath === "existing_application"
             ? { platform_services: { selected_service_ids: [...new Set(requestedServices)] } }
             : { platform_service_defaults: [...new Set(requestedServices)] })
         };

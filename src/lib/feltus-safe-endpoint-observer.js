@@ -191,3 +191,75 @@ export async function observePublicHttpEndpoint(value, { lookup = dns.lookup } =
   }
   return requestPinnedEndpoint(url, addresses[0].address);
 }
+
+export async function postPublicHttpsEndpoint(value, body, signature, { lookup = dns.lookup } = {}) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw domainError("Webhook URL is invalid.");
+  }
+  if (url.protocol !== "https:" || url.port && url.port !== "443" ||
+      url.username || url.password || url.hash || isIP(url.hostname)) {
+    throw domainError("Webhooks require a public HTTPS URL on port 443.");
+  }
+  const hostname = await validatePublicFqdn(url.hostname, { lookup });
+  const content = Buffer.from(String(body || ""), "utf8");
+  if (content.length > 64 * 1024) throw domainError("Webhook payload exceeds the 64 KB limit.", 413);
+  let addresses;
+  try {
+    addresses = await withTimeout(lookup(hostname, { all: true, verbatim: true }), DNS_TIMEOUT_MS);
+  } catch {
+    throw domainError("The webhook host could not be resolved.", 503, "DOMAIN_DNS_UNAVAILABLE");
+  }
+  if (!Array.isArray(addresses) || addresses.length === 0 ||
+      addresses.some(record => !isPublicAddress(record.address, record.family))) {
+    throw domainError("Webhook hosts must resolve only to public addresses.");
+  }
+  const address = addresses[0];
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer;
+    let request;
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(result);
+    };
+    try {
+      request = https.request({
+        protocol: "https:",
+        hostname: address.address,
+        family: address.family,
+        port: 443,
+        path: `${url.pathname}${url.search}`,
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "Content-Length": content.length,
+          "User-Agent": "FELTUS-Database-Webhook/1",
+          "X-Feltus-Signature": signature,
+          Host: url.host
+        },
+        servername: hostname,
+        timeout: 5000
+      }, response => {
+        const status = response.statusCode || 0;
+        response.destroy();
+        finish(null, { status });
+      });
+      timer = setTimeout(() => {
+        request.destroy();
+        finish(domainError("Webhook delivery timed out.", 504, "WEBHOOK_TIMEOUT"));
+      }, 5000);
+      timer.unref?.();
+      request.on("error", () => finish(domainError("Webhook delivery failed.", 502, "WEBHOOK_DELIVERY_FAILED")));
+      request.end(content);
+    } catch {
+      finish(domainError("Webhook delivery failed.", 502, "WEBHOOK_DELIVERY_FAILED"));
+    }
+  });
+}

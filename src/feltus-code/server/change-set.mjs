@@ -21,6 +21,31 @@ function sha256(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
 }
 
+export function looksLikePlaceholderImplementation(content) {
+  const text = String(content ?? "").trim();
+  if (!text) return true;
+  const withoutComments = text
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "")
+    .trim();
+  if (!withoutComments) return true;
+  return [
+    /\{\s*\.\.\.\s*\}/,
+    /(?:^|\n)\s*(?:\/\/|\/\*+|<!--|#)\s*(?:TODO|FIXME|PLACEHOLDER|STUB)\b/im,
+    /<!--[\s\S]*\b(?:content|links?|markup|implementation)\s+(?:goes\s+)?here\b[\s\S]*-->/i,
+    /<(main|nav)\b[^>]*>\s*<\/\1>/i,
+    />\s*\.\.\.\s*</,
+    /<option\b[^>]*>\s*<\/option>/i,
+    /<(main|nav|section|article)\b[^>]*>\s*<\/\1>/i,
+    /<(h[1-6]|li|p|span|a)\b[^>]*>\s*(?:Service|Feature|Item|Testimonial|Client|Product|Card|Section)\s+[1-9]\s*<\/\1>/i,
+    /\b(?:lorem ipsum|implementation goes here|code goes here|not implemented yet)\b/i,
+    /\bthrow\s+new\s+(?:Error|TypeError)\s*\(\s*["'`](?:not implemented|todo|stub)\b[^"'`]*["'`]\s*\)/i,
+    /\bfunction\s+[A-Za-z_$][\w$]*\s*\([^)]*\)\s*\{\s*\}/,
+    /\b(?:addEventListener|on(?:click|submit|change|input|load))\b[^\n]*=>\s*\{\s*\}/i
+  ].some(pattern => pattern.test(text));
+}
+
 function cleanPath(value) {
   const normalized = normalizeRelativePath(value);
   if (!normalized || normalized === "." || isSensitivePath(normalized) || normalized.startsWith(`${BACKUP_FOLDER}/`)) {
@@ -126,6 +151,9 @@ async function validateOperations(repoRoot, operations) {
   for (const operation of operations) {
     if (operation.type === "create") {
       if (await inspectOptional(files, operation.path)) throw fail(`Create target already exists: ${operation.path}`, "EDIT_CONFLICT");
+      if (looksLikePlaceholderImplementation(operation.content)) {
+        throw fail(`Change set contains placeholder implementation for ${operation.path}.`, "AI_CHANGE_SET_PLACEHOLDER_RESPONSE");
+      }
       validated.push({ ...operation, before: null });
       continue;
     }
@@ -135,36 +163,56 @@ async function validateOperations(repoRoot, operations) {
     if (!operation.before_sha256 || current.sha256 !== operation.before_sha256) {
       throw fail(`File changed since this proposal was created: ${sourcePath}`, "EDIT_CONFLICT");
     }
+    if (operation.type === "update" && looksLikePlaceholderImplementation(operation.content)) {
+      throw fail(`Change set contains placeholder implementation for ${operation.path}.`, "AI_CHANGE_SET_PLACEHOLDER_RESPONSE");
+    }
     if (operation.type === "rename" && await inspectOptional(files, operation.to)) {
       throw fail(`Rename destination already exists: ${operation.to}`, "EDIT_CONFLICT");
     }
     validated.push({ ...operation, before: current.content });
   }
   const plannedWrites = new Set();
+  const plannedContents = new Map();
   const plannedDeletes = new Set();
   for (const op of validated) {
-    if (op.type === "create" || op.type === "update") plannedWrites.add(op.path);
+    if (op.type === "create" || op.type === "update") {
+      plannedWrites.add(op.path);
+      plannedContents.set(op.path, op.content);
+    }
     if (op.type === "rename") {
       plannedDeletes.add(op.from);
       plannedWrites.add(op.to);
+      plannedContents.set(op.to, op.before);
     }
     if (op.type === "delete") plannedDeletes.add(op.path);
   }
   for (const op of validated) {
-    if ((op.type !== "create" && op.type !== "update") || !/\.html?$/i.test(op.path)) continue;
-    const baseDir = path.posix.dirname(op.path);
-    const assetMatches = String(op.content || "").matchAll(/<(?:link|script)\b[^>]*?\b(?:href|src)=["']([^"'?#]+)["']/gi);
+    if (!["create", "update", "rename"].includes(op.type)) continue;
+    const htmlPath = op.type === "rename" ? op.to : op.path;
+    const htmlContent = op.type === "rename" ? op.before : op.content;
+    if (!/\.html?$/i.test(htmlPath)) continue;
+    const baseDir = path.posix.dirname(htmlPath);
+    const assetMatches = String(htmlContent || "").matchAll(/<(?:link|script)\b[^>]*?\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi);
     for (const match of assetMatches) {
-      const rawRef = match[1].trim();
+      const rawRef = String(match[1] ?? match[2] ?? match[3] ?? "").trim().split(/[?#]/, 1)[0];
       if (!rawRef || /^(?:[a-z]+:|\/\/|#)/i.test(rawRef)) continue;
       if (!/\.(?:css|m?js)$/i.test(rawRef)) continue;
       const resolvedRef = rawRef.startsWith("/")
         ? path.posix.normalize(rawRef.slice(1))
         : path.posix.normalize(baseDir === "." ? rawRef : `${baseDir}/${rawRef}`);
       if (resolvedRef.startsWith("..")) continue;
-      if (plannedWrites.has(resolvedRef)) continue;
-      if (plannedDeletes.has(resolvedRef) || !(await inspectOptional(files, resolvedRef))) {
-        throw fail(`HTML file ${op.path} references missing local asset: ${resolvedRef}`, "MISSING_LOCAL_ASSET");
+      if (plannedWrites.has(resolvedRef)) {
+        if (looksLikePlaceholderImplementation(plannedContents.get(resolvedRef))) {
+          throw fail(`HTML file ${htmlPath} references placeholder local asset: ${resolvedRef}.`, "AI_CHANGE_SET_PLACEHOLDER_RESPONSE");
+        }
+        continue;
+      }
+      const asset = plannedDeletes.has(resolvedRef) ? null : await inspectOptional(files, resolvedRef);
+      if (!asset) {
+        throw fail(`HTML file ${htmlPath} references missing local asset: ${resolvedRef}`, "MISSING_LOCAL_ASSET");
+      }
+      if (looksLikePlaceholderImplementation(asset.content)) {
+        throw fail(`HTML file ${htmlPath} references placeholder local asset: ${resolvedRef}.`, "AI_CHANGE_SET_PLACEHOLDER_RESPONSE");
       }
     }
   }

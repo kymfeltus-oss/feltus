@@ -1,5 +1,6 @@
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const capabilityRealtimeSources = new WeakMap();
 export function escapeCapabilityHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
 }
@@ -46,7 +47,9 @@ function date(value) {
 function title(mode, step, page, appName = "your app") {
   const names = { data: "Data", relationships: "Relationships", knowledge: "Knowledge", documents: "Knowledge", "storage-backup": "Storage & Backup", ai: "AI", code: "Code", logs: "Logs", infrastructure: "Infrastructure", "my-services": "My Services", "my-environment": "My Environment", review: "Review", environment: "Environment" };
   const name = names[step || page] || "Workspace";
-  if (name === "Data") return `<p class="eyebrow">Step 2 · Information</p><h1 class="page-title">What does your app need to remember?</h1><p class="page-lede">Choose the information your app needs to store. FELTUS handles the secure database structure behind the scenes.</p>`;
+  if (name === "Data") return mode === "setup"
+    ? `<p class="eyebrow">Step 2 · Information</p><h1 class="page-title">What does your app need to remember?</h1><p class="page-lede">Choose the information your app needs to store. FELTUS handles the secure database structure behind the scenes.</p>`
+    : `<p class="eyebrow">FELTUS Backend · ${escapeCapabilityHtml(appName)}</p><h1 class="page-title">App data</h1><p class="page-lede">Manage this app’s data models and row-level access here. App sign-in and private file storage are backend capabilities too, when enabled for the app.</p>`;
   if (name === "AI") return `<p class="eyebrow">Step 4 · Assistant</p><h1 class="page-title">Your AI Assistant</h1><p class="page-lede">FELTUS prepared an assistant for ${escapeCapabilityHtml(appName)}. Review the defaults, then customize them only if you need to.</p>`;
   if (name === "Knowledge") return `<p class="eyebrow">Step 3 · Knowledge</p><h1 class="page-title">Give your app useful knowledge.</h1><p class="page-lede">Add files your assistant may use to answer questions. Nothing is shared with AI until you allow it.</p>`;
   return mode === "setup" ? `<p class="eyebrow">Step ${({ data: 2, knowledge: 3, documents: 3, ai: 4, code: 5, environment: 6, review: 7 })[step] || ""} · ${name}</p><h1 class="page-title">${name === "Review" ? "Review your app setup." : `${name} for your app.`}</h1><p class="page-lede">Configure this part of ${escapeCapabilityHtml(appName)} with the FELTUS tools already available.</p>` : `<p class="eyebrow">${({ data: "Build", relationships: "Build", knowledge: "Build", documents: "Build", ai: "Build", code: "Build", logs: "Operate", infrastructure: "Operate", "my-services": "Manage", "my-environment": "Manage" })[page] || "SETUP"} · ${name}</p><h1 class="page-title">${name}</h1>`;
@@ -98,6 +101,64 @@ function modelColumns(model) {
   );
 }
 
+function typedRowField(column, value = "") {
+  const name = column.column_name || column.name;
+  const type = String(column.data_type || column.type || "text").toLowerCase();
+  const inputType = ({ integer: "number", bigint: "number", numeric: "number", boolean: "checkbox", date: "date", timestamptz: "datetime-local" })[type] || "text";
+  const shown = type === "jsonb" && value && typeof value === "object" ? JSON.stringify(value) : value ?? "";
+  const checked = type === "boolean" && value === true;
+  return `<label class="field"><span>${escapeCapabilityHtml(name)}</span>${type === "jsonb"
+    ? `<textarea class="input" name="${escapeCapabilityHtml(name)}" rows="2">${escapeCapabilityHtml(shown)}</textarea>`
+    : `<input class="input" name="${escapeCapabilityHtml(name)}" type="${inputType}" ${inputType === "checkbox" ? checked ? "checked" : "" : `value="${escapeCapabilityHtml(shown)}"`} ${inputType === "number" ? "step" + (type === "numeric" ? '="any"' : '="1"') : ""}>`}</label>`;
+}
+
+async function tableEditorMarkup(app, model) {
+  const modelId = escapeCapabilityHtml(model.id);
+  const columns = modelColumns(model);
+  const names = columns.map(column => column.column_name || column.name);
+  let liveRows = [];
+  let loadError = "";
+  try {
+    const result = await api(`/api/models/${encodeURIComponent(model.id)}/rows?app_id=${encodeURIComponent(app.id)}&limit=100`);
+    liveRows = rows(result, "rows");
+  } catch (error) {
+    loadError = error.message;
+  }
+  const table = liveRows.length
+    ? `<div class="cap-table-scroll"><table class="cap-table"><thead><tr>${columns.map(column => `<th><span>${escapeCapabilityHtml(column.column_name || column.name)}</span><small>${escapeCapabilityHtml(column.data_type || column.type || "text")}</small></th>`).join("")}<th>Actions</th></tr></thead><tbody>${liveRows.map(row => `<tr>${names.map(name => `<td>${escapeCapabilityHtml(typeof row[name] === "object" ? JSON.stringify(row[name]) : row[name] ?? "")}</td>`).join("")}<td><button class="button button-quiet" type="button" data-row-edit="${modelId}" data-row='${escapeCapabilityHtml(JSON.stringify(row))}'>Edit</button> <button class="button button-danger" type="button" data-row-delete="${modelId}" data-row-id="${escapeCapabilityHtml(row.id)}">Delete</button></td></tr>`).join("")}</tbody></table></div>`
+    : `<p class="cap-muted">${loadError ? escapeCapabilityHtml(loadError) : "No rows yet."}</p>`;
+  const snippet = `<script type="module">\nimport supabase from "/api/apps/${app.id}/sdk.js";\nconst { data, error } = await supabase.from("${model.logical_name}").select("*").limit(100);\n</script>`;
+  const rlsStatus = model.rls_enabled === true
+    ? `<span class="cap-status ready">RLS Enabled</span>`
+    : model.rls_enabled === false
+      ? `<span class="cap-status unavailable">RLS Disabled</span>`
+      : `<span class="cap-status unavailable">RLS status unavailable</span>`;
+  return `<details class="cap-advanced cap-table-editor" data-table-editor="${modelId}"><summary>Table Editor · ${liveRows.length} row${liveRows.length === 1 ? "" : "s"}</summary><div class="cap-table-toolbar"><button class="button button-primary cap-insert-row" type="button">+ Insert Row</button>${rlsStatus}<button class="button button-quiet" type="button" data-table-refresh="${modelId}">Refresh</button><button class="button button-quiet" type="button" data-copy-sdk="${escapeCapabilityHtml(snippet)}">Copy SDK snippet</button></div><div class="field-error" data-table-error="${modelId}" role="alert"></div><div data-table-rows="${modelId}">${table}</div><form class="cap-row-form" data-form="table-row" data-model-id="${modelId}" data-app-id="${escapeCapabilityHtml(app.id)}" data-column-types="${escapeCapabilityHtml(JSON.stringify(columns.map(column => ({ name: column.column_name || column.name, type: column.data_type || column.type || "text" }))))}"><strong data-row-form-title>Add row</strong><input type="hidden" name="row_id">${columns.map(column => typedRowField(column)).join("")}<div class="cap-form-actions"><button class="button button-primary" type="submit">Save row</button><button class="button button-quiet" type="button" data-row-cancel="${modelId}" hidden>Cancel edit</button></div></form></details>`;
+}
+
+function sqlEditorMarkup(app, models) {
+  const firstModel = models[0];
+  if (!firstModel) return `<section class="cap-section"><h2>SQL Editor</h2><p class="cap-muted">Create a registered data model before running app-scoped SQL.</p></section>`;
+  const table = `public.${firstModel.physical_table_name}`;
+  const firstField = modelColumns(firstModel)[0]?.column_name || "id";
+  const updateField = modelColumns(firstModel)[0]?.column_name || "id";
+  const query = `SELECT * FROM ${table} LIMIT 100`;
+  const templates = [
+    ["SELECT", query],
+    ["INSERT", `INSERT INTO ${table} (${firstField}) VALUES ('value') RETURNING *`],
+    ["UPDATE", `UPDATE ${table} SET ${updateField} = 'value' WHERE id = 'row-id' RETURNING *`],
+    ["COUNT", `SELECT COUNT(*) FROM ${table}`]
+  ];
+  return `<section class="cap-section cap-sql-editor" data-sql-editor data-app-id="${escapeCapabilityHtml(app.id)}"><div class="cap-section-head"><div><p class="eyebrow">DATABASE · SQL EDITOR</p><h2>Run app-scoped SQL</h2><p>Queries can access only this app’s registered data tables and run under your database RLS identity.</p></div></div><div class="cap-sql-templates">${templates.map(([label, sql]) => `<button class="button button-quiet" type="button" data-sql-template="${escapeCapabilityHtml(sql)}">${label}</button>`).join("")}</div><form data-form="sql-editor"><label class="field"><span>SQL query</span><textarea class="input cap-sql-input" name="sql" rows="8" spellcheck="false" required>${escapeCapabilityHtml(query)}</textarea><small class="field-help">Ctrl/Cmd + Enter runs the query. Mutations require a WHERE clause and RETURNING.</small></label><div class="field-error" data-form-error role="alert"></div><button class="button button-primary" type="submit">Run SQL</button></form><div class="cap-sql-results" data-sql-results aria-live="polite"></div></section>`;
+}
+
+function realtimeInspectorMarkup(app, models) {
+  const options = models.map(model =>
+    `<option value="${escapeCapabilityHtml(modelName(model))}">${escapeCapabilityHtml(modelName(model))}</option>`
+  ).join("");
+  return `<section class="cap-section" data-realtime-inspector><div class="cap-section-head"><div><h2>Realtime Inspector</h2><p>Watch row changes for this app’s registered tables. Events are limited to this app.</p></div></div><div class="cap-realtime-controls"><label class="field"><span>Table filter</span><select class="input" data-realtime-filter><option value="">All tables</option>${options}</select></label><button class="button button-primary" type="button" data-realtime-toggle ${models.length ? "" : "disabled"}>Connect</button><span class="cap-status" data-realtime-status>Disconnected</span></div><ol class="cap-realtime-events" data-realtime-events aria-live="polite"><li class="cap-muted">Connect to watch changes.</li></ol></section>`;
+}
+
 async function loadModels(appId) {
   const models = rows(await api(`/api/models?app_id=${encodeURIComponent(appId)}`), "models");
   return Promise.all(models.map(async model => {
@@ -132,8 +193,9 @@ function empty(titleText, bodyText) {
   return `<div class="empty-state"><strong>${escapeCapabilityHtml(titleText)}</strong>${escapeCapabilityHtml(bodyText)}</div>`;
 }
 
-async function dataMarkup(app, mode) {
+async function dataMarkup(app, mode, standaloneSection = null) {
   const models = await loadModels(app.id);
+  const dataSignInEnabled = app.setup_data?.platform_services?.selected_service_ids?.includes("data_sign_in") === true;
   const suggestions = recommendDataCategories(app, models);
   const draft = app.setup_data?.wizard_drafts?.data || {};
   const draftModel = models.find(model => model.id === draft.model_id) || null;
@@ -169,7 +231,8 @@ async function dataMarkup(app, mode) {
     savedFieldNames.has(column.name),
     addingSavedField
   )).join("");
-  const modelCards = models.length ? `<div class="cap-list">${models.map(model => {
+  const tableEditors = await Promise.all(models.map(model => tableEditorMarkup(app, model)));
+  const modelCards = models.length ? `<div class="cap-list">${models.map((model, modelIndex) => {
     const cols = modelColumns(model);
     const fields = cols.map(column => ({
       name: column.column_name || column.name,
@@ -182,7 +245,7 @@ async function dataMarkup(app, mode) {
     return `<article class="cap-item"><div class="cap-item-head"><div><strong>${modelDisplayName}</strong><small>${cols.length} field${cols.length === 1 ? "" : "s"}</small></div><span class="cap-status ${model.rls_enabled ? "ready" : "unavailable"}">${model.rls_enabled ? "Privacy protection on" : "Privacy protection off"}</span></div><div class="cap-tags">${cols.map(column => {
       const fieldName = column.column_name || column.name;
       return `<span class="cap-tag">${escapeCapabilityHtml(fieldName)} · ${escapeCapabilityHtml(friendlyType(column.data_type || column.type))}${column.is_nullable === false || column.nullable === false ? " · required" : " · optional"}<button class="cap-field-remove" type="button" data-delete-field-model="${modelId}" data-field-name="${escapeCapabilityHtml(fieldName)}" data-model-name="${modelDisplayName}" aria-label="Remove ${escapeCapabilityHtml(fieldName)} from ${modelDisplayName}">Remove</button></span>`;
-    }).join("")}</div><div class="cap-item-actions"><button class="button button-primary" type="button" data-add-model-field="${modelId}" data-model-name="${modelDisplayName}" data-model-fields="${modelFields}">Add Field</button><button class="button button-quiet" type="button" data-edit-model="${modelId}" data-model-name="${modelDisplayName}" data-model-fields="${modelFields}">Edit fields</button><button class="button button-danger" type="button" data-delete-model="${modelId}" data-model-name="${modelDisplayName}">Delete category</button></div><details class="cap-advanced"><summary>View technical details</summary><p><strong>Table:</strong> ${escapeCapabilityHtml(model.physical_table_name || "FELTUS managed table")} · <strong>RLS:</strong> ${model.rls_enabled ? "enabled" : "disabled"}</p><div class="cap-tags"><span class="cap-tag system">id · uuid · primary key</span><span class="cap-tag system">owner_id · uuid</span><span class="cap-tag system">created_at · timestamptz</span>${cols.map(column => `<span class="cap-tag system">${escapeCapabilityHtml(column.column_name || column.name)} · ${escapeCapabilityHtml(column.data_type || column.type || "field")}</span>`).join("")}</div><button class="button button-quiet" type="button" data-rls="${modelId}" data-enabled="${String(!model.rls_enabled)}">${model.rls_enabled ? "Turn off" : "Turn on"} row-level security</button></details></article>`;
+    }).join("")}</div><div class="cap-item-actions"><button class="button button-primary" type="button" data-add-model-field="${modelId}" data-model-name="${modelDisplayName}" data-model-fields="${modelFields}">Add Field</button><button class="button button-quiet" type="button" data-edit-model="${modelId}" data-model-name="${modelDisplayName}" data-model-fields="${modelFields}">Edit fields</button><button class="button button-danger" type="button" data-delete-model="${modelId}" data-model-name="${modelDisplayName}">Delete category</button></div><details class="cap-advanced"><summary>View technical details</summary><p><strong>Table:</strong> ${escapeCapabilityHtml(model.physical_table_name || "FELTUS managed table")} · <strong>RLS:</strong> ${model.rls_enabled ? "enabled" : "disabled"}</p><div class="cap-tags"><span class="cap-tag system">id · uuid · primary key</span><span class="cap-tag system">owner_id · uuid</span><span class="cap-tag system">created_at · timestamptz</span>${cols.map(column => `<span class="cap-tag system">${escapeCapabilityHtml(column.column_name || column.name)} · ${escapeCapabilityHtml(column.data_type || column.type || "field")}</span>`).join("")}</div><button class="button button-quiet" type="button" data-rls="${modelId}" data-enabled="${String(!model.rls_enabled)}">${model.rls_enabled ? "Turn off" : "Turn on"} row-level security</button></details>${tableEditors[modelIndex]}</article>`;
   }).join("")}</div>` : empty("No models yet", "Create a model below. FELTUS adds id, owner_id, and created_at to every managed table.");
   const suggestionCards = suggestions.length ? `<div class="cap-list">${suggestions.map(item => `<article class="cap-item"><div class="cap-item-head"><div><strong>${escapeCapabilityHtml(item.label)}</strong><small>Suggested from your app description · review before adding</small></div><span class="cap-status pending">Suggested</span></div><div class="cap-tags">${item.fields.map(([name, type]) => `<span class="cap-tag">${escapeCapabilityHtml(name)} · ${escapeCapabilityHtml(friendlyType(type))}</span>`).join("")}</div><button class="button button-quiet" type="button" data-suggest-category="${item.key}">Review suggestion</button></article>`).join("")}</div>` : empty("No new categories suggested", app.description || app.setup_data?.intent_details ? "Your description did not match a built-in suggestion. You can add a category manually." : "Add a description in Basics so FELTUS can suggest information categories.");
   const defaultFieldsJson = escapeCapabilityHtml(JSON.stringify(defaultCategoryFields));
@@ -196,7 +259,64 @@ async function dataMarkup(app, mode) {
       ? "Save this field to the existing managed table. It is optional by default so existing records remain valid."
       : "Field names and types stay fixed after saving. Save Changes updates optionality."
     : 'Choose <strong>Add Category</strong> below to save it to this app. “Save Draft” only saves your setup for later.';
-  return `${title(mode, "data", "data", app.app_name)}<div class="cap-toolbar"><button class="button button-quiet" type="button" data-view-blueprint="data">&lt;/&gt; View Blueprint</button></div><section class="cap-section"><div class="cap-section-head"><div><h2>Suggested information categories</h2><p>These are starting ideas inferred from your description. Review and edit each one before it is saved.</p></div></div>${suggestionCards}</section><section class="cap-section"><div class="cap-section-head"><div><h2>Information categories</h2><p>${models.length} saved categor${models.length === 1 ? "y" : "ies"} · Each category stores information your app needs.</p></div><button class="button button-quiet" type="button" data-refresh>Refresh</button></div>${modelCards}</section><details class="cap-advanced" data-manual-data data-category-summary="Add a category" ${draftModel ? "open" : ""}><summary>${escapeCapabilityHtml(editorTitle)}</summary><p class="cap-muted">${editorHelp}</p><form data-form="model" data-model-id="${escapeCapabilityHtml(draftModel?.id || "")}" data-adding-field="${addingSavedField}" data-default-fields="${defaultFieldsJson}" data-default-name="${escapeCapabilityHtml(categoryDraft.table_name || "")}" data-default-rls="${categoryDraft.enable_rls !== false}" class="cap-form"><label class="field"><span>Category name</span><input class="input" name="table_name" required maxlength="40" pattern="[a-z][a-z0-9_]{0,39}" placeholder="customers" value="${escapeCapabilityHtml(editorName)}" ${draftModel ? "readonly" : ""}><small class="field-help">Use a simple name such as customers, orders, or products.</small></label><div class="field"><strong>Fields to keep</strong><div data-column-list>${draftColumns}</div><button class="button button-quiet" type="button" data-add-column>＋ Add Field</button></div><details class="cap-advanced" data-model-privacy ${draftModel ? "hidden" : ""}><summary>Advanced privacy setting</summary><label class="cap-check cap-check-strong"><input name="enable_rls" type="checkbox" ${categoryDraft.enable_rls === false ? "" : "checked"}> Protect each user’s rows</label></details><div class="field-error" data-form-error role="alert" aria-live="polite"></div><div class="cap-form-actions"><button class="button button-primary" type="submit">${saveLabel}</button><button class="button button-quiet" type="button" data-cancel-model-edit ${draftModel ? "" : "hidden"}>Cancel</button></div></form></details><p class="cap-note">Use <strong>Add Field</strong> on a saved category to create a field now. New fields are optional by default so existing records remain valid.</p>`;
+  const tableSection = `<div data-backend-panel="tables"><section class="cap-section"><div class="cap-section-head"><div><h2>Suggested information categories</h2><p>These are starting ideas inferred from your description. Review and edit each one before it is saved.</p></div></div>${suggestionCards}</section><section class="cap-section"><div class="cap-section-head"><div><h2>Table Editor &amp; Schema</h2><p>${models.length} saved categor${models.length === 1 ? "y" : "ies"} · Browse and edit live rows, fields, and privacy settings.</p></div><button class="button button-quiet" type="button" data-refresh>Refresh</button></div>${modelCards}</section><details class="cap-advanced" data-manual-data data-category-summary="Add a category" ${draftModel ? "open" : ""}><summary>${escapeCapabilityHtml(editorTitle)}</summary><p class="cap-muted">${editorHelp}</p><form data-form="model" data-model-id="${escapeCapabilityHtml(draftModel?.id || "")}" data-adding-field="${addingSavedField}" data-default-fields="${defaultFieldsJson}" data-default-name="${escapeCapabilityHtml(categoryDraft.table_name || "")}" data-default-rls="${categoryDraft.enable_rls !== false}" class="cap-form"><label class="field"><span>Category name</span><input class="input" name="table_name" required maxlength="40" pattern="[a-z][a-z0-9_]{0,39}" placeholder="customers" value="${escapeCapabilityHtml(editorName)}" ${draftModel ? "readonly" : ""}><small class="field-help">Use a simple name such as customers, orders, or products.</small></label><div class="field"><strong>Fields to keep</strong><div data-column-list>${draftColumns}</div><button class="button button-quiet" type="button" data-add-column>＋ Add Field</button></div><details class="cap-advanced" data-model-privacy ${draftModel ? "hidden" : ""}><summary>Advanced privacy setting</summary><label class="cap-check cap-check-strong"><input name="enable_rls" type="checkbox" ${categoryDraft.enable_rls === false ? "" : "checked"}> Protect each user’s rows</label></details><div class="field-error" data-form-error role="alert" aria-live="polite"></div><div class="cap-form-actions"><button class="button button-primary" type="submit">${saveLabel}</button><button class="button button-quiet" type="button" data-cancel-model-edit ${draftModel ? "" : "hidden"}>Cancel</button></div></form></details><p class="cap-note">Use <strong>Add Field</strong> on a saved category to create a field now. New fields are optional by default so existing records remain valid.</p></div>`;
+  const panelTitle = title(mode, "data", "data", app.app_name);
+  const toolbar = `<div class="cap-toolbar"><button class="button button-quiet" type="button" data-view-blueprint="data">&lt;/&gt; View Blueprint</button></div>`;
+  if (standaloneSection === "tables") return `${panelTitle}${toolbar}${tableSection}`;
+  if (standaloneSection === "sql") return `${panelTitle}${sqlEditorMarkup(app, models)}`;
+  if (standaloneSection === "realtime") return `${panelTitle}${realtimeInspectorMarkup(app, models)}`;
+  const backendPanels = await renderAppBackendPanels(app, dataSignInEnabled, models);
+  if (standaloneSection && backendPanels[standaloneSection]) {
+    return `${panelTitle}${backendPanels[standaloneSection]}`;
+  }
+  return `${panelTitle}${toolbar}${Object.values(backendPanels).join("")}${tableSection}${sqlEditorMarkup(app, models)}`;
+}
+
+async function renderAppBackendPanels(app, enabled, models) {
+  const authEndpoint = `/api/apps/${encodeURIComponent(app.id)}/auth`;
+  const sdkEndpoint = `/api/apps/${encodeURIComponent(app.id)}/sdk.js`;
+  const appModels = models || await loadModels(app.id);
+  const modelOptions = appModels.map(model =>
+    `<option value="${escapeCapabilityHtml(model.id)}">${escapeCapabilityHtml(modelName(model))}</option>`
+  ).join("");
+  let webhooks = [];
+  let functions = [];
+  let automationError = "";
+  try {
+    webhooks = rows(await api(`/api/apps/${encodeURIComponent(app.id)}/webhooks`), "backend_webhooks");
+    functions = rows(await api(`/api/apps/${encodeURIComponent(app.id)}/functions`), "backend_functions");
+  } catch (error) {
+    automationError = error.message;
+  }
+  const webhookRows = webhooks.length
+    ? `<div class="cap-list">${webhooks.map(webhook => `<article class="cap-item"><div class="cap-item-head"><div><strong>${escapeCapabilityHtml(webhook.model_name || webhook.model_id)} · ${escapeCapabilityHtml(webhook.events.join(", "))}</strong><small>${escapeCapabilityHtml(webhook.url)} · secret ${escapeCapabilityHtml(webhook.secret_name)}</small></div><div><button class="button button-quiet" type="button" data-webhook-test="${escapeCapabilityHtml(webhook.id)}">Test</button> <button class="button button-danger" type="button" data-webhook-delete="${escapeCapabilityHtml(webhook.id)}">Delete</button></div></div></article>`).join("")}</div>`
+    : `<p class="${automationError ? "error-banner" : "cap-muted"}">${escapeCapabilityHtml(automationError || "No database webhooks configured.")}</p>`;
+  const functionRows = functions.length
+    ? `<div class="cap-list">${functions.map(item => `<article class="cap-item"><div class="cap-item-head"><div><strong>${escapeCapabilityHtml(item.name)}</strong><small>${escapeCapabilityHtml(item.operation)} · ${escapeCapabilityHtml(item.model_name || item.model_id)} · columns: ${escapeCapabilityHtml(item.columns.join(", "))}${item.filters.length ? ` · filters: ${escapeCapabilityHtml(item.filters.join(", "))}` : ""}</small></div><button class="button button-danger" type="button" data-function-delete="${escapeCapabilityHtml(item.name)}">Delete</button></div><label class="field"><span>Test input JSON</span><textarea class="input" rows="2" data-function-input="${escapeCapabilityHtml(item.name)}">{}</textarea></label><button class="button button-quiet" type="button" data-function-invoke="${escapeCapabilityHtml(item.name)}">Run function</button><pre class="cap-function-result" data-function-result="${escapeCapabilityHtml(item.name)}"></pre></article>`).join("")}</div>`
+    : `<p class="${automationError ? "error-banner" : "cap-muted"}">${escapeCapabilityHtml(automationError || "No declarative functions configured.")}</p>`;
+  const webhooksPanel = `<section class="cap-section" data-backend-panel="webhooks"><div class="cap-section-head"><div><h2>Database Webhooks</h2><p>Deliver signed events to public HTTPS endpoints. HMAC keys are read from Project Secrets and never stored here.</p></div></div><form class="cap-form" data-form="webhook-config"><label class="field"><span>Data model</span><select class="input" name="model_id" required>${modelOptions}</select></label><label class="field"><span>Public HTTPS URL</span><input class="input" name="url" type="url" required placeholder="https://hooks.example.com/feltus"></label><label class="field"><span>Project secret name</span><input class="input" name="secret_name" required pattern="[A-Z][A-Z0-9_]{1,127}" placeholder="WEBHOOK_SIGNING_KEY"></label><fieldset class="cap-form"><legend>Events</legend>${["INSERT", "UPDATE", "DELETE"].map(event => `<label class="cap-check"><input type="checkbox" name="events" value="${event}"> ${event}</label>`).join("")}</fieldset><div class="field-error" data-form-error role="alert"></div><button class="button button-primary" type="submit" ${appModels.length ? "" : "disabled"}>Add webhook</button></form>${webhookRows}</section>`;
+  const functionsPanel = `<section class="cap-section" data-backend-panel="functions"><div class="cap-section-head"><div><h2>Server Functions</h2><p>Functions use restricted declarative database operations, not arbitrary server-side JavaScript.</p></div></div>${enabled ? "" : `<p class="cap-muted">Enable Data &amp; Sign-In before end-users can invoke these functions.</p>`}<form class="cap-form" data-form="function-config"><label class="field"><span>Function name</span><input class="input" name="name" required pattern="[a-z][a-z0-9_-]{0,39}" placeholder="list_orders"></label><label class="field"><span>Data model</span><select class="input" name="model_id" required>${modelOptions}</select></label><label class="field"><span>Operation</span><select class="input" name="operation"><option value="select">Select rows</option><option value="insert">Insert row</option><option value="update">Update rows</option><option value="delete">Delete rows</option></select></label><label class="field"><span>Allowed columns (comma-separated)</span><input class="input" name="columns" required placeholder="status, total"></label><label class="field"><span>Required equality filters (comma-separated)</span><input class="input" name="filters" placeholder="id"></label><small class="field-help">Select, update, and delete require every configured filter in the invocation body. Insert accepts only the listed columns; update changes only listed columns.</small><div class="field-error" data-form-error role="alert"></div><button class="button button-primary" type="submit" ${appModels.length && enabled ? "" : "disabled"}>Add function</button></form>${functionRows}</section>`;
+  const sdkSnippet = `<script type="module">\nimport supabase from "${sdkEndpoint}";\nconst { data, error } = await supabase.from("your_model").select("*");\n</script>`;
+  const apiPanel = `<section class="cap-section" data-backend-panel="api"><div class="cap-section-head"><div><h2>API &amp; SDK</h2><p>Use the zero-dependency module in generated app code.</p></div><button class="button button-quiet" type="button" data-copy-sdk="${escapeCapabilityHtml(sdkSnippet)}">Copy SDK example</button></div><div class="cap-endpoint-list"><p><strong>Auth:</strong> ${escapeCapabilityHtml(authEndpoint)}</p><p><strong>REST:</strong> ${escapeCapabilityHtml(`${authEndpoint}/data/{model}`)}</p><p><strong>Client SDK:</strong> ${escapeCapabilityHtml(sdkEndpoint)}</p></div><pre class="cap-sdk-example">${escapeCapabilityHtml(sdkSnippet)}</pre></section>`;
+  let users = [];
+  let files = [];
+  let userError = "";
+  let storageError = "";
+  if (enabled) {
+    try { users = rows(await api(`/api/apps/${encodeURIComponent(app.id)}/auth/users`), "users"); }
+    catch (error) { userError = error.message; }
+    try { files = rows(await api(`/api/apps/${encodeURIComponent(app.id)}/storage/files`), "files"); }
+    catch (error) { storageError = error.message; }
+  }
+  const userRows = users.length
+    ? `<div class="cap-list">${users.map(user => `<article class="cap-item"><div class="cap-item-head"><div><strong>${escapeCapabilityHtml(user.normalized_identifier || user.user_id)}</strong><small>${escapeCapabilityHtml(user.user_id)} · ${date(user.created_at)}</small></div><span class="cap-status ${user.status === "active" ? "ready" : "unavailable"}">${escapeCapabilityHtml(user.status)}</span></div><button class="button button-quiet" type="button" data-app-user-status="${escapeCapabilityHtml(user.user_id)}" data-status="${user.status === "active" ? "suspended" : "active"}">${user.status === "active" ? "Suspend user" : "Reactivate user"}</button></article>`).join("")}</div>`
+    : `<p class="${userError ? "error-banner" : "cap-muted"}">${escapeCapabilityHtml(userError || "No registered app users yet.")}</p>`;
+  const fileRows = files.length
+    ? `<div class="cap-list">${files.map(file => `<article class="cap-item"><div class="cap-item-head"><div><strong>${escapeCapabilityHtml(file.name)}</strong><small>${escapeCapabilityHtml(file.bucket)} · user ${escapeCapabilityHtml(file.user_id)} · ${moneyBytes(file.size)}</small></div><button class="button button-danger" type="button" data-storage-delete data-bucket="${escapeCapabilityHtml(file.bucket)}" data-user-id="${escapeCapabilityHtml(file.user_id)}" data-file-name="${escapeCapabilityHtml(file.name)}">Delete</button></div></article>`).join("")}</div>`
+    : `<p class="${storageError ? "error-banner" : "cap-muted"}">${escapeCapabilityHtml(storageError || "No end-user uploads yet.")}</p>`;
+  const authPanel = `<section class="cap-section cap-backend-overview" data-backend-panel="auth"><div class="cap-section-head"><div><h2>App Users &amp; Auth</h2><p>${enabled ? "Generated-app identities are separate from FELTUS workspace accounts." : "Data &amp; Sign-In is not enabled for this app."}</p></div><span class="cap-status ${enabled ? "ready" : "unavailable"}">${enabled ? "Data &amp; Sign-In enabled" : "Not enabled"}</span></div>${enabled ? `<div class="cap-endpoint-list"><p><strong>Auth:</strong> ${escapeCapabilityHtml(authEndpoint)}</p><p><strong>REST:</strong> ${escapeCapabilityHtml(`${authEndpoint}/data/{model}`)}</p><p><strong>Client SDK:</strong> ${escapeCapabilityHtml(sdkEndpoint)}</p></div>${userRows}` : `<p class="cap-muted">Enable Data &amp; Sign-In in Backend services to expose app-scoped authentication, REST, and SDK endpoints.</p>`}</section>`;
+  const storagePanel = `<section class="cap-section" data-backend-panel="storage"><div class="cap-section-head"><div><h2>App User Storage</h2><p>Private per-app, per-user buckets. Uploads are available only through the authenticated SDK.</p></div></div>${enabled ? `<p class="cap-muted">SDK: <code>supabase.storage.from("avatars").upload(file.name, file)</code></p>${fileRows}` : `<p class="cap-muted">Enable Data &amp; Sign-In before app users can upload files.</p>`}</section>`;
+  return { auth: authPanel, storage: storagePanel, api: apiPanel, webhooks: webhooksPanel, functions: functionsPanel };
 }
 
 function relationshipDiagram(models, relationships) {
@@ -748,6 +868,13 @@ async function capabilityMarkup(app, page, mode, options = {}) {
       const sourceConnected = state?.state?.desired_state?.code?.status === "connected";
       return `${title(mode, "code", "code", app.app_name)}<section class="cap-section"><div class="cap-readiness"><span class="cap-readiness-mark ${initialized ? "ready" : "pending"}">${initialized ? "✓" : "·"}</span><div><strong>${initialized ? "Your app workspace is ready" : "Your workspace is available"}</strong><p>${initialized ? "FELTUS CODE is ready for you to open and work in." : "The code workspace has not been initialized for this app yet."}</p></div></div>${workspace.error ? `<p class="cap-note">Workspace status could not be checked: ${escapeCapabilityHtml(workspace.error)}</p>` : ""}<div class="cap-item-actions"><a class="button button-primary" href="/apps/${encodeURIComponent(app.id)}/code" data-nav>Open Code Workspace</a><a class="button button-quiet" href="/apps/${encodeURIComponent(app.id)}/source" data-nav>${sourceConnected ? "Manage Repository" : "Connect Repository"}</a></div></section><details class="cap-advanced"><summary>Technical details</summary><p>Workspace: ${initialized ? "initialized" : "not initialized"}<br>Remote repository: ${sourceConnected ? "connected" : "not connected"}<br>Build runner: ${state?.features?.build_runner ? "available" : "not configured"}</p></details>`;
     }
+    const workspace = await api(`/api/code/workspace?app_id=${encodeURIComponent(app.id)}`);
+    if (workspace.initialized !== true) {
+      if (workspace.initialized !== false) {
+        throw new Error("FELTUS CODE workspace status was incomplete. Refresh and try again.");
+      }
+      return `<p class="eyebrow">FELTUS CODE · Setup</p><h1 class="page-title">Set up this app’s coding workspace</h1><p class="page-lede">FELTUS CODE needs a private project workspace before its AI coding, review, and validation tools can open.</p><section class="cap-section"><div class="cap-readiness"><span class="cap-readiness-mark pending">·</span><div><strong>Workspace not initialized</strong><p>Initialize a private Git workspace for ${escapeCapabilityHtml(app.app_name)}. You can connect app files from GitHub afterward.</p></div></div><div class="field-error" data-code-workspace-error role="alert" aria-live="polite"></div><div class="cap-item-actions"><button class="button button-primary" type="button" data-initialize-code-workspace>Set up private workspace</button><a class="button button-quiet" href="/apps/${encodeURIComponent(app.id)}/source" data-nav>Connect app files</a></div><p class="cap-note">Workspace creation is restricted to users with code-edit permission.</p></section>`;
+    }
     const pane = ["preview", "design", "data", "launch"].includes(options.pane)
       ? `&amp;pane=${options.pane}`
       : "";
@@ -762,6 +889,10 @@ export async function renderCapabilityPanel(app, page, mode = "workspace", optio
   } catch (error) {
     return `${title(mode, page, page, app.app_name)}<div class="error-banner" role="alert">${escapeCapabilityHtml(error.message)} <button class="button button-quiet" type="button" data-refresh>Try again</button></div>`;
   }
+}
+
+export async function renderStandaloneBackendPanel(app, section) {
+  return dataMarkup(app, "workspace", section);
 }
 
 export function collectCapabilityDraft(root, app, step) {
@@ -1205,6 +1336,76 @@ async function confirmSchemaRemoval(root, trigger, {
 
 async function bindCapabilityActions(root, app, mode, onRefresh) {
   root.addEventListener("click", async event => {
+    const insertRow = event.target.closest(".cap-insert-row");
+    if (insertRow) {
+      const form = insertRow.closest(".cap-table-editor")?.querySelector('[data-form="table-row"]');
+      form?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      form?.querySelector('input:not([type="hidden"]), textarea, select')?.focus();
+      return;
+    }
+    const realtimeToggle = event.target.closest("[data-realtime-toggle]");
+    if (realtimeToggle) {
+      const status = $("[data-realtime-status]", root);
+      const eventList = $("[data-realtime-events]", root);
+      const setRealtimeStatus = label => {
+        if (!status) return;
+        status.textContent = label;
+        status.classList.toggle("ready", label === "Connected");
+        status.classList.toggle("unavailable", ["Disconnected", "Reconnecting"].includes(label));
+      };
+      const existing = capabilityRealtimeSources.get(root);
+      if (existing) {
+        existing.close();
+        capabilityRealtimeSources.delete(root);
+        realtimeToggle.textContent = "Connect";
+        setRealtimeStatus("Disconnected");
+        return;
+      }
+      realtimeToggle.disabled = true;
+      try {
+        const source = new EventSource(`/api/apps/${encodeURIComponent(app.id)}/realtime`);
+        capabilityRealtimeSources.set(root, source);
+        realtimeToggle.textContent = "Disconnect";
+        setRealtimeStatus("Connecting");
+        source.onopen = () => {
+          if (root.isConnected) setRealtimeStatus("Connected");
+        };
+        source.onmessage = message => {
+          if (!root.isConnected) {
+            source.close();
+            capabilityRealtimeSources.delete(root);
+            return;
+          }
+          let change;
+          try { change = JSON.parse(message.data); }
+          catch { return; }
+          const filter = $("[data-realtime-filter]", root)?.value;
+          if (filter && filter !== change.table) return;
+          if (!eventList) return;
+          if (eventList.children.length === 1 && eventList.firstElementChild?.classList.contains("cap-muted")) {
+            eventList.replaceChildren();
+          }
+          const item = document.createElement("li");
+          const heading = document.createElement("strong");
+          heading.textContent = `${change.event || "CHANGE"} · ${change.table || "table"}`;
+          const detail = document.createElement("pre");
+          detail.textContent = JSON.stringify({ commit_timestamp: change.commit_timestamp, new: change.new, old: change.old }, null, 2);
+          item.append(heading, detail);
+          eventList.prepend(item);
+          while (eventList.children.length > 50) eventList.lastElementChild.remove();
+        };
+        source.onerror = () => {
+          if (root.isConnected) setRealtimeStatus("Reconnecting");
+        };
+      } catch (error) {
+        setRealtimeStatus(error.message || "Connection failed");
+        realtimeToggle.textContent = "Connect";
+        capabilityRealtimeSources.delete(root);
+      } finally {
+        if (realtimeToggle.isConnected) realtimeToggle.disabled = false;
+      }
+      return;
+    }
     const createBackup = event.target.closest("[data-create-backup]");
     if (createBackup) {
       const feedback = $("[data-backup-feedback]", root);
@@ -1586,6 +1787,169 @@ if (selectGithubRepository) {
     }
     const refreshButton = event.target.closest("[data-refresh]");
     if (refreshButton) { refreshButton.disabled = true; await onRefresh(); return; }
+    const sqlTemplate = event.target.closest("[data-sql-template]");
+    if (sqlTemplate) {
+      const editor = $("[data-form='sql-editor'] [name='sql']", root);
+      if (editor) {
+        editor.value = sqlTemplate.dataset.sqlTemplate;
+        editor.focus();
+      }
+      return;
+    }
+    const webhookTest = event.target.closest("[data-webhook-test]");
+    if (webhookTest) {
+      webhookTest.disabled = true;
+      try {
+        await api(`/api/apps/${encodeURIComponent(app.id)}/webhooks/${encodeURIComponent(webhookTest.dataset.webhookTest)}/test`, {
+          method: "POST",
+          body: JSON.stringify({})
+        });
+        webhookTest.textContent = "Delivered";
+      } catch (error) {
+        webhookTest.disabled = false;
+        alert(error.message);
+      }
+      return;
+    }
+    const webhookDelete = event.target.closest("[data-webhook-delete]");
+    if (webhookDelete) {
+      if (!window.confirm("Delete this database webhook?")) return;
+      webhookDelete.disabled = true;
+      try {
+        await api(`/api/apps/${encodeURIComponent(app.id)}/webhooks`, {
+          method: "DELETE",
+          body: JSON.stringify({ id: webhookDelete.dataset.webhookDelete })
+        });
+        await onRefresh();
+      } catch (error) {
+        webhookDelete.disabled = false;
+        alert(error.message);
+      }
+      return;
+    }
+    const functionDelete = event.target.closest("[data-function-delete]");
+    if (functionDelete) {
+      if (!window.confirm(`Delete the ${functionDelete.dataset.functionDelete} function?`)) return;
+      functionDelete.disabled = true;
+      try {
+        await api(`/api/apps/${encodeURIComponent(app.id)}/functions`, {
+          method: "DELETE",
+          body: JSON.stringify({ name: functionDelete.dataset.functionDelete })
+        });
+        await onRefresh();
+      } catch (error) {
+        functionDelete.disabled = false;
+        alert(error.message);
+      }
+      return;
+    }
+    const functionInvoke = event.target.closest("[data-function-invoke]");
+    if (functionInvoke) {
+      const name = functionInvoke.dataset.functionInvoke;
+      const output = $(`[data-function-result="${CSS.escape(name)}"]`, root);
+      const input = $(`[data-function-input="${CSS.escape(name)}"]`, root);
+      functionInvoke.disabled = true;
+      if (output) output.textContent = "Running…";
+      try {
+        const body = JSON.parse(input?.value || "{}");
+        const result = await api(`/api/apps/${encodeURIComponent(app.id)}/functions/${encodeURIComponent(name)}/invoke`, {
+          method: "POST",
+          body: JSON.stringify(body)
+        });
+        if (output) output.textContent = JSON.stringify(result.data, null, 2);
+      } catch (error) {
+        if (output) output.textContent = error.message;
+      } finally {
+        functionInvoke.disabled = false;
+      }
+      return;
+    }
+    const copySdk = event.target.closest("[data-copy-sdk]");
+    if (copySdk) {
+      try {
+        await navigator.clipboard.writeText(copySdk.dataset.copySdk);
+        const label = copySdk.textContent;
+        copySdk.textContent = "Copied";
+        setTimeout(() => { if (copySdk.isConnected) copySdk.textContent = label; }, 1600);
+      } catch {
+        const section = copySdk.closest(".cap-section");
+        const errorNode = section?.querySelector(".field-error") || section?.querySelector(".cap-muted");
+        if (errorNode) errorNode.textContent = "Clipboard access is unavailable in this browser.";
+      }
+      return;
+    }
+    const rowEdit = event.target.closest("[data-row-edit]");
+    if (rowEdit) {
+      const modelId = rowEdit.dataset.rowEdit;
+      const form = $(`[data-form="table-row"][data-model-id="${CSS.escape(modelId)}"]`, root);
+      if (!form) return;
+      const row = JSON.parse(rowEdit.dataset.row || "{}");
+      form.elements.row_id.value = row.id || "";
+      for (const field of form.querySelectorAll("input[name], textarea[name]")) {
+        if (field.name === "row_id") continue;
+        if (field.type === "checkbox") field.checked = row[field.name] === true;
+        else field.value = row[field.name] && typeof row[field.name] === "object" ? JSON.stringify(row[field.name]) : row[field.name] ?? "";
+      }
+      $("[data-row-form-title]", form).textContent = "Edit row";
+      $(`[data-row-cancel="${CSS.escape(modelId)}"]`, form).hidden = false;
+      form.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      return;
+    }
+    const cancelRowEdit = event.target.closest("[data-row-cancel]");
+    if (cancelRowEdit) {
+      const form = $(`[data-form="table-row"][data-model-id="${CSS.escape(cancelRowEdit.dataset.rowCancel)}"]`, root);
+      form?.reset();
+      if (form) {
+        $("[data-row-form-title]", form).textContent = "Add row";
+        cancelRowEdit.hidden = true;
+      }
+      return;
+    }
+    const deleteRow = event.target.closest("[data-row-delete]");
+    if (deleteRow) {
+      if (!window.confirm("Delete this row from the app table? This cannot be undone.")) return;
+      deleteRow.disabled = true;
+      try {
+        await api(`/api/models/${encodeURIComponent(deleteRow.dataset.rowDelete)}/rows?app_id=${encodeURIComponent(app.id)}&id=eq.${encodeURIComponent(deleteRow.dataset.rowId)}`, {
+          method: "DELETE",
+          body: JSON.stringify({ app_id: app.id })
+        });
+        await onRefresh();
+      } catch (error) {
+        deleteRow.disabled = false;
+        alert(error.message);
+      }
+      return;
+    }
+    const refreshTable = event.target.closest("[data-table-refresh]");
+    if (refreshTable) { refreshTable.disabled = true; await onRefresh(); return; }
+    const userStatus = event.target.closest("[data-app-user-status]");
+    if (userStatus) {
+      userStatus.disabled = true;
+      try {
+        await api(`/api/apps/${encodeURIComponent(app.id)}/auth/users`, {
+          method: "PATCH",
+          body: JSON.stringify({ user_id: userStatus.dataset.appUserStatus, status: userStatus.dataset.status })
+        });
+        await onRefresh();
+      } catch (error) { userStatus.disabled = false; alert(error.message); }
+      return;
+    }
+    const deleteStorageFile = event.target.closest("[data-storage-delete]");
+    if (deleteStorageFile) {
+      if (!window.confirm(`Delete ${deleteStorageFile.dataset.fileName} from app storage?`)) return;
+      deleteStorageFile.disabled = true;
+      const query = new URLSearchParams({
+        bucket: deleteStorageFile.dataset.bucket,
+        user_id: deleteStorageFile.dataset.userId,
+        file_name: deleteStorageFile.dataset.fileName
+      });
+      try {
+        await api(`/api/apps/${encodeURIComponent(app.id)}/storage/files?${query}`, { method: "DELETE" });
+        await onRefresh();
+      } catch (error) { deleteStorageFile.disabled = false; alert(error.message); }
+      return;
+    }
     const rlsButton = event.target.closest("[data-rls]");
     if (rlsButton) {
       rlsButton.disabled = true;
@@ -1636,6 +2000,13 @@ if (selectGithubRepository) {
     if (event.target.matches('[data-form="relationship"] [name="source_model_id"]')) updateSourceColumns(root, event.target.value, false);
     if (event.target.matches("[data-log-search], [data-log-severity]")) filterLogs(root);
   });
+  root.addEventListener("keydown", event => {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter" &&
+        event.target.matches('[data-form="sql-editor"] [name="sql"]')) {
+      event.preventDefault();
+      event.target.form.requestSubmit();
+    }
+  });
 
   root.addEventListener("submit", async event => {
     const form = event.target.closest("[data-form]");
@@ -1654,6 +2025,65 @@ if (selectGithubRepository) {
     setFormError(form, "");
     try {
       if (kind === "model") await submitModel(form, app, root, onRefresh);
+      if (kind === "table-row") {
+        const row = {};
+        const types = JSON.parse(form.dataset.columnTypes || "[]");
+        for (const column of types) {
+          const field = form.elements.namedItem(column.name);
+          if (field.type === "checkbox") row[column.name] = field.checked;
+          else if (field.value !== "") row[column.name] = column.type === "jsonb" ? JSON.parse(field.value) : ["integer", "bigint", "numeric"].includes(column.type) ? Number(field.value) : field.value;
+        }
+        const rowId = form.elements.row_id.value;
+        const query = new URLSearchParams({ app_id: app.id });
+        if (rowId) query.set("id", `eq.${rowId}`);
+        await api(`/api/models/${encodeURIComponent(form.dataset.modelId)}/rows?${query}`, {
+          method: rowId ? "PATCH" : "POST",
+          body: JSON.stringify({ app_id: app.id, ...row })
+        });
+        await onRefresh();
+      }
+      if (kind === "sql-editor") {
+        const results = $("[data-sql-results]", form.closest("[data-sql-editor]"));
+        if (results) results.textContent = "Running query…";
+        const result = await api(`/api/apps/${encodeURIComponent(app.id)}/sql`, {
+          method: "POST",
+          body: JSON.stringify({ sql: form.elements.sql.value })
+        });
+        const columns = Array.isArray(result.columns) ? result.columns : [];
+        const resultRows = Array.isArray(result.rows) ? result.rows : [];
+        const table = columns.length && resultRows.length
+          ? `<div class="cap-table-scroll"><table class="cap-table"><thead><tr>${columns.map(column => `<th>${escapeCapabilityHtml(column)}</th>`).join("")}</tr></thead><tbody>${resultRows.map(row => `<tr>${columns.map(column => `<td>${escapeCapabilityHtml(typeof row[column] === "object" ? JSON.stringify(row[column]) : row[column] ?? "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
+          : `<p class="cap-muted">${resultRows.length ? "No result columns were returned." : "Query completed with no rows."}</p>`;
+        if (results) results.innerHTML = `<p class="cap-note">${Number(result.rowCount || 0)} row${Number(result.rowCount || 0) === 1 ? "" : "s"} · ${Number(result.durationMs || 0)} ms</p>${table}`;
+      }
+      if (kind === "webhook-config") {
+        const selectedEvents = [...form.querySelectorAll('[name="events"]:checked')].map(input => input.value);
+        if (!selectedEvents.length) throw new Error("Choose at least one database event.");
+        await api(`/api/apps/${encodeURIComponent(app.id)}/webhooks`, {
+          method: "POST",
+          body: JSON.stringify({
+            model_id: form.elements.model_id.value,
+            url: form.elements.url.value.trim(),
+            secret_name: form.elements.secret_name.value.trim(),
+            events: selectedEvents
+          })
+        });
+        await onRefresh();
+      }
+      if (kind === "function-config") {
+        const parseNames = value => [...new Set(value.split(",").map(item => item.trim()).filter(Boolean))];
+        await api(`/api/apps/${encodeURIComponent(app.id)}/functions`, {
+          method: "POST",
+          body: JSON.stringify({
+            name: form.elements.name.value.trim(),
+            model_id: form.elements.model_id.value,
+            operation: form.elements.operation.value,
+            columns: parseNames(form.elements.columns.value),
+            filters: parseNames(form.elements.filters.value)
+          })
+        });
+        await onRefresh();
+      }
       if (kind === "relationship") {
         const source = form.elements.source_model_id.value;
         const target = form.elements.target_model_id.value;
@@ -1703,6 +2133,10 @@ if (selectGithubRepository) {
       if (kind !== "ai-test") delete root.dataset.capabilityDirty;
     } catch (error) {
       setFormError(form, error.message);
+      if (kind === "sql-editor") {
+        const results = $("[data-sql-results]", form.closest("[data-sql-editor]"));
+        if (results) results.innerHTML = `<div class="error-banner" role="alert">${escapeCapabilityHtml(error.message)}</div>`;
+      }
       if (kind === "ai-test") {
         const output = $('[data-ai-result]', form);
         output.hidden = false;

@@ -12,12 +12,14 @@
   <div class="app-shell">
     <header class="studio-header">
       <a class="brand-lockup" href="/apps" target="_top" aria-label="FELTUS Home"><span class="brand-mark">F</span><div><strong>FELTUS</strong><small id="session-title">Your app workspace</small></div></a>
+      <div class="header-context"><span id="branch" class="branch">Reading Git state…</span><span id="status" class="task-status" role="status" aria-live="polite">Starting Build Studio…</span></div>
       <div class="header-actions"><button id="refresh-studio" type="button" title="Refresh project state">Refresh</button></div>
     </header>
 
     <nav id="primary-nav" class="primary-nav" aria-label="Application">
       <a href="/apps" target="_top">Home</a>
       <button class="active" type="button" data-workspace-tab="chat" aria-current="page">Create</button>
+      <button type="button" data-workspace-tab="changes">Diff</button>
       <button type="button" data-workspace-tab="preview">Preview <i id="preview-dot" class="state-dot"></i></button>
       <button type="button" data-workspace-tab="design">Design</button>
       <a id="connections-link" href="/apps" target="_top">Connections</a>
@@ -46,7 +48,7 @@
             <button type="button" data-workspace-tab="changes">Changes <span id="change-count" class="count-badge" hidden>0</span></button>
             <button id="quick-run" type="button">Run check</button>
           </nav>
-          <div class="advanced-context"><span id="branch" class="branch">Reading Git state…</span><span id="role-badge" class="role-badge">Checking access…</span></div>
+          <div class="advanced-context"><span id="role-badge" class="role-badge">Checking access…</span></div>
           <aside class="project-panel panel" aria-label="Project files and tools">
             <div class="panel-title"><div><p class="eyebrow">Project</p><h2>Files</h2></div><button id="refresh-tree" class="icon-button" type="button" title="Refresh files">↻</button></div>
             <div class="project-actions"><button id="new-file" type="button">＋ File</button><button id="new-folder" type="button">＋ Folder</button><button id="go-to-file" type="button">Go to</button></div>
@@ -93,7 +95,6 @@
               <div class="advanced-controls-content">
                 <div class="agent-roster" aria-label="Agent plan state"><span data-agent="app-architect">Architect</span><span data-agent="project-agent">Project</span><span data-agent="code-agent">Code</span><span data-agent="devops-agent">DevOps</span><span id="ai-runtime-status" class="state-dot large" role="status" title="Checking AI"></span></div>
                 <label class="field-label" for="model">Model</label><select id="model"></select>
-                <div class="mode-grid" role="group" aria-label="Assistant mode"><button class="active" type="button" data-ai-mode="Plan">Plan</button><button type="button" data-ai-mode="Build">Build</button><button type="button" data-ai-mode="Edit">Edit</button><button type="button" data-ai-mode="Fix">Fix</button><button type="button" data-ai-mode="Explain">Explain</button><button type="button" data-ai-mode="Review">Review</button><button type="button" data-ai-mode="Test">Test</button></div>
                 <button id="run-agent" type="button">Run agent with validation</button>
                 <p class="assistant-note">FELTUS reads only relevant project files, blocks secrets, and shows every proposed change for review before applying it.</p>
                 <div id="context-chips" class="context-chips" aria-label="Technical context included"><span>App context</span><span>Safe changes</span></div>
@@ -103,9 +104,25 @@
             <label class="sr-only" for="prompt">Describe what you want your app to do</label>
             <div class="chat-composer">
               <textarea id="prompt" rows="1" placeholder="Tell FELTUS what you want your app to do…" aria-label="Describe what you want your app to do"></textarea>
-              <button id="send-ai" class="primary send-button" type="button" aria-label="Send message">Create my app <span aria-hidden="true">↑</span></button>
+              <button id="send-ai" class="primary send-button" type="button" aria-label="Run FELTUS CODE agent">Run agent <span aria-hidden="true">↑</span></button>
             </div>
-            <div class="chat-composer-footer"><button id="cancel-ai" class="danger" type="button" hidden>Stop</button></div>
+            <div class="mode-grid composer-modes" role="group" aria-label="Assistant mode"><button type="button" data-ai-mode="Plan">Plan</button><button class="active" type="button" data-ai-mode="Build">Build</button><button type="button" data-ai-mode="Edit">Edit</button><button type="button" data-ai-mode="Fix">Fix</button><button type="button" data-ai-mode="Explain">Explain</button><button type="button" data-ai-mode="Review">Review</button><button type="button" data-ai-mode="Test">Test</button></div>
+            <div class="chat-composer-footer">
+              <details id="context-reference-picker" class="context-reference-picker">
+                <summary>+ Add context</summary>
+                <div class="context-reference-form">
+                  <select id="context-reference-type" aria-label="Context type">
+                    <option value="file">@file</option>
+                    <option value="folder">@folder</option>
+                    <option value="codebase">@codebase</option>
+                  </select>
+                  <input id="context-reference-path" type="text" autocomplete="off" placeholder="Project-relative path" aria-label="Project-relative context path" />
+                  <button id="add-context-reference" type="button">Add</button>
+                </div>
+                <div id="context-reference-list" class="context-reference-list" aria-live="polite"></div>
+              </details>
+              <button id="cancel-ai" class="danger" type="button" hidden>Stop</button>
+            </div>
           </aside>
         </section>
 
@@ -250,7 +267,7 @@
 
     </main>
 
-    <footer><span id="status" role="status" aria-live="polite">Starting Build Studio…</span><span id="activity-owner">Checking who is signed in…</span></footer>
+    <footer><span id="activity-owner">Checking who is signed in…</span></footer>
   </div>
   <script type="module" src="/code-assets/feltus-code.js"></script>
 </body>

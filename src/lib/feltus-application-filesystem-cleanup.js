@@ -54,13 +54,15 @@ export function removeApplicationDirectory(root, appId) {
   return { removed: true, missing: false };
 }
 
-export function removeApplicationLocalFiles({ appId, documentStorageRoot, codeWorkspaceRoot, backupStorageRoot = null }) {
+export function removeApplicationLocalFiles({ appId, documentStorageRoot, codeWorkspaceRoot, backupStorageRoot = null, appUserStorageRoot = null }) {
   const documents = removeApplicationDirectory(documentStorageRoot, appId);
   const codeWorkspace = removeApplicationDirectory(codeWorkspaceRoot, appId);
   const backups = backupStorageRoot ? removeApplicationDirectory(backupStorageRoot, appId) : null;
+  const appUserStorage = appUserStorageRoot ? removeApplicationDirectory(appUserStorageRoot, appId) : null;
   return {
     documents,
     code_workspace: codeWorkspace,
-    ...(backupStorageRoot ? { backups } : {})
+    ...(backupStorageRoot ? { backups } : {}),
+    ...(appUserStorageRoot ? { app_user_storage: appUserStorage } : {})
   };
 }

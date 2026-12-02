@@ -25,6 +25,7 @@ import {
   serializeApplicationBlueprint
 } from "./feltus-application-state.js";
 import { deserializeDesignStateFromSetupData } from "./feltus-design-state-storage.js";
+import { executeDeclarativeAppFunction } from "./feltus-generated-app-auth.js";
 import {
   createDay2ReconciliationManifest,
   evaluateDay2Reconciliation,
@@ -36,6 +37,28 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const ENVIRONMENTS = ["development", "preview", "staging", "production"];
 const MAX_EVENT_LIMIT = 100;
 const BUILD_WORKER_MAX_AGE_MS = 90_000;
+
+export async function dispatchDatabaseWebhook({ webhook, change, secret, postEndpoint }) {
+  if (!webhook || typeof webhook.url !== "string" ||
+      typeof secret !== "string" || !secret.length ||
+      typeof postEndpoint !== "function" ||
+      !change || !UUID.test(String(change.app_id || "")) ||
+      !["INSERT", "UPDATE", "DELETE"].includes(change.event)) {
+    throw Object.assign(new TypeError("Webhook dispatch configuration is invalid."), { code: "WEBHOOK_CONFIGURATION_INVALID" });
+  }
+  const body = JSON.stringify({
+    application_id: change.app_id,
+    model_id: webhook.model_id,
+    table: change.table,
+    event: change.event,
+    commit_timestamp: change.commit_timestamp || new Date().toISOString(),
+    ...(change.test === true ? { test: true } : {}),
+    new: change.new || null,
+    old: change.old || null
+  });
+  const signature = `sha256=${crypto.createHmac("sha256", secret).update(body, "utf8").digest("hex")}`;
+  return postEndpoint(webhook.url, body, signature);
+}
 
 const domainSyncQueue = new Map();
 
@@ -727,7 +750,7 @@ export function resolveApplicationLineage({
   };
 }
 
-export function createApplicationStateHandler({ tableRequest, serviceRequest, readBody, getUser, authorizeApp = null, validateReconciliation = null, recordReconciliation = null, findReconciliationRun = null, reconciliationContext = null, releaseReadiness = null, loadSourceEvidence = null, loadCodeWorkspaceSource = null, loadProjectContextMap = null, verifyRemoteSource = null, prepareGeneratedAppAuth = null, generatedAppAuthReady = null, observeEndpoint = observePublicHttpEndpoint, validateDomain = validatePublicFqdn }) {
+export function createApplicationStateHandler({ tableRequest, serviceRequest, readBody, getUser, authorizeApp = null, validateReconciliation = null, recordReconciliation = null, findReconciliationRun = null, reconciliationContext = null, releaseReadiness = null, loadSourceEvidence = null, loadCodeWorkspaceSource = null, loadProjectContextMap = null, verifyRemoteSource = null, prepareGeneratedAppAuth = null, generatedAppAuthReady = null, observeEndpoint = observePublicHttpEndpoint, validateDomain = validatePublicFqdn, dispatchWebhook = null }) {
   if (typeof tableRequest !== "function" || typeof serviceRequest !== "function" || typeof readBody !== "function" || typeof getUser !== "function") {
     throw new TypeError("Application state API requires tableRequest, serviceRequest, readBody, and getUser.");
   }
@@ -835,6 +858,30 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
     if (!Array.isArray(saved.data) || !saved.data.length) {
       throw fail(409, "Application setup changed concurrently. Refresh the service settings before saving.", "APPLICATION_SERVICES_STALE");
     }
+  }
+
+  async function loadRegisteredModel(appId, modelId) {
+    const modelResult = await query("feltus_models", tableRequest, {
+      select: "id,app_id,logical_name,physical_table_name,rls_enabled",
+      id: `eq.${modelId}`,
+      app_id: `eq.${appId}`,
+      limit: "1"
+    });
+    if (modelResult.status < 200 || modelResult.status >= 300) {
+      throw fail(502, "The registered data model could not be loaded.", "APP_FUNCTION_MODEL_UNAVAILABLE");
+    }
+    const model = Array.isArray(modelResult.data) ? modelResult.data[0] || null : null;
+    if (!model) return null;
+    const columnsResult = await query("feltus_model_columns", tableRequest, {
+      select: "column_name",
+      model_id: `eq.${model.id}`,
+      order: "ordinal_position.asc",
+      limit: "500"
+    });
+    if (columnsResult.status < 200 || columnsResult.status >= 300 || !Array.isArray(columnsResult.data)) {
+      throw fail(502, "The registered data model fields could not be loaded.", "APP_FUNCTION_MODEL_UNAVAILABLE");
+    }
+    return { ...model, columns: columnsResult.data };
   }
 
   function registrationsForApp(app) {
@@ -1192,6 +1239,200 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
           body.error_code = error.publicCode;
         }
         response(res, status, body);
+      }
+      return true;
+    }
+
+    const backendConfigMatch = /^\/api\/apps\/([0-9a-f-]{36})\/(webhooks|functions)(?:\/([a-z][a-z0-9_-]{0,39})\/(test|invoke))?$/i.exec(url.pathname);
+    if (backendConfigMatch) {
+      const [, appId, resource, actionName, action] = backendConfigMatch;
+      const method = String(req.method || "GET").toUpperCase();
+      const user = getUser();
+      if (!user?.id) {
+        response(res, 401, { error: "Authentication required." });
+        return true;
+      }
+      if (!UUID.test(appId) || typeof authorizeApp !== "function") {
+        response(res, 400, { error: "A valid application is required." });
+        return true;
+      }
+      try {
+        const app = await authorizeApp(appId, "canEditCode");
+        if (!app || app.owner_id !== user.id) {
+          throw fail(403, "Only the application owner can manage backend functions and webhooks.", "BACKEND_OWNER_REQUIRED");
+        }
+        const validPath = resource === "webhooks"
+          ? (!actionName || action === "test")
+          : (!actionName || action === "invoke");
+        if (!validPath) throw fail(404, "Backend configuration route not found.", "BACKEND_ROUTE_NOT_FOUND");
+        const body = method === "GET" ? {} : await readBody(req, 16384);
+        const setup = app.setup_data && typeof app.setup_data === "object" && !Array.isArray(app.setup_data)
+          ? app.setup_data
+          : {};
+        const key = resource === "webhooks" ? "backend_webhooks" : "backend_functions";
+        const items = Array.isArray(setup[key]) ? setup[key] : [];
+        const saveItems = async nextItems => {
+          const nextSetup = { ...setup, [key]: nextItems };
+          if (Buffer.byteLength(JSON.stringify(nextSetup), "utf8") > 24000) {
+            throw fail(400, "Backend configuration is too large.", "BACKEND_CONFIGURATION_TOO_LARGE");
+          }
+          await saveAppSetupData(app, user.id, nextSetup);
+        };
+
+        if (method === "GET" && !actionName) {
+          response(res, 200, { [key]: items });
+          return true;
+        }
+
+        if (method === "POST" && !actionName) {
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            throw fail(400, "Provide valid backend configuration.", "BACKEND_CONFIGURATION_INVALID");
+          }
+          if (resource === "functions" &&
+              !setup.platform_services?.selected_service_ids?.includes("data_sign_in")) {
+            throw fail(409, "Enable Data & Sign-In before adding end-user callable functions.", "APP_FUNCTIONS_REQUIRE_AUTH");
+          }
+          if (resource === "webhooks") {
+            if (items.length >= 25 || !UUID.test(String(body.model_id || ""))) {
+              throw fail(400, "Choose a registered model and keep at most 25 webhooks.", "WEBHOOK_CONFIGURATION_INVALID");
+            }
+            const model = await loadRegisteredModel(app.id, body.model_id);
+            if (!model || model.rls_enabled !== true) {
+              throw fail(400, "Choose a registered model with row-level security enabled.", "WEBHOOK_MODEL_INVALID");
+            }
+            const events = [...new Set(Array.isArray(body.events) ? body.events : [])];
+            if (!events.length || events.some(event => !["INSERT", "UPDATE", "DELETE"].includes(event))) {
+              throw fail(400, "Choose one or more supported database events.", "WEBHOOK_EVENTS_INVALID");
+            }
+            let endpoint;
+            try {
+              endpoint = new URL(String(body.url || ""));
+            } catch {
+              throw fail(400, "Enter a public HTTPS webhook URL.", "WEBHOOK_URL_INVALID");
+            }
+            if (endpoint.protocol !== "https:" || endpoint.port && endpoint.port !== "443" ||
+                endpoint.username || endpoint.password || endpoint.hash || endpoint.hostname.length > 253) {
+              throw fail(400, "Webhooks require a public HTTPS URL on port 443.", "WEBHOOK_URL_INVALID");
+            }
+            try {
+              await validateDomain(endpoint.hostname);
+            } catch {
+              throw fail(400, "Webhook hosts must resolve only to public addresses.", "WEBHOOK_URL_NOT_PUBLIC");
+            }
+            const secretName = String(body.secret_name || "").trim();
+            if (!/^[A-Z][A-Z0-9_]{1,127}$/.test(secretName)) {
+              throw fail(400, "Choose a valid project secret name for webhook signing.", "WEBHOOK_SECRET_NAME_INVALID");
+            }
+            const webhook = {
+              id: crypto.randomUUID(),
+              model_id: model.id,
+              model_name: model.logical_name,
+              events,
+              url: endpoint.toString(),
+              secret_name: secretName,
+              created_at: new Date().toISOString()
+            };
+            const nextItems = [...items, webhook];
+            await saveItems(nextItems);
+            response(res, 201, { webhook, [key]: nextItems });
+            return true;
+          }
+
+          if (items.length >= 50 || !/^[a-z][a-z0-9_-]{0,39}$/.test(String(body.name || "")) ||
+              !UUID.test(String(body.model_id || "")) || !["select", "insert", "update", "delete"].includes(body.operation)) {
+            throw fail(400, "Provide a valid declarative function definition.", "APP_FUNCTION_CONFIGURATION_INVALID");
+          }
+          if (items.some(item => item.name === body.name)) {
+            throw fail(409, "A function with this name already exists.", "APP_FUNCTION_EXISTS");
+          }
+          const model = await loadRegisteredModel(app.id, body.model_id);
+          if (!model || model.rls_enabled !== true) {
+            throw fail(400, "Choose a registered model with row-level security enabled.", "APP_FUNCTION_MODEL_INVALID");
+          }
+          const available = new Set(model.columns
+            .map(column => column.column_name)
+            .filter(column => /^[a-z][a-z0-9_]{0,39}$/.test(column) && !["id", "owner_id", "created_at", "__feltus_app_id"].includes(column)));
+          const filterable = new Set([...available, "id"]);
+          const columns = [...new Set(Array.isArray(body.columns) ? body.columns : [])];
+          const filters = [...new Set(Array.isArray(body.filters) ? body.filters : [])];
+          if (!columns.length || columns.some(column => !available.has(column)) ||
+              ["select", "update", "delete"].includes(body.operation) && (!filters.length || filters.some(column => !filterable.has(column))) ||
+              body.operation === "insert" && filters.length) {
+            throw fail(400, "Function columns and filters must match editable fields in the selected model.", "APP_FUNCTION_FIELDS_INVALID");
+          }
+          const definition = {
+            name: body.name,
+            model_id: model.id,
+            model_name: model.logical_name,
+            operation: body.operation,
+            columns,
+            filters,
+            created_at: new Date().toISOString()
+          };
+          const nextItems = [...items, definition];
+          await saveItems(nextItems);
+          response(res, 201, { function: definition, [key]: nextItems });
+          return true;
+        }
+
+        if (method === "POST" && actionName && action === "test" && resource === "webhooks") {
+          const webhook = items.find(item => item.id === actionName);
+          if (!webhook) throw fail(404, "Webhook not found.", "WEBHOOK_NOT_FOUND");
+          if (typeof dispatchWebhook !== "function") {
+            throw fail(503, "Webhook testing is unavailable.", "WEBHOOK_TEST_UNAVAILABLE");
+          }
+          await dispatchWebhook({
+            app,
+            webhook,
+            change: {
+              app_id: app.id,
+              table: webhook.model_name,
+              event: webhook.events[0],
+              commit_timestamp: new Date().toISOString(),
+              test: true,
+              new: { test: true },
+              old: null
+            }
+          });
+          response(res, 200, { delivered: true });
+          return true;
+        }
+
+        if (method === "POST" && actionName && action === "invoke" && resource === "functions") {
+          const definition = items.find(item => item.name === actionName);
+          if (!definition) throw fail(404, "Application function not found.", "APP_FUNCTION_NOT_FOUND");
+          const model = await loadRegisteredModel(app.id, definition.model_id);
+          if (!model || model.rls_enabled !== true) {
+            throw fail(409, "The function's registered data model is unavailable.", "APP_FUNCTION_MODEL_INVALID");
+          }
+          const data = await executeDeclarativeAppFunction({
+            definition,
+            model,
+            input: body,
+            dataRequest: tableRequest,
+            appId: app.id
+          });
+          response(res, 200, { data });
+          return true;
+        }
+
+        if (method === "DELETE" && !actionName) {
+          const identifier = String(body?.id || body?.name || "");
+          const nextItems = items.filter(item => resource === "webhooks" ? item.id !== identifier : item.name !== identifier);
+          if (nextItems.length === items.length) throw fail(404, "Backend configuration not found.", "BACKEND_CONFIGURATION_NOT_FOUND");
+          await saveItems(nextItems);
+          response(res, 200, { removed: true, [key]: nextItems });
+          return true;
+        }
+
+        response(res, 405, { error: "Method not allowed." }, { Allow: "GET, POST, DELETE" });
+      } catch (error) {
+        const status = Number.isInteger(error?.status) ? error.status : 502;
+        const payload = {
+          error: status < 500 ? error.message : "Backend configuration could not be updated."
+        };
+        if (typeof error?.publicCode === "string" && /^[A-Z0-9_]{1,64}$/.test(error.publicCode)) payload.error_code = error.publicCode;
+        response(res, status, payload);
       }
       return true;
     }
