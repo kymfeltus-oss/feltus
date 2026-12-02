@@ -186,7 +186,7 @@ check("FELTUS Build Studio reviews changes and fails closed without isolated pre
   assert.match(server, /runStudioAgent\(/);
   assert.match(server, /allowedTasks\.includes\(selectedTask\)/);
   assert.match(codeTaskRunner, /runAgainstChangeSet/);
-  assert.match(codeStudioWeb, /function renderChangeSet\(changeSet\)/);
+  assert.match(codeStudioWeb, /function renderChangeSet\(changeSet, \{ readOnly = false \} = \{\}\)/);
   assert.match(codeStudioWeb, /apply-selected/);
   assert.match(codeStudioWeb, /undoChangeSet|change-set\/undo/);
   assert.match(codePreview, /PREVIEW_ISOLATION_UNAVAILABLE/);
