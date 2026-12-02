@@ -1,0 +1,361 @@
+#!/usr/bin/env node
+// FELTUS CODE browser UI check.
+//
+// Opens the local FELTUS CODE workspace (/code) in headless Chromium at desktop and
+// narrow viewports and checks the embedded /api/code/ui iframe for:
+//   - no horizontal overflow, with the composer inside the viewport
+//   - readable foreground/background contrast on "Run agent" and "Preview my app"
+//   - a submitted prompt stays cleared when the agent stream fails, and the thread
+//     shows the exact error with a Retry button (turn.error, HTTP error, network drop)
+//
+// Agent requests are intercepted in the browser, so the check never calls the AI model
+// and never changes workspace files. It only runs against a loopback host.
+//
+// Playwright is not a project dependency. The check uses an existing install, found in
+// this order: the project's node_modules, PLAYWRIGHT_MODULE_PATH, the global npm root,
+// then the local npx cache (newest version whose Chromium build is installed).
+// In CI (CI or GITHUB_ACTIONS set), a missing Playwright/Chromium or server is a SKIP
+// with exit 0. Locally, every precondition and assertion is enforced.
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+
+const BASE_URL = new URL(process.env.FELTUS_CODE_UI_URL || "http://127.0.0.1:8080");
+const CODE_PATH = process.env.FELTUS_CODE_UI_PATH || "/code";
+const IN_CI = ["1", "true"].includes(String(process.env.CI || "").toLowerCase()) || Boolean(process.env.GITHUB_ACTIONS);
+const VIEWPORTS = [
+  { name: "desktop", width: 1440, height: 900 },
+  { name: "narrow", width: 960, height: 800 }
+];
+const MIN_CONTRAST = 4.5;
+const failures = [];
+
+function skipOrFail(reason) {
+  if (IN_CI) {
+    console.log(`SKIP FELTUS CODE browser UI check: ${reason}`);
+    process.exit(0);
+  }
+  console.error(`FAIL FELTUS CODE browser UI check: ${reason}`);
+  process.exit(1);
+}
+
+function check(condition, message) {
+  if (condition) console.log(`  ok   ${message}`);
+  else {
+    console.error(`  FAIL ${message}`);
+    failures.push(message);
+  }
+}
+
+if (!["127.0.0.1", "localhost", "[::1]", "::1"].includes(BASE_URL.hostname)) {
+  console.error(`FAIL refusing to run against non-local host ${BASE_URL.host}; this check is local-only.`);
+  process.exit(1);
+}
+
+function playwrightBrowsersRoot() {
+  if (process.env.PLAYWRIGHT_BROWSERS_PATH && process.env.PLAYWRIGHT_BROWSERS_PATH !== "0") return process.env.PLAYWRIGHT_BROWSERS_PATH;
+  if (process.platform === "win32") return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "ms-playwright");
+  if (process.platform === "darwin") return path.join(os.homedir(), "Library", "Caches", "ms-playwright");
+  return path.join(os.homedir(), ".cache", "ms-playwright");
+}
+
+function chromiumRevision(packageDir) {
+  try {
+    const browsers = JSON.parse(fs.readFileSync(path.join(packageDir, "browsers.json"), "utf8")).browsers || [];
+    return browsers.find(browser => browser.name === "chromium-headless-shell")?.revision || browsers.find(browser => browser.name === "chromium")?.revision || null;
+  } catch {
+    return null;
+  }
+}
+
+function chromiumInstalled(packageDir) {
+  const revision = chromiumRevision(packageDir);
+  if (!revision) return false;
+  const root = playwrightBrowsersRoot();
+  return ["chromium_headless_shell", "chromium"].some(prefix => fs.existsSync(path.join(root, `${prefix}-${revision}`)));
+}
+
+function versionKey(packageDir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(packageDir, "package.json"), "utf8")).version.split(".").map(part => Number.parseInt(part, 10) || 0);
+  } catch {
+    return [0];
+  }
+}
+
+function compareVersions(a, b) {
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    const difference = (a[index] || 0) - (b[index] || 0);
+    if (difference) return difference;
+  }
+  return 0;
+}
+
+async function loadPlaywright() {
+  for (const name of ["playwright", "playwright-core"]) {
+    try {
+      const module = await import(name);
+      return { chromium: module.chromium || module.default?.chromium, source: name };
+    } catch {}
+  }
+  const candidates = [];
+  if (process.env.PLAYWRIGHT_MODULE_PATH) candidates.push(process.env.PLAYWRIGHT_MODULE_PATH);
+  const globalRoot = (process.platform === "win32"
+    ? spawnSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe"), ["/d", "/s", "/c", "npm root -g"], { encoding: "utf8", windowsHide: true })
+    : spawnSync("npm", ["root", "-g"], { encoding: "utf8" })).stdout?.trim();
+  if (globalRoot) candidates.push(path.join(globalRoot, "playwright-core"), path.join(globalRoot, "playwright"));
+  const npxCache = process.platform === "win32"
+    ? path.join(process.env.LOCALAPPDATA || "", "npm-cache", "_npx")
+    : path.join(os.homedir(), ".npm", "_npx");
+  try {
+    for (const entry of fs.readdirSync(npxCache)) candidates.push(path.join(npxCache, entry, "node_modules", "playwright-core"));
+  } catch {}
+  const usable = candidates
+    .filter(dir => fs.existsSync(path.join(dir, "package.json")))
+    .map(dir => {
+      const coreDir = path.basename(dir) === "playwright" ? path.join(dir, "node_modules", "playwright-core") : dir;
+      return fs.existsSync(path.join(coreDir, "package.json")) ? coreDir : dir;
+    })
+    .filter(chromiumInstalled)
+    .sort((a, b) => compareVersions(versionKey(b), versionKey(a)));
+  for (const dir of usable) {
+    try {
+      const require = createRequire(pathToFileURL(path.join(dir, "package.json")));
+      const module = require(dir);
+      if (module?.chromium) return { chromium: module.chromium, source: `${dir} (v${versionKey(dir).join(".")})` };
+    } catch {}
+  }
+  return null;
+}
+
+function parseColor(value) {
+  const match = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)/i.exec(String(value || ""));
+  if (!match) return null;
+  const alphaText = match[4];
+  const alpha = alphaText === undefined ? 1 : alphaText.endsWith("%") ? Number.parseFloat(alphaText) / 100 : Number.parseFloat(alphaText);
+  return { r: Number(match[1]), g: Number(match[2]), b: Number(match[3]), a: alpha };
+}
+
+function luminance({ r, g, b }) {
+  const [red, green, blue] = [r, g, b].map(channel => {
+    const value = channel / 255;
+    return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+}
+
+function contrastRatio(foreground, background) {
+  const [light, dark] = [luminance(foreground), luminance(background)].sort((a, b) => b - a);
+  return (light + 0.05) / (dark + 0.05);
+}
+
+// Computed colours for an element: its text colour and the first opaque background found
+// on the element or its ancestors (alpha-blended over white when partially transparent).
+async function elementColors(frame, selector) {
+  return frame.evaluate(target => {
+    const element = document.querySelector(target);
+    if (!element) return null;
+    const style = getComputedStyle(element);
+    const backgrounds = [];
+    for (let node = element; node; node = node.parentElement) {
+      const nodeStyle = getComputedStyle(node);
+      backgrounds.push({ color: nodeStyle.backgroundColor, image: nodeStyle.backgroundImage });
+    }
+    backgrounds.push({ color: getComputedStyle(document.documentElement).backgroundColor, image: "none" });
+    return { color: style.color, ownBackground: style.backgroundColor, ownImage: style.backgroundImage, backgrounds, text: element.textContent.trim(), visible: element.getClientRects().length > 0 };
+  }, selector);
+}
+
+function effectiveBackground(backgrounds) {
+  let base = { r: 255, g: 255, b: 255, a: 1 };
+  const layers = [];
+  for (const layer of backgrounds) {
+    const color = parseColor(layer.color);
+    if (color && color.a > 0) {
+      layers.push(color);
+      if (color.a >= 1) break;
+    }
+  }
+  for (const layer of layers.reverse()) {
+    base = {
+      r: layer.r * layer.a + base.r * (1 - layer.a),
+      g: layer.g * layer.a + base.g * (1 - layer.a),
+      b: layer.b * layer.a + base.b * (1 - layer.a),
+      a: 1
+    };
+  }
+  return base;
+}
+
+async function checkContrast(frame, selector, label) {
+  const colors = await elementColors(frame, selector);
+  check(Boolean(colors), `${label} (${selector}) exists`);
+  if (!colors) return;
+  const foreground = parseColor(colors.color);
+  const ownBackground = parseColor(colors.ownBackground);
+  const background = effectiveBackground(colors.backgrounds);
+  const ratio = foreground ? contrastRatio(foreground, background) : 0;
+  check(Boolean(foreground) && foreground.a > 0, `${label} text colour is opaque (${colors.color})`);
+  check(Boolean(ownBackground) && ownBackground.a > 0, `${label} has its own non-transparent background (${colors.ownBackground})`);
+  check(colors.color !== colors.ownBackground, `${label} foreground and background differ`);
+  check(ratio >= MIN_CONTRAST, `${label} contrast ${ratio.toFixed(2)}:1 >= ${MIN_CONTRAST}:1 (${colors.color} on ${colors.ownBackground})`);
+}
+
+async function checkNoOverflow(frame, label) {
+  const metrics = await frame.evaluate(() => {
+    const root = document.documentElement;
+    const composer = document.querySelector(".chat-composer");
+    const rect = composer?.getBoundingClientRect();
+    const children = composer ? [...composer.children].map(child => ({ id: child.id || child.className, right: child.getBoundingClientRect().right })) : [];
+    return { scrollWidth: root.scrollWidth, clientWidth: root.clientWidth, innerWidth: window.innerWidth, composerRight: rect?.right ?? null, composerWidth: rect?.width ?? null, children };
+  });
+  check(metrics.scrollWidth <= metrics.clientWidth, `${label}: no horizontal overflow (scrollWidth ${metrics.scrollWidth} <= clientWidth ${metrics.clientWidth})`);
+  check(metrics.composerRight !== null && metrics.composerRight <= metrics.innerWidth, `${label}: .chat-composer right edge ${metrics.composerRight?.toFixed(1)} <= innerWidth ${metrics.innerWidth}`);
+  for (const child of metrics.children) {
+    check(child.right <= (metrics.composerRight ?? 0) + 0.5, `${label}: composer control ${child.id} stays inside the composer (right ${child.right.toFixed(1)})`);
+  }
+}
+
+function sseBody(frames) {
+  return frames.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`).join("");
+}
+
+async function submitAndExpectBanner(frame, { prompt, expectedMessage, label, retry = false }) {
+  if (retry) {
+    await frame.locator(".agent-error-banner .agent-error-retry").click();
+  } else {
+    await frame.locator("#prompt").fill(prompt);
+    await frame.locator("#send-ai").click();
+  }
+  const banner = frame.locator(".agent-error-banner");
+  await banner.waitFor({ state: "visible", timeout: 15000 });
+  const bannerText = await banner.innerText();
+  check(bannerText.includes(expectedMessage), `${label}: thread banner shows the exact error ("${expectedMessage}")`);
+  check(await banner.locator("button.agent-error-retry", { hasText: "Retry" }).count() === 1, `${label}: banner offers a Retry button`);
+  check(await frame.locator("#prompt").inputValue() === "", `${label}: #prompt stays empty after the failure`);
+  check(await frame.locator("#chat-progress").count() === 0, `${label}: the progress indicator is gone`);
+  check(await frame.locator("#send-ai").isEnabled(), `${label}: the composer is usable again`);
+}
+
+async function run() {
+  try {
+    const response = await fetch(new URL(CODE_PATH, BASE_URL), { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) skipOrFail(`${new URL(CODE_PATH, BASE_URL)} returned HTTP ${response.status}. Start the local server with npm run dev.`);
+  } catch {
+    skipOrFail(`local FELTUS server is not reachable at ${BASE_URL.origin}. Start it with npm run dev.`);
+  }
+
+  const playwright = await loadPlaywright();
+  if (!playwright?.chromium) skipOrFail("Playwright with an installed Chromium build was not found (npm i -D playwright && npx playwright install chromium, or set PLAYWRIGHT_MODULE_PATH).");
+  console.log(`Using Playwright from ${playwright.source}`);
+
+  let browser;
+  try {
+    browser = await playwright.chromium.launch({ headless: true });
+  } catch (error) {
+    skipOrFail(`Chromium could not be launched: ${error.message.split("\n")[0]}`);
+  }
+
+  const artifactsDir = fs.mkdtempSync(path.join(os.tmpdir(), "feltus-code-ui-check-"));
+  try {
+    for (const viewport of VIEWPORTS) {
+      console.log(`\n${viewport.name} ${viewport.width}x${viewport.height}`);
+      const context = await browser.newContext({ viewport: { width: viewport.width, height: viewport.height } });
+      const page = await context.newPage();
+      const pageErrors = [];
+      page.on("pageerror", error => pageErrors.push(error.message));
+      let agentMode = "turn-error";
+      let agentRequests = 0;
+      await context.route("**/api/code/ai/studio-agent**", async route => {
+        agentRequests += 1;
+        if (agentMode === "turn-error") {
+          await route.fulfill({
+            status: 200,
+            headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform" },
+            body: ": ping\n\n" + sseBody([
+              ["thread.started", { approval_mode: "auto_edit" }],
+              ["agent.thinking", { call_id: "thinking-1", message: "Checking the project." }],
+              ["turn.error", { ok: false, code: "AI_AGENT_INVALID_RESPONSE", error: "UI check: simulated agent protocol failure." }]
+            ])
+          });
+        } else if (agentMode === "http-error") {
+          await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ ok: false, code: "FELTUS_AI_UNAVAILABLE", error: "UI check: simulated AI runtime outage." }) });
+        } else {
+          await route.abort("failed");
+        }
+      });
+
+      try {
+        await page.goto(new URL(CODE_PATH, BASE_URL).href, { waitUntil: "domcontentloaded" });
+        const iframeHandle = await page.waitForSelector('iframe[src*="/api/code/ui"]', { timeout: 30000 }).catch(() => null);
+        if (!iframeHandle) {
+          const emptyState = await page.locator("text=No active project yet").count();
+          throw new Error(emptyState
+            ? "No local coding workspace exists yet. Create one at /code (+ New Coding Workspace) and rerun."
+            : "The /code page did not render the /api/code/ui workspace iframe.");
+        }
+        await page.waitForFunction(() => document.documentElement.scrollWidth > 0);
+        const frame = await iframeHandle.contentFrame();
+        await frame.waitForSelector("#send-ai", { state: "visible", timeout: 30000 });
+        await frame.waitForFunction(() => !document.body.classList.contains("workspace-not-initialized") && document.getElementById("workspace-app")?.hidden === false, null, { timeout: 30000 });
+        // Wait until capabilities have loaded; before that, permissions are still the empty defaults.
+        await frame.waitForFunction(() => {
+          const role = document.getElementById("role-badge")?.textContent || "";
+          return role && !/checking access/i.test(role) && document.getElementById("send-ai")?.disabled === false;
+        }, null, { timeout: 30000 });
+
+        const outer = await page.evaluate(() => ({ scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth, innerWidth: window.innerWidth, iframeRight: document.querySelector('iframe[src*="/api/code/ui"]').getBoundingClientRect().right }));
+        check(outer.scrollWidth <= outer.clientWidth, `/code page: no horizontal overflow (scrollWidth ${outer.scrollWidth} <= clientWidth ${outer.clientWidth})`);
+        check(outer.iframeRight <= outer.innerWidth, `/code page: workspace iframe right edge ${outer.iframeRight.toFixed(1)} <= innerWidth ${outer.innerWidth}`);
+        await checkNoOverflow(frame, "workspace iframe");
+
+        await checkContrast(frame, "#send-ai", "Primary button \"Run agent\"");
+        await checkContrast(frame, "#chat-start-preview", "Secondary button \"Preview my app\"");
+        await checkContrast(frame, '.composer-modes button[data-ai-mode="Build"]', "Active mode chip \"Build\"");
+        await checkContrast(frame, '.composer-modes button[data-ai-mode="Plan"]', "Inactive mode chip \"Plan\"");
+        await checkContrast(frame, "#approval-mode", "Approval mode selector");
+
+        const prompt = `UI check ${viewport.name}: verify the composer stays cleared`;
+        agentMode = "turn-error";
+        await submitAndExpectBanner(frame, { prompt, expectedMessage: "UI check: simulated agent protocol failure.", label: "SSE turn.error" });
+        check(await frame.locator(".chat-message.user", { hasText: prompt }).count() === 1, "SSE turn.error: the submitted prompt appears once as a user message");
+        check(await frame.locator("#agent-execution-state").innerText() === "Needs attention", "SSE turn.error: the live execution status shows the failure");
+
+        agentMode = "http-error";
+        await submitAndExpectBanner(frame, { expectedMessage: "UI check: simulated AI runtime outage.", label: "Retry after HTTP 503", retry: true });
+        check(await frame.locator(".chat-message.user", { hasText: prompt }).count() === 1, "Retry after HTTP 503: retry does not duplicate the user message");
+
+        agentMode = "network-abort";
+        await submitAndExpectBanner(frame, { prompt: `${prompt} (network)`, expectedMessage: "REQUEST_FAILED", label: "Network abort" });
+        check(agentRequests === 3, `every agent request was intercepted in the browser (${agentRequests} of 3)`);
+
+        const previewVisible = await frame.locator("#chat-start-preview").isVisible();
+        if (previewVisible) await checkContrast(frame, "#chat-start-preview", "Visible \"Preview my app\" after messages");
+        await checkNoOverflow(frame, "workspace iframe after messages");
+        check(pageErrors.length === 0, `no uncaught page errors${pageErrors.length ? `: ${pageErrors.join(" | ")}` : ""}`);
+      } catch (error) {
+        failures.push(`${viewport.name}: ${error.message}`);
+        console.error(`  FAIL ${viewport.name}: ${error.message}`);
+      } finally {
+        const shot = path.join(artifactsDir, `${viewport.name}.png`);
+        await page.screenshot({ path: shot, fullPage: false }).catch(() => {});
+        console.log(`  screenshot ${shot}`);
+        await context.close();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+
+  if (failures.length) {
+    console.error(`\nFAIL FELTUS CODE browser UI check: ${failures.length} assertion(s) failed.`);
+    process.exit(1);
+  }
+  console.log("\nPASS FELTUS CODE browser UI check: layout, contrast, and stream-failure handling at 1440x900 and 960x800");
+}
+
+await run();

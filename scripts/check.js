@@ -84,6 +84,7 @@ const files = [
   "src/feltus-code/server/studio-workflow.mjs",
   "src/feltus-code/web/feltus-code.js",
   "scripts/build-studio-tests.mjs",
+  "scripts/code-ui-browser-check.mjs",
   "scripts/design-studio-tests.mjs",
   "scripts/productionization-tests.mjs",
   "scripts/release-readiness-tests.mjs",

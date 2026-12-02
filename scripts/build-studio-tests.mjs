@@ -14,7 +14,7 @@ import { createTaskRunner } from "../src/feltus-code/server/task-runner.mjs";
 import { buildStudioContext } from "../src/feltus-code/server/studio-context.mjs";
 import { createCodeAgent, createWorkspaceTools, looksLikePlaceholderImplementation } from "../src/feltus-code/server/agent.mjs";
 import { createFeltusCodeAIGateway } from "../src/feltus-code/server/ai-gateway.mjs";
-import { AGENT_TURN_LIMIT, createAgentEventStream, runCodexAgentLoop, runStudioAgent } from "../src/feltus-code/server/studio-workflow.mjs";
+import { AGENT_STREAM_PING_MS, AGENT_TURN_LIMIT, createAgentEventStream, runCodexAgentLoop, runStudioAgent } from "../src/feltus-code/server/studio-workflow.mjs";
 import { createPreviewManager } from "../src/feltus-code/server/preview-manager.mjs";
 import { createDockerPreviewLauncher } from "../src/feltus-code/server/docker-preview-runner.mjs";
 import { createFeltusCodeHandlers } from "../src/feltus-code/server/routes.mjs";
@@ -1559,7 +1559,7 @@ try {
 }
 
 const studioAgentRouteSource = serverSource.match(/\["\/api\/code\/ai\/architect", "\/api\/code\/ai\/change-set", "\/api\/code\/ai\/studio-agent"[\s\S]*?\n    if \(route === "\/api\/code\/ai\/plan"/)?.[0] || "";
-assert.match(studioAgentRouteSource, /text\/event-stream[\s\S]*createAgentEventStream\(res\)/, "studio-agent upgrades to SSE when the client accepts text/event-stream");
+assert.match(studioAgentRouteSource, /text\/event-stream[\s\S]*createAgentEventStream\(res, \{ heartbeatMs: AGENT_STREAM_PING_MS \}\)/, "studio-agent upgrades to SSE when the client accepts text/event-stream");
 assert.match(studioAgentRouteSource, /runCodexAgentLoop\(\{/, "studio-agent runs the iterative tool loop");
 assert.match(studioAgentRouteSource, /normalizeApprovalMode\(body\.approval_mode\)/);
 assert.match(studioAgentRouteSource, /canRunCommands: capabilities\.canUseTerminal === true/);
@@ -1580,3 +1580,134 @@ assert.match(webSource, /\$\("new-code-thread"\)\.onclick/);
 assert.match(webSource, /requestStudioAgentResponse\(\{ \.\.\.requestBody\(prompt\)/, "Build prompts stream the agent loop");
 assert.match(webCss, /\.agent-execution-step\.command \.agent-execution-output/, "Ran command steps render as dark console blocks");
 console.log("PASS FELTUS CODE agent route, thread routes, approval selector, and live execution UI wiring");
+
+// ---------------------------------------------------------------------------
+// Light-surface contrast, composer containment, prompt handling, and SSE resilience.
+// ---------------------------------------------------------------------------
+{
+  const lightTokensBlock = webCss.match(/Light-surface tokens[\s\S]*?:root \{([\s\S]*?)\}/)?.[1] || "";
+  const token = name => lightTokensBlock.match(new RegExp(`--${name}:\\s*(#[0-9a-f]{6})`, "i"))?.[1];
+  const luminance = hex => {
+    const [r, g, b] = [1, 3, 5].map(index => parseInt(hex.slice(index, index + 2), 16) / 255)
+      .map(channel => channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (foreground, background) => {
+    const [light, dark] = [luminance(foreground), luminance(background)].sort((a, b) => b - a);
+    return (light + 0.05) / (dark + 0.05);
+  };
+  for (const name of ["violet", "accent-contrast", "text", "muted", "surface", "surface-2", "danger"]) assert.ok(token(name), `light surface defines --${name}`);
+  assert.ok(contrast(token("accent-contrast"), token("violet")) >= 4.5, "primary button text is readable on its accent background");
+  assert.ok(contrast(token("violet"), token("surface")) >= 4.5, "accent labels (eyebrows, FELTUS) are readable on white panels");
+  assert.ok(contrast(token("text"), token("surface")) >= 7, "body text is high contrast on panels");
+  assert.ok(contrast(token("muted"), token("surface")) >= 4.5 && contrast(token("muted"), token("surface-2")) >= 4.5, "muted labels stay readable on light surfaces");
+  assert.ok(contrast(token("danger"), "#fff7f8") >= 4.5, "error banners are readable");
+  const lastIndex = pattern => [...webCss.matchAll(pattern)].at(-1)?.index ?? -1;
+  assert.ok(lastIndex(/#send-ai,\s*#chat-start-preview \{[^}]*color: var\(--accent-contrast\);[^}]*background: var\(--violet\);/g) > lastIndex(/button\.primary[^{]*\{[^}]*color: #ffffff;\s*background: var\(--violet\)/g), "Run agent and Preview my app use the light accent pair last in the cascade");
+  assert.ok(lastIndex(/\.brand-lockup strong \{ color: var\(--text\); \}/g) > lastIndex(/\.brand-lockup strong \{ color: #e6edf3; \}/g), "the FELTUS wordmark is not left near-white on the white header");
+  assert.match(webCss, /\.eyebrow,[\s\S]*?\{ color: var\(--violet\); \}/, "eyebrow labels such as YOUR APPLICATION use the readable accent");
+  const composerRule = [...webCss.matchAll(/\n\.chat-composer \{\r?\n([\s\S]*?)\}/g)].at(-1)?.[1] || "";
+  for (const declaration of ["box-sizing: border-box", "flex-wrap: wrap", "max-width: 100%", "min-width: 0", "overflow: hidden"]) {
+    assert.ok(composerRule.includes(declaration), `composer keeps controls inside the panel (${declaration})`);
+  }
+  assert.match(webCss, /\.chat-composer > \* \{ box-sizing: border-box; min-width: 0; \}/, "composer children can shrink instead of overflowing");
+  assert.match(webCss, /\.chat-composer #prompt \{ flex: 1 1 220px; width: auto; min-width: 0; max-width: 100%; \}/);
+  assert.match(webCss, /@media \(max-width: 520px\) \{[\s\S]*?\.chat-composer \.approval-mode-control \{ flex: 1 1 100%;/, "the approval selector wraps onto its own row on narrow panels");
+  console.log("PASS light-surface tokens meet contrast for primary/secondary buttons and labels; composer stays inside the panel");
+
+  const runSource = webSource.match(/async function runStudioAgent\([\s\S]*?\n\}/)?.[0] || "";
+  assert.ok(runSource.indexOf('$("prompt").value = "";') > -1 && runSource.indexOf('$("prompt").value = "";') < runSource.indexOf('appendMessage("user"'), "the composer is cleared when the user bubble is appended");
+  assert.doesNotMatch(runSource.replaceAll('$("prompt").value = "";', ""), /\$\("prompt"\)\.value\s*=/, "a failed stream never writes the sent prompt back into the composer");
+  assert.doesNotMatch(webSource, /\$\("prompt"\)\.value = prompt;/, "no flow restores a submitted prompt into the composer");
+  assert.match(runSource, /catch \(error\) \{\s*\$\("chat-progress"\)\?\.remove\(\);[\s\S]*renderAgentErrorBanner\(error, prompt\)/, "errors stop the progress indicator and render an in-thread banner");
+  const bannerSource = webSource.match(/function renderAgentErrorBanner\([\s\S]*?\n\}/)?.[0] || "";
+  assert.match(bannerSource, /message\.textContent = errorMessage\(error\)/, "the banner shows the exact error message");
+  assert.match(bannerSource, /retry\.textContent = "Retry"[\s\S]*runStudioAgent\(prompt, \{ retry: true \}\)/, "Retry resends the same prompt without duplicating the user bubble");
+  assert.match(runSource, /if \(!retry\) appendMessage\("user", "You", prompt\)/);
+
+  // Behavioral check of the browser stream reader with a stubbed fetch.
+  const parseSource = webSource.match(/function parseSseBlock\([\s\S]*?\n\}/)?.[0];
+  const readerSource = webSource.match(/async function requestStudioAgentResponse\([\s\S]*?\n\}/)?.[0];
+  assert.ok(parseSource && readerSource);
+  const encoder = new TextEncoder();
+  function sseFrames(...frames) { return frames.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join(""); }
+  function streamClient(makeResponse) {
+    const seen = [];
+    const cancelled = { value: false };
+    const fetchStub = async () => {
+      const response = makeResponse();
+      const body = response.body;
+      if (body) {
+        const originalGetReader = body.getReader.bind(body);
+        body.getReader = () => {
+          const reader = originalGetReader();
+          const cancel = reader.cancel.bind(reader);
+          reader.cancel = reason => { cancelled.value = true; return cancel(reason); };
+          return reader;
+        };
+      }
+      return response;
+    };
+    const factory = new Function("fetch", "projectQuery", "handleStudioAgentEvent", "errorMessage", `${parseSource}\n${readerSource}\nreturn requestStudioAgentResponse;`);
+    const request = factory(fetchStub, value => value, (event, data) => seen.push(event), error => `${error.code || "REQUEST_FAILED"}: ${error.message}`);
+    return { request: () => request({}, new AbortController()), seen, cancelled };
+  }
+  const httpFailure = streamClient(() => new Response(JSON.stringify({ code: "AI_RATE_LIMITED", error: "Too many agent requests. Try again in 10 minutes." }), { status: 429, headers: { "content-type": "application/json" } }));
+  await assert.rejects(httpFailure.request(), error => error.code === "AI_RATE_LIMITED" && error.message === "Too many agent requests. Try again in 10 minutes.", "non-200 JSON errors surface their exact message");
+  const proxyFailure = streamClient(() => new Response("<html>Bad gateway</html>", { status: 502, statusText: "Bad Gateway", headers: { "content-type": "text/html" } }));
+  await assert.rejects(proxyFailure.request(), error => error.code === "HTTP_502" && /HTTP 502 Bad Gateway/.test(error.message), "proxy errors without JSON still name the HTTP status");
+  const turnError = streamClient(() => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(sseFrames(["thread.started", { type: "thread.started" }], ["turn.error", { type: "turn.error", code: "AI_AGENT_INVALID_RESPONSE", error: "FELTUS AI did not follow the agent tool protocol." }])));
+      // Leave the stream open: the client must stop on turn.error without waiting for close.
+    }
+  }), { status: 200, headers: { "content-type": "text/event-stream" } }));
+  await assert.rejects(turnError.request(), error => error.code === "AI_AGENT_INVALID_RESPONSE" && error.message === "FELTUS AI did not follow the agent tool protocol.");
+  assert.deepEqual(turnError.seen, ["thread.started", "turn.error"]);
+  assert.equal(turnError.cancelled.value, true, "turn.error cancels the open stream immediately");
+  const dropped = streamClient(() => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(sseFrames(["thread.started", { type: "thread.started" }]) + ": ping\n\n"));
+      controller.error(new TypeError("network error"));
+    }
+  }), { status: 200, headers: { "content-type": "text/event-stream" } }));
+  await assert.rejects(dropped.request(), error => error.code === "STREAM_DISCONNECTED" && /connection to FELTUS CODE was lost/.test(error.message), "a network drop mid-stream surfaces a disconnect error");
+  const closedEarly = streamClient(() => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(sseFrames(["thread.started", { type: "thread.started" }])));
+      controller.close();
+    }
+  }), { status: 200, headers: { "content-type": "text/event-stream" } }));
+  await assert.rejects(closedEarly.request(), error => error.code === "STREAM_DISCONNECTED", "a stream that closes without turn.completed is an error, not a silent stop");
+  console.log("PASS sent prompts stay cleared; HTTP errors, drops, and turn.error stop progress and surface the exact message with Retry");
+
+  assert.equal(AGENT_STREAM_PING_MS, 5000, "the agent stream pings every 5 seconds");
+  const pingResponse = {
+    chunks: [], headers: null, writableEnded: false, destroyed: false, flushed: false, noDelay: false,
+    socket: { setNoDelay(value) { pingResponse.noDelay = value; } },
+    writeHead(status, headers) { this.status = status; this.headers = headers; },
+    flushHeaders() { this.flushed = true; },
+    write(chunk) { this.chunks.push(String(chunk)); return true; },
+    end() { this.writableEnded = true; }
+  };
+  const pingStream = createAgentEventStream(pingResponse, { heartbeatMs: 15 });
+  assert.equal(pingResponse.headers["Cache-Control"], "no-cache, no-transform");
+  assert.equal(pingResponse.headers["X-Accel-Buffering"], "no");
+  assert.equal(pingResponse.flushed, true, "SSE headers are flushed before the model responds");
+  assert.equal(pingResponse.noDelay, true);
+  await new Promise(resolve => setTimeout(resolve, 80));
+  const pingsWhileWaiting = pingResponse.chunks.filter(chunk => chunk === ": ping\n\n").length;
+  assert.ok(pingsWhileWaiting >= 2, "comment pings flow while waiting for the model");
+  pingStream.completed({ ok: true, result: {} });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(pingResponse.chunks.filter(chunk => chunk === ": ping\n\n").length, pingsWhileWaiting, "pings stop once the turn completes");
+  assert.match(serverSource, /createAgentEventStream\(res, \{ heartbeatMs: AGENT_STREAM_PING_MS \}\)/, "the studio-agent route uses the 5-second ping stream");
+  console.log("PASS studio-agent SSE sends no-transform/no-buffering headers and 5-second comment pings until completion");
+}
+{
+  const rerender = webSource.match(/function renderConversationFromActivity\(\) \{[\s\S]*?\n\}/)?.[0] || "";
+  assert.match(rerender, /const executionPanel = \$\("agent-execution"\)[\s\S]*conversation\.replaceChildren\(\);[\s\S]*conversation\.append\(executionPanel\)/, "re-rendering the conversation keeps the live agent timeline");
+  assert.match(webSource, /function resetExecutionTimeline\(\) \{[\s\S]*?\$\("conversation"\)\?\.append\(panel\)/, "each turn's timeline is placed under the newest prompt");
+  assert.match(webCss, /\.mode-grid button\.active \{ border-color: var\(--violet\); color: var\(--accent-contrast\); background: var\(--violet\); \}/, "composer mode chips use the light accent pair");
+  console.log("PASS live agent timeline survives conversation re-render and mode chips use light-surface tokens");
+}

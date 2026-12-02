@@ -609,9 +609,12 @@ function renderConversationFromActivity() {
   const actions = state.context?.recent_activity || [];
   if (!actions.length) return;
   const conversation = $("conversation");
+  const executionPanel = $("agent-execution");
   const resultCard = $("application-result-card");
   const previewCard = $("chat-preview-card");
   conversation.replaceChildren();
+  // Static panels live inside #conversation; re-append them so the live agent timeline survives re-renders.
+  if (executionPanel) conversation.append(executionPanel);
   if (resultCard) conversation.append(resultCard);
   if (previewCard) conversation.append(previewCard);
   for (const action of [...actions].reverse().slice(-12)) {
@@ -849,7 +852,11 @@ function resetExecutionTimeline() {
   const panel = $("agent-execution");
   const list = $("agent-execution-list");
   if (list) list.replaceChildren();
-  if (panel) panel.hidden = true;
+  if (panel) {
+    panel.hidden = true;
+    // Keep the live timeline directly under the newest prompt so steps read chronologically.
+    $("conversation")?.append(panel);
+  }
   const label = $("agent-execution-state");
   if (label) label.textContent = "Waiting";
 }
@@ -1026,7 +1033,8 @@ async function requestStudioAgentResponse(body, controller) {
   const contentType = response.headers.get("content-type") || "";
   if (!response.ok) {
     const payload = contentType.includes("application/json") ? await response.json().catch(() => ({})) : {};
-    throw Object.assign(new Error(payload.error || `Request failed (${response.status}).`), { code: payload.code, requestId: payload.request_id });
+    const statusText = response.statusText ? ` ${response.statusText}` : "";
+    throw Object.assign(new Error(payload.error || `FELTUS CODE request failed (HTTP ${response.status}${statusText}).`), { code: payload.code || `HTTP_${response.status}`, requestId: payload.request_id });
   }
   if (!contentType.includes("text/event-stream")) return response.json();
   const reader = response.body?.getReader();
@@ -1034,22 +1042,63 @@ async function requestStudioAgentResponse(body, controller) {
   const decoder = new TextDecoder();
   let buffer = "";
   let completed = null;
-  while (true) {
-    const { done, value } = await reader.read();
-    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-    const blocks = buffer.split(/\r?\n\r?\n/);
-    buffer = blocks.pop() || "";
-    for (const block of blocks) {
-      const frame = parseSseBlock(block);
-      if (!frame) continue;
-      handleStudioAgentEvent(frame.event, frame.data);
-      if (frame.event === "turn.error") throw Object.assign(new Error(frame.data?.error || frame.data?.message || "FELTUS CODE agent failed."), { code: frame.data?.code, requestId: frame.data?.request_id });
-      if (frame.event === "turn.completed") completed = frame.data?.result ? { ...frame.data, result: frame.data.result } : frame.data;
+  try {
+    while (true) {
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (error) {
+        if (error?.name === "AbortError" || controller.signal.aborted) throw Object.assign(new Error("The FELTUS CODE request was cancelled before the agent finished."), { code: "REQUEST_CANCELLED" });
+        throw Object.assign(new Error(`The connection to FELTUS CODE was lost before the agent finished (${errorMessage(error)}).`), { code: "STREAM_DISCONNECTED" });
+      }
+      const { done, value } = chunk;
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || "";
+      for (const block of blocks) {
+        const frame = parseSseBlock(block);
+        if (!frame) continue;
+        handleStudioAgentEvent(frame.event, frame.data);
+        if (frame.event === "turn.error") throw Object.assign(new Error(frame.data?.error || frame.data?.message || "FELTUS CODE agent failed."), { code: frame.data?.code, requestId: frame.data?.request_id });
+        if (frame.event === "turn.completed") completed = frame.data?.result ? { ...frame.data, result: frame.data.result } : frame.data;
+      }
+      if (done) break;
     }
-    if (done) break;
+  } finally {
+    if (!completed) reader.cancel().catch(() => {});
   }
-  if (!completed?.result) throw new Error("FELTUS CODE agent stream ended before completion.");
+  if (!completed?.result) throw Object.assign(new Error("The FELTUS CODE stream closed before the agent finished. No further changes were made."), { code: "STREAM_DISCONNECTED" });
   return completed;
+}
+
+// A failed or interrupted agent turn is reported in the thread with the exact message and a
+// Retry action. The submitted prompt is never put back into the composer.
+function renderAgentErrorBanner(error, prompt) {
+  $("chat-progress")?.remove();
+  const conversation = $("conversation");
+  conversation.querySelectorAll(".agent-error-banner").forEach(node => node.remove());
+  const banner = document.createElement("article");
+  banner.className = "agent-error-banner";
+  banner.setAttribute("role", "alert");
+  const title = document.createElement("strong");
+  title.textContent = error?.code === "REQUEST_CANCELLED" ? "Agent request stopped" : "FELTUS CODE couldn’t finish this request";
+  const message = document.createElement("p");
+  message.textContent = errorMessage(error);
+  banner.append(title, message);
+  if (prompt) {
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "agent-error-retry";
+    retry.textContent = "Retry";
+    retry.onclick = () => {
+      banner.remove();
+      runStudioAgent(prompt, { retry: true }).catch(showError);
+    };
+    banner.append(retry);
+  }
+  conversation.append(banner);
+  banner.scrollIntoView({ block: "nearest" });
+  return banner;
 }
 
 function beginAI(agent) {
@@ -1163,12 +1212,14 @@ async function requestChangeSet(prompt, mode = "build") {
   }
 }
 
-async function runStudioAgent(promptOverride = null) {
+async function runStudioAgent(promptOverride = null, { retry = false } = {}) {
   const prompt = String(promptOverride ?? $("prompt").value).trim();
   if (!prompt) throw new Error("Describe what you want FELTUS to build.");
   const controller = beginAI("code-agent");
   if (!controller) return;
-  appendMessage("user", "You", prompt);
+  $("prompt").value = "";
+  $("conversation").querySelectorAll(".agent-error-banner").forEach(node => node.remove());
+  if (!retry) appendMessage("user", "You", prompt);
   resetExecutionTimeline();
   setChatProgress("FELTUS CODE is reading your project and working through the request…");
   setStatus(`FELTUS CODE is working (${state.approvalMode.replace("_", " ")} mode)…`);
@@ -1233,8 +1284,10 @@ async function runStudioAgent(promptOverride = null) {
     setStatus(value.blocker || (applied?.undo_token ? "Agent changes applied. One-click Undo is available." : pending ? "Agent work is ready for your review." : "Agent turn complete."), Boolean(value.blocker));
     await refreshStudioActivity();
   } catch (error) {
-    handleStudioAgentEvent("turn.error", { error: errorMessage(error) });
-    throw error;
+    $("chat-progress")?.remove();
+    handleStudioAgentEvent("turn.error", { error: errorMessage(error), code: error?.code });
+    renderAgentErrorBanner(error, prompt);
+    setStatus(errorMessage(error), true);
   } finally {
     finishAI(controller);
   }
@@ -1243,6 +1296,7 @@ async function runStudioAgent(promptOverride = null) {
 async function handleAI() {
   const prompt = $("prompt").value.trim();
   if (!prompt) throw new Error("Describe what you want FELTUS to do.");
+  if (state.aiMode !== "Test" && !state.aiRequest) $("prompt").value = "";
   if (state.aiMode === "Plan") return requestArchitectPlan(prompt);
   if (state.aiMode === "Build") return runStudioAgent(prompt);
   if (["Explain", "Review"].includes(state.aiMode)) return streamFileAction(state.aiMode, prompt);
@@ -2897,7 +2951,6 @@ function bindEvents() {
     const errors = state.preview.errors.map(error => `${error.type}: ${error.message}${error.source ? ` (${error.source})` : ""}`).join("\n");
     const prompt = `Fix the current Preview errors below. Keep the repair focused, validate the proposed change, and preserve the rest of the project.\n\n${errors}`;
     state.aiMode = "Fix";
-    $("prompt").value = prompt;
     runStudioAgent(prompt).catch(showError);
   };
   $("refresh-data").onclick = () => refreshContext().catch(showError);

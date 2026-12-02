@@ -589,6 +589,25 @@ footer { color: #8b949e; font-size: 10px; }
   .undo-section:not([hidden]) { right: 10px; bottom: calc(66px + env(safe-area-inset-bottom)); width: calc(100vw - 20px); }
 }
 
+/* Light-surface tokens. The earlier dark layer set --violet to a near-white value, which made
+   every light-layer accent (primary buttons, eyebrows, assistant labels) render white-on-white. */
+:root {
+  color-scheme: light;
+  --bg: #f6f7fb;
+  --surface: #ffffff;
+  --surface-2: #f3f4f8;
+  --surface-3: #e7e9f0;
+  --border: #d9dce6;
+  --text: #1c2032;
+  --muted: #555b70;
+  --violet: #5233d1;
+  --violet-2: #4127b3;
+  --accent-contrast: #ffffff;
+  --blue: #1f5fbf;
+  --green: #17723f;
+  --danger: #b42332;
+}
+
 html,
 body {
   background: var(--bg);
@@ -1004,3 +1023,93 @@ footer,
   .code-thread-history > summary, #new-code-thread { min-height: 30px; padding: 4px 8px; font-size: 10px; }
   .approval-mode-control span { display: none; }
 }
+
+/* Light-surface contrast fixes (WCAG AA): accents use dark violet with white text, labels use
+   --text/--muted, and no rule leaves light text on a white surface. */
+button.primary,
+button.primary:hover:not(:disabled),
+#send-ai,
+#chat-start-preview {
+  border-color: var(--violet);
+  color: var(--accent-contrast);
+  background: var(--violet);
+}
+button.primary:hover:not(:disabled),
+#send-ai:hover:not(:disabled),
+#chat-start-preview:hover:not(:disabled) { border-color: var(--violet-2); background: var(--violet-2); }
+button.primary:disabled { color: var(--accent-contrast); }
+.brand-lockup,
+.brand-lockup strong { color: var(--text); }
+.eyebrow,
+.application-result-copy .eyebrow,
+.chat-preview-heading .eyebrow { color: var(--violet); }
+.chat-message small,
+.chat-progress small { color: var(--muted); }
+.chat-message.assistant small { color: var(--violet); }
+.chat-preview-heading strong,
+.application-result-copy h2 { color: var(--text); }
+.chat-preview-heading small { color: var(--muted); }
+.chat-message-actions button,
+.application-result-actions button {
+  border-color: var(--border);
+  color: var(--violet);
+  background: var(--surface);
+}
+.application-result-actions button:first-child {
+  border-color: var(--violet);
+  color: var(--accent-contrast);
+  background: var(--violet);
+}
+.undo-section:not([hidden]) { border-color: var(--green); color: var(--text); background: var(--surface); box-shadow: 0 10px 30px rgba(28, 32, 50, .16); }
+.undo-section:not([hidden]) strong,
+.undo-section:not([hidden]) p { color: var(--text); }
+.undo-section:not([hidden]) button { border-color: var(--violet); color: var(--accent-contrast); background: var(--violet); }
+
+/* Composer: approval selector, textarea, and Run agent stay inside the panel at every width. */
+.ai-panel { box-sizing: border-box; max-width: 100%; min-width: 0; }
+.chat-composer {
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+.chat-composer > * { box-sizing: border-box; min-width: 0; }
+.chat-composer .approval-mode-control { flex: 0 1 auto; max-width: 100%; }
+.chat-composer .approval-mode-control select { max-width: 100%; }
+.chat-composer #prompt { flex: 1 1 220px; width: auto; min-width: 0; max-width: 100%; }
+.chat-composer .send-button { flex: 0 0 auto; max-width: 100%; }
+@media (max-width: 520px) {
+  .chat-composer .approval-mode-control { flex: 1 1 100%; flex-direction: row; align-items: center; justify-content: space-between; }
+  .chat-composer #prompt { flex-basis: 100%; }
+  .chat-composer .send-button { margin-left: auto; }
+}
+
+/* Agent timeline on light surfaces (command blocks stay dark consoles). */
+.code-thread-history > summary { border-color: var(--border); color: var(--text); background: var(--surface); }
+.code-thread-history[open] > select,
+.approval-mode-control select { border-color: var(--border); color: var(--text); background: var(--surface); }
+.approval-mode-control { color: var(--muted); }
+.agent-execution { border-color: var(--border); color: var(--text); background: var(--surface); }
+.agent-execution-step { border-color: var(--border); color: var(--text); background: var(--surface-2); }
+.agent-execution-badge { color: var(--text); background: var(--surface-3); }
+.agent-execution-step.complete .agent-execution-badge,
+.agent-execution-step.failed .agent-execution-badge { color: #ffffff; }
+.agent-execution-step.paused .agent-execution-badge { color: #1c2032; background: #f2cc60; }
+.agent-execution-output { color: var(--text); }
+.agent-execution-step.command { border-color: #2b3040; color: #e6edf3; background: #0b0e14; }
+.agent-execution-step.command > summary small { color: #aab3c5; }
+.agent-execution-step.command .agent-execution-output { color: #d7f5e3; background: #05070d; }
+.agent-execution-step.command.failed .agent-execution-output { color: #ffd2d7; }
+.agent-error-banner { display: grid; gap: 8px; max-width: 92%; padding: 11px 13px; border: 1px solid #f0cbd0; border-radius: 10px; color: var(--danger); background: #fff7f8; font-size: 12px; line-height: 1.5; }
+.agent-error-banner strong { color: var(--danger); }
+.agent-error-banner p { margin: 0; color: #5c1a22; white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent-error-banner button { justify-self: start; border-color: var(--danger); color: #ffffff; background: var(--danger); }
+
+/* Composer mode chips: light-surface pills (they kept the dark-theme #111620 pills). */
+.mode-grid button { border-color: var(--border); color: var(--muted); background: var(--surface-2); }
+.mode-grid button:hover:not(:disabled) { border-color: var(--violet); color: var(--violet); background: var(--surface); }
+.mode-grid button.active { border-color: var(--violet); color: var(--accent-contrast); background: var(--violet); }

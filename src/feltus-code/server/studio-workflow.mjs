@@ -358,7 +358,11 @@ export async function runCodexAgentLoop({
 
 // Server-Sent Events writer for agent progress. Frames are `event: <type>` plus one JSON
 // data line; values are redacted before they leave the server.
-export function createAgentEventStream(res, { heartbeatMs = 15000 } = {}) {
+export const AGENT_STREAM_PING_MS = 5000;
+
+// Comment pings keep reverse proxies (Traefik, Cloudflare, nginx) from idling out or buffering
+// the stream while the model is thinking; `no-transform` stops intermediaries compressing it.
+export function createAgentEventStream(res, { heartbeatMs = AGENT_STREAM_PING_MS } = {}) {
   let closed = false;
   const write = (type, data) => {
     if (closed || res.writableEnded || res.destroyed) return false;
@@ -369,13 +373,15 @@ export function createAgentEventStream(res, { heartbeatMs = 15000 } = {}) {
   };
   res.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
-    "Cache-Control": "no-cache, no-store",
+    "Cache-Control": "no-cache, no-transform",
     "Connection": "keep-alive",
     "X-Accel-Buffering": "no",
     "X-Content-Type-Options": "nosniff"
   });
+  res.socket?.setNoDelay?.(true);
+  res.flushHeaders?.();
   res.write("retry: 3000\n\n");
-  const heartbeat = heartbeatMs > 0 ? setInterval(() => { if (!closed && !res.writableEnded) res.write(": keep-alive\n\n"); }, heartbeatMs) : null;
+  const heartbeat = heartbeatMs > 0 ? setInterval(() => { if (!closed && !res.writableEnded && !res.destroyed) res.write(": ping\n\n"); }, heartbeatMs) : null;
   heartbeat?.unref?.();
   const close = () => {
     if (closed) return;

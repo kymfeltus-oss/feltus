@@ -29,7 +29,7 @@ import { createFeltusCodeAIGateway } from "./feltus-code/server/ai-gateway.mjs";
 import { runValidatedAgent } from "./feltus-code/server/agent-workflow.mjs";
 import { assertNoSymlinkTraversal, redactSecrets } from "./feltus-code/server/security.mjs";
 import { buildStudioContext } from "./feltus-code/server/studio-context.mjs";
-import { createAgentEventStream, runCodexAgentLoop } from "./feltus-code/server/studio-workflow.mjs";
+import { AGENT_STREAM_PING_MS, createAgentEventStream, runCodexAgentLoop } from "./feltus-code/server/studio-workflow.mjs";
 import { createWorkspaceTools } from "./feltus-code/server/agent.mjs";
 import { normalizeApprovalMode } from "./feltus-code/server/change-set.mjs";
 import { createPreviewManager } from "./feltus-code/server/preview-manager.mjs";
@@ -4022,7 +4022,7 @@ async function handleFeltusCodeRequest(req, res, url) {
         codeThread = await resolveCodeThread(app, session, body.thread_id, { prompt });
         threadHistory = await loadCodeThreadHistory(app, codeThread.id);
         if (String(req.headers.accept || "").toLowerCase().includes("text/event-stream")) {
-          codeAgentStream = createAgentEventStream(res);
+          codeAgentStream = createAgentEventStream(res, { heartbeatMs: AGENT_STREAM_PING_MS }); // X-Accel-Buffering: no; Cache-Control: no-cache, no-transform; ": ping" every 5s
         }
       }
       const context = await studioContext({
