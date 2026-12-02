@@ -6,7 +6,7 @@ import { isIP } from "node:net";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
-import { resolveAIEndpointPolicy } from "./lib/feltus-ai-policy.js";
+import { consumeAIRateLimit, DEFAULT_AI_RATE_LIMIT_MAX, resolveAIEndpointPolicy, resolveAIRateLimit } from "./lib/feltus-ai-policy.js";
 import { loadAuthorizedAIHistory } from "./lib/feltus-ai-history.js";
 import {
   appendCodebaseBlueprintToSystemPrompt,
@@ -132,6 +132,19 @@ if (IS_PRODUCTION && process.env.FELTUS_LOCAL_DEV_MODE === "1") {
   throw new Error(
     "FELTUS_LOCAL_DEV_MODE cannot be enabled in production."
   );
+}
+
+// Hourly FELTUS CODE AI request limit per user. Unset keeps the existing behaviour
+// (10/hour, or 200/hour in local development); 0 or "unlimited" disables it.
+const FELTUS_CODE_AI_RATE_LIMIT = resolveAIRateLimit(process.env.FELTUS_AI_RATE_LIMIT_MAX, {
+  fallback: LOCAL_DEV_MODE ? 200 : DEFAULT_AI_RATE_LIMIT_MAX
+});
+if (FELTUS_CODE_AI_RATE_LIMIT.unlimited && IS_PRODUCTION) {
+  console.warn("[FELTUS] FELTUS_AI_RATE_LIMIT_MAX disables the FELTUS CODE AI rate limit in production.");
+}
+
+function consumeCodeAIRateLimit(req, action) {
+  return consumeAIRateLimit(FELTUS_CODE_AI_RATE_LIMIT, (maximum, windowMs) => consumeOperationRateLimit(req, action, maximum, windowMs));
 }
 
 const configuredPort = Number(
@@ -3244,7 +3257,7 @@ async function handleFeltusCodeRequest(req, res, url) {
           return true;
         }
         if (route === "/api/code/design/ai-proposal" && method === "POST") {
-          const aiLimit = consumeOperationRateLimit(req, "feltus-design-ai", LOCAL_DEV_MODE ? 200 : 10, 60 * 60 * 1000);
+          const aiLimit = consumeCodeAIRateLimit(req, "feltus-design-ai");
           if (!aiLimit.allowed) { sendRateLimitResponse(res, aiLimit); return true; }
           const { ai, policy } = await createConfiguredAI();
           if (!policy.sendProjectContext) throw Object.assign(new Error("The AI trust policy does not allow sending application design context."), { status: 403, code: "AI_CODE_CONTEXT_NOT_APPROVED" });
@@ -3973,7 +3986,7 @@ async function handleFeltusCodeRequest(req, res, url) {
       send(res, 200, result); return true;
     }
     if (["/api/code/ai/architect", "/api/code/ai/change-set", "/api/code/ai/studio-agent", "/api/code/ai/productionize"].includes(route) && method === "POST") {
-      const aiLimit = consumeOperationRateLimit(req, "feltus-code-ai", LOCAL_DEV_MODE ? 200 : 10, 60 * 60 * 1000);
+      const aiLimit = consumeCodeAIRateLimit(req, "feltus-code-ai");
       if (!aiLimit.allowed) { sendRateLimitResponse(res, aiLimit); return true; }
       const prompt = String(body.prompt || "").trim();
       if (!prompt || prompt.length > 8000) { send(res, 400, { code: "INVALID_CODE_PROMPT", error: "Prompt must contain 1 to 8000 characters." }); return true; }
@@ -4149,7 +4162,7 @@ async function handleFeltusCodeRequest(req, res, url) {
       return true;
     }
     if (route === "/api/code/ai/plan" || route === "/api/code/ai/plan/stream" || route === "/api/code/ai/edit" || route === "/api/code/ai/agent") {
-      const aiLimit = consumeOperationRateLimit(req, "feltus-code-ai", LOCAL_DEV_MODE ? 200 : 10, 60 * 60 * 1000);
+      const aiLimit = consumeCodeAIRateLimit(req, "feltus-code-ai");
       if (!aiLimit.allowed) { sendRateLimitResponse(res, aiLimit); return true; }
       const prompt = String(body.prompt || "").trim();
       if (!prompt || prompt.length > 8000) { send(res, 400, { code: "INVALID_CODE_PROMPT", error: "Prompt must contain 1 to 8000 characters." }); return true; }

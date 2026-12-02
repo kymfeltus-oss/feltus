@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AI_CAPABILITIES, routeModel } from "../src/lib/feltus-ai-router.js";
-import { resolveAIEndpointPolicy } from "../src/lib/feltus-ai-policy.js";
+import { AI_RATE_LIMIT_WINDOW_MS, consumeAIRateLimit, DEFAULT_AI_RATE_LIMIT_MAX, resolveAIEndpointPolicy, resolveAIRateLimit } from "../src/lib/feltus-ai-policy.js";
 import { loadAuthorizedAIHistory } from "../src/lib/feltus-ai-history.js";
 import {
   appendCodebaseBlueprintToSystemPrompt,
@@ -761,6 +761,65 @@ check("request trace IDs and expensive-operation rate limits", () => {
   assert.match(server, /"document-upload",\s*20,\s*60 \* 60 \* 1000/);
   assert.match(server, /"document-processing",\s*30,\s*60 \* 60 \* 1000/);
   assert.match(server, /Retry-After/);
+});
+
+check("FELTUS CODE AI rate limit defaults to 10/hour and honours FELTUS_AI_RATE_LIMIT_MAX", () => {
+  // Same fixed-window rule as consumeOperationRateLimit in src/server.js: allow while count < maximum.
+  function windowLimiter() {
+    const calls = [];
+    let count = 0;
+    return {
+      calls,
+      consume(maximum, windowMs) {
+        calls.push({ maximum, windowMs });
+        if (count >= maximum) return { allowed: false, retryAfterSeconds: Math.ceil(windowMs / 1000) };
+        count += 1;
+        return { allowed: true, retryAfterSeconds: 0 };
+      }
+    };
+  }
+  function allowedOf(limit, attempts) {
+    const limiter = windowLimiter();
+    const results = Array.from({ length: attempts }, () => consumeAIRateLimit(limit, limiter.consume));
+    return { allowed: results.filter(result => result.allowed).length, last: results.at(-1), limiter };
+  }
+
+  assert.equal(DEFAULT_AI_RATE_LIMIT_MAX, 10);
+  assert.equal(AI_RATE_LIMIT_WINDOW_MS, 60 * 60 * 1000);
+  for (const unset of [undefined, null, "", "   "]) {
+    const limit = resolveAIRateLimit(unset);
+    assert.deepEqual({ ...limit }, { maximum: 10, unlimited: false, configured: false }, `unset value ${JSON.stringify(unset)} keeps the default`);
+  }
+  const defaults = allowedOf(resolveAIRateLimit(undefined), 11);
+  assert.equal(defaults.allowed, 10, "default allows exactly 10 AI requests per hour");
+  assert.equal(defaults.last.allowed, false, "the 11th default request is rejected");
+  assert.ok(defaults.last.retryAfterSeconds > 0, "rejections carry Retry-After");
+  assert.ok(defaults.limiter.calls.every(call => call.maximum === 10 && call.windowMs === 3600000), "the default uses the hourly window");
+
+  for (const disabled of ["0", "unlimited", " UNLIMITED "]) {
+    const limit = resolveAIRateLimit(disabled);
+    assert.equal(limit.unlimited, true, `${disabled} disables the limit`);
+    const result = allowedOf(limit, 1000);
+    assert.equal(result.allowed, 1000, `${disabled} allows unlimited AI requests`);
+    assert.equal(result.limiter.calls.length, 0, `${disabled} bypasses the limiter entirely`);
+  }
+
+  const custom = allowedOf(resolveAIRateLimit("500"), 501);
+  assert.equal(custom.allowed, 500, "a positive value sets the hourly limit");
+  assert.equal(custom.last.allowed, false);
+  assert.equal(resolveAIRateLimit("3", { fallback: 200 }).maximum, 3, "an explicit value overrides the local-development fallback");
+  assert.equal(resolveAIRateLimit(undefined, { fallback: 200 }).maximum, 200, "unset keeps the local-development fallback");
+  for (const invalid of ["-1", "1.5", "ten", "10abc", "99999999999999999999"]) {
+    assert.throws(() => resolveAIRateLimit(invalid), /FELTUS_AI_RATE_LIMIT_MAX must be a non-negative integer/, `${invalid} is rejected instead of silently weakening the limit`);
+  }
+
+  assert.match(server, /const FELTUS_CODE_AI_RATE_LIMIT = resolveAIRateLimit\(process\.env\.FELTUS_AI_RATE_LIMIT_MAX, \{\s*fallback: LOCAL_DEV_MODE \? 200 : DEFAULT_AI_RATE_LIMIT_MAX\s*\}\)/);
+  assert.match(server, /function consumeCodeAIRateLimit\(req, action\) \{\s*return consumeAIRateLimit\(FELTUS_CODE_AI_RATE_LIMIT, \(maximum, windowMs\) => consumeOperationRateLimit\(req, action, maximum, windowMs\)\);/);
+  assert.equal((server.match(/consumeCodeAIRateLimit\(req, "feltus-code-ai"\)/g) || []).length, 2, "both FELTUS CODE AI route groups use the configurable limit");
+  assert.match(server, /consumeCodeAIRateLimit\(req, "feltus-design-ai"\)/, "Design Studio AI uses the configurable limit");
+  assert.doesNotMatch(server, /LOCAL_DEV_MODE \? 200 : 10/, "no hardcoded FELTUS CODE AI limits remain");
+  assert.match(server, /"ai-inference",\s*20,\s*60_000/, "the separate AI inference limit is unchanged");
+  assert.match(fs.readFileSync(path.join(root, ".env.example"), "utf8"), /^# FELTUS_AI_RATE_LIMIT_MAX=10\r?$/m);
 });
 
 check("current API route inventory covers server handlers", () => {

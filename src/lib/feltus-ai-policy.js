@@ -21,6 +21,30 @@ export function parseAIConfigBoolean(value, name, fallback) {
   throw new Error(`${name} must be true or false.`);
 }
 
+export const DEFAULT_AI_RATE_LIMIT_MAX = 10;
+export const AI_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
+
+// FELTUS_AI_RATE_LIMIT_MAX: hourly AI requests per user for FELTUS CODE AI routes.
+//   unset/empty -> fallback (10 by default; callers may pass a local-development fallback)
+//   0 or "unlimited" -> no AI rate limit for this environment
+//   positive integer -> that hourly limit
+// Anything else is a configuration error, matching the other AI settings here.
+export function resolveAIRateLimit(value, { fallback = DEFAULT_AI_RATE_LIMIT_MAX } = {}) {
+  const raw = value === undefined || value === null ? "" : String(value).trim().toLowerCase();
+  if (!raw) return Object.freeze({ maximum: fallback, unlimited: false, configured: false });
+  if (raw === "0" || raw === "unlimited") return Object.freeze({ maximum: null, unlimited: true, configured: true });
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+    throw new Error("FELTUS_AI_RATE_LIMIT_MAX must be a non-negative integer or \"unlimited\".");
+  }
+  return Object.freeze({ maximum: Number(raw), unlimited: false, configured: true });
+}
+
+// Applies a resolved AI limit through the caller's fixed-window limiter.
+export function consumeAIRateLimit(limit, consume) {
+  if (limit?.unlimited === true) return { allowed: true, retryAfterSeconds: 0, unlimited: true };
+  return consume(limit.maximum, AI_RATE_LIMIT_WINDOW_MS);
+}
+
 function isPrivateIPv4(address) {
   const octets = address.split(".").map(Number);
   if (octets.length !== 4 || octets.some(value => !Number.isInteger(value) || value < 0 || value > 255)) {
