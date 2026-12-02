@@ -183,7 +183,8 @@ check("FELTUS CODE AI grounds every action in server-read selected files", () =>
 });
 
 check("FELTUS Build Studio reviews changes and fails closed without isolated preview", () => {
-  assert.match(server, /runStudioAgent\(/);
+  assert.match(server, /runCodexAgentLoop\(/);
+  assert.match(server, /review: async \(\{ changeSet \}\) => \(await handlers\.reviewChangeSet/);
   assert.match(server, /allowedTasks\.includes\(selectedTask\)/);
   assert.match(codeTaskRunner, /runAgainstChangeSet/);
   assert.match(codeStudioWeb, /function renderChangeSet\(changeSet, \{ readOnly = false \} = \{\}\)/);

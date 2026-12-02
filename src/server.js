@@ -27,9 +27,11 @@ import {
 import { createPortableApplicationExport } from "./feltus-code/server/portable-export.mjs";
 import { createFeltusCodeAIGateway } from "./feltus-code/server/ai-gateway.mjs";
 import { runValidatedAgent } from "./feltus-code/server/agent-workflow.mjs";
-import { assertNoSymlinkTraversal } from "./feltus-code/server/security.mjs";
+import { assertNoSymlinkTraversal, redactSecrets } from "./feltus-code/server/security.mjs";
 import { buildStudioContext } from "./feltus-code/server/studio-context.mjs";
-import { runStudioAgent } from "./feltus-code/server/studio-workflow.mjs";
+import { createAgentEventStream, runCodexAgentLoop } from "./feltus-code/server/studio-workflow.mjs";
+import { createWorkspaceTools } from "./feltus-code/server/agent.mjs";
+import { normalizeApprovalMode } from "./feltus-code/server/change-set.mjs";
 import { createPreviewManager } from "./feltus-code/server/preview-manager.mjs";
 import { createDockerPreviewLauncher } from "./feltus-code/server/docker-preview-runner.mjs";
 import { isLocalSourceSeedingEnabled, seedLocalCodeWorkspace } from "./feltus-code/server/local-source-seeder.mjs";
@@ -2529,6 +2531,7 @@ function codePermissionForRequest(route, method) {
   if (route.startsWith("/api/code/productionization")) return "canRunAgent";
   if (route === "/api/code/preview/errors") return "canViewCode";
   if (route === "/api/code/task" || route.startsWith("/api/code/preview/")) return "canUseTerminal";
+  if (route === "/api/code/threads") return "canRunAgent";
   if (route.startsWith("/api/code/ai/") && !route.endsWith("/apply")) return "canRunAgent";
   if (route === "/api/code/change-set/apply" || route === "/api/code/change-set/undo" || route === "/api/code/change-set/reject" || route === "/api/code/ai/apply") return "canApplyAIChanges";
   return "canEditCode";
@@ -2594,6 +2597,119 @@ async function loadCodeActivity(appId, limit = 30) {
   });
   if (result.status < 200 || result.status >= 300) return [];
   return Array.isArray(result.data) ? result.data : [];
+}
+
+const CODE_THREAD_HISTORY_LIMIT = 20;
+const CODE_THREAD_EVENT_LIMIT = 48;
+
+function codeThreadRecord(value, { maxString = 12000, maxArray = CODE_THREAD_EVENT_LIMIT } = {}) {
+  if (typeof value === "string") return redactSecrets(value).slice(0, maxString);
+  if (Array.isArray(value)) return value.slice(0, maxArray).map(item => codeThreadRecord(item, { maxString, maxArray }));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, codeThreadRecord(item, { maxString, maxArray })]));
+  }
+  return value;
+}
+
+// FELTUS CODE threads are project-scoped conversation state stored inside the app's single
+// ACTIVE feltus_code_sessions row (one active session per app owner is enforced by index).
+// Each thread is identified by details.thread_id on feltus_code_actions, so no migration is
+// needed and every read stays scoped to the authorized app and the current actor.
+async function listCodeThreads(app, { limit = 50 } = {}) {
+  const actorId = activeSession()?.user?.id;
+  if (!actorId) throw Object.assign(new Error("Authentication required."), { status: 401, code: "AUTH_REQUIRED" });
+  const result = await tableRequest("feltus_code_actions", "GET", {
+    query:
+      "?select=id,summary,details,created_at" +
+      "&app_id=eq." + encodeURIComponent(app.id) +
+      "&actor_id=eq." + encodeURIComponent(actorId) +
+      "&action_type=eq.ai.thread.create" +
+      "&order=created_at.desc&limit=" + Math.min(Math.max(Number(limit) || 50, 1), 100)
+  });
+  if (result.status < 200 || result.status >= 300) throw Object.assign(new Error("FELTUS CODE thread storage is unavailable."), { status: result.status, code: "CODE_THREAD_STORAGE_UNAVAILABLE" });
+  return (Array.isArray(result.data) ? result.data : [])
+    .filter(row => UUID_PATTERN.test(String(row.details?.thread_id || "")))
+    .map(row => ({
+      id: row.details.thread_id,
+      title: codeThreadRecord(String(row.details?.title || row.summary || "Coding thread"), { maxString: 120 }),
+      created_at: row.created_at || null
+    }));
+}
+
+async function createCodeThread(app, session, { title = "New coding thread" } = {}) {
+  const actorId = activeSession()?.user?.id;
+  if (!actorId) throw Object.assign(new Error("Authentication required."), { status: 401, code: "AUTH_REQUIRED" });
+  const thread = {
+    id: crypto.randomUUID(),
+    title: codeThreadRecord(String(title || "New coding thread").replace(/\s+/g, " "), { maxString: 120 }).trim() || "New coding thread",
+    created_at: new Date().toISOString()
+  };
+  await recordCodeAction(app, session, {
+    actionType: "ai.thread.create",
+    summary: thread.title,
+    details: { thread_id: thread.id, title: thread.title }
+  });
+  return thread;
+}
+
+async function resolveCodeThread(app, session, threadId, { prompt = "" } = {}) {
+  const requested = String(threadId || "").trim();
+  if (!requested) return createCodeThread(app, session, { title: String(prompt || "New coding thread").slice(0, 80) });
+  if (!UUID_PATTERN.test(requested)) throw Object.assign(new Error("Valid FELTUS CODE thread ID required."), { status: 400, code: "INVALID_CODE_THREAD_ID" });
+  const actorId = activeSession()?.user?.id;
+  if (!actorId) throw Object.assign(new Error("Authentication required."), { status: 401, code: "AUTH_REQUIRED" });
+  const result = await tableRequest("feltus_code_actions", "GET", {
+    query:
+      "?select=id,summary,details,created_at" +
+      "&app_id=eq." + encodeURIComponent(app.id) +
+      "&actor_id=eq." + encodeURIComponent(actorId) +
+      "&action_type=eq.ai.thread.create" +
+      "&details->>thread_id=eq." + encodeURIComponent(requested) +
+      "&limit=1"
+  });
+  const row = Array.isArray(result.data) ? result.data[0] : null;
+  if (result.status < 200 || result.status >= 300 || !row || row.details?.thread_id !== requested) {
+    throw Object.assign(new Error("FELTUS CODE thread was not found."), { status: 404, code: "CODE_THREAD_NOT_FOUND" });
+  }
+  return { id: requested, title: String(row.details?.title || row.summary || "Coding thread").slice(0, 120), created_at: row.created_at || null };
+}
+
+async function loadCodeThreadHistory(app, threadId, { limit = CODE_THREAD_HISTORY_LIMIT } = {}) {
+  const actorId = activeSession()?.user?.id;
+  if (!threadId || !actorId || !UUID_PATTERN.test(String(threadId))) return [];
+  const result = await tableRequest("feltus_code_actions", "GET", {
+    query:
+      "?select=id,action_type,model,prompt,summary,result_status,details,created_at" +
+      "&app_id=eq." + encodeURIComponent(app.id) +
+      "&actor_id=eq." + encodeURIComponent(actorId) +
+      "&action_type=eq.ai.studio_agent" +
+      "&details->>thread_id=eq." + encodeURIComponent(threadId) +
+      "&order=created_at.desc&limit=" + Math.min(Math.max(Number(limit) || CODE_THREAD_HISTORY_LIMIT, 1), CODE_THREAD_HISTORY_LIMIT)
+  });
+  if (result.status < 200 || result.status >= 300 || !Array.isArray(result.data)) return [];
+  return result.data.reverse().map(action => ({
+    id: action.id,
+    action_type: String(action.action_type || "").slice(0, 80),
+    prompt: codeThreadRecord(String(action.prompt || ""), { maxString: 8000 }),
+    summary: codeThreadRecord(String(action.summary || ""), { maxString: 4000 }),
+    result_status: String(action.result_status || "complete").slice(0, 32),
+    created_at: action.created_at || null,
+    details: codeThreadRecord(action.details && typeof action.details === "object" ? {
+      approval_mode: action.details.approval_mode || null,
+      validation_code: action.details.validation_code ?? null,
+      paths: Array.isArray(action.details.paths) ? action.details.paths.slice(0, 30) : [],
+      pending_paths: Array.isArray(action.details.pending_paths) ? action.details.pending_paths.slice(0, 30) : [],
+      tool_events: Array.isArray(action.details.tool_events) ? action.details.tool_events.slice(0, CODE_THREAD_EVENT_LIMIT) : [],
+      undo_token: action.details.undo_token || null
+    } : {})
+  }));
+}
+
+function codeThreadMessages(history) {
+  return history.flatMap(turn => [
+    { role: "user", content: turn.prompt },
+    { role: "assistant", content: turn.summary || "Agent turn complete.", undo_token: turn.details?.undo_token || null }
+  ]).filter(message => message.content);
 }
 
 async function loadCodeCheckpoints(appId) {
@@ -2960,6 +3076,7 @@ async function handleFeltusCodeRequest(req, res, url) {
   if (!limit.allowed) { sendRateLimitResponse(res, limit); return true; }
 
   let codePlanStreamStarted = false;
+  let codeAgentStream = null;
   try {
     const body = method === "GET" ? {} : await readBody(req, 2 * 1024 * 1024);
     const previewProxyMatch = /^\/api\/code\/preview\/proxy\/([0-9a-f-]{36})(\/.*)?$/i.exec(url.pathname);
@@ -3564,8 +3681,21 @@ async function handleFeltusCodeRequest(req, res, url) {
         preview: preview.status(),
         taskState: input.task_state,
         recentActions,
-        currentVersion
+        currentVersion,
+        threadHistory: input.thread_history
       });
+    }
+    if (route === "/api/code/threads" && method === "GET") {
+      const threads = await listCodeThreads(app);
+      const requestedThread = String(url.searchParams.get("thread_id") || "").trim();
+      if (requestedThread) await resolveCodeThread(app, null, requestedThread);
+      const threadId = requestedThread || threads[0]?.id || null;
+      const messages = requestedThread ? codeThreadMessages(await loadCodeThreadHistory(app, requestedThread)) : [];
+      send(res, 200, { ok: true, threads, thread_id: threadId, messages }); return true;
+    }
+    if (route === "/api/code/threads" && method === "POST") {
+      const thread = await createCodeThread(app, session, { title: body.title });
+      send(res, 200, { ok: true, thread }); return true;
     }
     if (route === "/api/code/context" && method === "GET") {
       const [context, checkpoints] = await Promise.all([studioContext(), loadCodeCheckpoints(app.id)]);
@@ -3883,15 +4013,29 @@ async function handleFeltusCodeRequest(req, res, url) {
       const installed = await ai.listModels();
       const requestedModel = String(body.model || ai.model);
       if (!installed.some(model => model.name === requestedModel)) { send(res, 400, { code: "FELTUS_AI_MODEL_NOT_INSTALLED", error: "Selected model is not available on the configured FELTUS AI runtime." }); return true; }
+      const studioAgentRoute = route.endsWith("/studio-agent");
+      let approvalMode = null;
+      let codeThread = null;
+      let threadHistory = [];
+      if (studioAgentRoute) {
+        approvalMode = normalizeApprovalMode(body.approval_mode);
+        codeThread = await resolveCodeThread(app, session, body.thread_id, { prompt });
+        threadHistory = await loadCodeThreadHistory(app, codeThread.id);
+        if (String(req.headers.accept || "").toLowerCase().includes("text/event-stream")) {
+          codeAgentStream = createAgentEventStream(res);
+        }
+      }
       const context = await studioContext({
         prompt,
         paths: selectedPaths,
         open_paths: openPaths,
         selected_text: body.selected_text,
         context_refs: contextReferences,
-        task_state: body.task_state
+        task_state: body.task_state,
+        thread_history: threadHistory
       });
-      const handlers = createFeltusCodeHandlers({ repoRoot, aiGateway: createFeltusCodeAIGateway(ai) });
+      const aiGateway = createFeltusCodeAIGateway(ai);
+      const handlers = createFeltusCodeHandlers({ repoRoot, aiGateway });
       let result;
       let actionType;
       if (route.endsWith("/architect")) {
@@ -3908,57 +4052,50 @@ async function handleFeltusCodeRequest(req, res, url) {
         const selectedTask = String(body.task || taskCatalog.default_task || "");
         const allowedTasks = taskCatalog.tasks || [];
         const knownUnavailable = (taskCatalog.unavailable || []).some(item => item.task === selectedTask);
-        if (!selectedTask) throw Object.assign(new Error("No applicable validation task is available for this project."), { status: 400, code: "TASK_UNAVAILABLE" });
-        if (!allowedTasks.includes(selectedTask) && !knownUnavailable) throw Object.assign(new Error("Task is not allowlisted."), { status: 400, code: "TASK_NOT_ALLOWED" });
+        if (body.task && !allowedTasks.includes(selectedTask) && !knownUnavailable) throw Object.assign(new Error("Task is not allowlisted."), { status: 400, code: "TASK_NOT_ALLOWED" });
+        const capabilities = app.studio_access?.capabilities || {};
+        const canApply = body.auto_apply !== false && capabilities.canApplyAIChanges === true;
+        const tools = createWorkspaceTools({
+          repoRoot,
+          signal: requestSignal,
+          listTasks: async () => {
+            const catalog = await handlers.listTasks();
+            return { ...catalog, default_task: allowedTasks.includes(selectedTask) ? selectedTask : catalog.default_task };
+          },
+          runCommand: ({ task, changeSet, signal }) => handlers.runAgentCommand({ task, changeSet }, { signal }).then(value => value.result)
+        });
         result = {
           ok: true,
-          result: await runStudioAgent({
+          result: await runCodexAgentLoop({
             prompt,
             context,
+            aiGateway,
+            tools,
             model: requestedModel,
-            task: selectedTask,
-            plan: body.plan || null,
-            repairLimit: Math.min(Math.max(Number(body.repair_limit ?? 2), 0), 2),
+            approvalMode,
+            canApply,
+            canRunCommands: capabilities.canUseTerminal === true,
+            threadId: codeThread.id,
             signal: requestSignal,
-            architect: input => handlers.aiArchitect(input, { signal: requestSignal }).then(value => value.result),
-            propose: input => handlers.aiChangeSet({
-              ...input,
-              prompt: input.previousChangeSet
-                ? `${input.prompt}\n\nPrevious proposed change set:\n${JSON.stringify(input.previousChangeSet)}`
-                : input.prompt
-            }, { signal: requestSignal }).then(value => value.result),
-            validate: ({ task, changeSet, signal }) => handlers.validateChangeSet({ task, changeSet }, { signal }).then(value => value.result),
-            ...(body.auto_apply !== false && app.studio_access?.capabilities?.canApplyAIChanges === true
-              ? {
-                  apply: async ({ changeSet, signal }) => {
-                    if (!changeSet.operations.every(operation => ["create", "update"].includes(operation.type))) return null;
-                    const [reviewed, contractReview] = await Promise.all([
-                      handlers.reviewChangeSet({ changeSet }),
-                      handlers.classifyChangeSetContracts({ changeSet })
-                    ]);
-                    if (
-                      (contractReview.result.blocked_operations || []).length ||
-                      (contractReview.result.review_required_operations || []).length
-                    ) {
-                      return null;
-                    }
-                    const applied = await handlers.applyChangeSet({ changeSet }, { signal });
-                    const appliedResult = applied.result;
-                    await recordCodeAction(app, session, {
-                      actionType: "ai.change_set.apply",
-                      summary: appliedResult.summary,
-                      details: {
-                        change_set_id: appliedResult.change_set_id,
-                        paths: appliedResult.applied.map(operation => operation.path),
-                        validation_task: selectedTask,
-                        validation_code: 0,
-                        undo_token: appliedResult.undo_token
-                      }
-                    });
-                    return { ...appliedResult, review: reviewed.result };
-                  }
+            onEvent: event => codeAgentStream?.send(event),
+            review: async ({ changeSet }) => (await handlers.reviewChangeSet({ changeSet })).result,
+            classifyContracts: async ({ changeSet }) => (await handlers.classifyChangeSetContracts({ changeSet })).result,
+            apply: async ({ changeSet, selectedIds, signal }) => {
+              const applied = await handlers.applyChangeSet({ changeSet, selectedIds }, { signal });
+              const appliedResult = applied.result;
+              await recordCodeAction(app, session, {
+                actionType: "ai.change_set.apply",
+                summary: appliedResult.summary,
+                details: {
+                  change_set_id: appliedResult.change_set_id,
+                  paths: appliedResult.applied.map(operation => operation.path),
+                  thread_id: codeThread.id,
+                  approval_mode: approvalMode,
+                  undo_token: appliedResult.undo_token
                 }
-              : {})
+              });
+              return appliedResult;
+            }
           })
         };
         actionType = "ai.studio_agent";
@@ -3988,11 +4125,27 @@ async function handleFeltusCodeRequest(req, res, url) {
           change_set_id: changeSet?.id || null,
           change_set_sha256: value?.productionization?.change_set_sha256 || null,
           proposal_type: value?.productionization?.proposal_type || null,
-          contract_review: value?.productionization?.contract_review || null
+          contract_review: value?.productionization?.contract_review || null,
+          ...(studioAgentRoute ? {
+            thread_id: codeThread.id,
+            approval_mode: value?.approval_mode || approvalMode,
+            turns: value?.turns || 0,
+            tool_events: Array.isArray(value?.tool_events) ? value.tool_events.slice(0, 48) : [],
+            undo_token: value?.applied?.undo_token || null,
+            applied_paths: value?.applied?.applied?.map(operation => operation.path) || [],
+            pending_paths: value?.pending_approval?.change_set?.operations?.map(operation => operation.path) || [],
+            pending_commands: value?.pending_commands || [],
+            blocker: value?.blocker || null
+          } : {})
         }
       });
       await recordUsage({ appId: app.id, category: "AI", operation: `code.${actionType}`, model: requestedModel, requestId: requestContext.getStore()?.requestId, inputUnits: usage.input_tokens || 0, outputUnits: usage.output_tokens || 0 });
-      send(res, 200, { ...result, model: requestedModel, request_id: requestContext.getStore()?.requestId });
+      if (codeAgentStream) {
+        const { events: _streamedEvents, ...streamedResult } = value || {};
+        codeAgentStream.completed({ ok: true, result: streamedResult, model: requestedModel, thread_id: codeThread.id, request_id: requestContext.getStore()?.requestId || null });
+        return true;
+      }
+      send(res, 200, { ...result, ...(codeThread ? { thread_id: codeThread.id } : {}), model: requestedModel, request_id: requestContext.getStore()?.requestId });
       return true;
     }
     if (route === "/api/code/ai/plan" || route === "/api/code/ai/plan/stream" || route === "/api/code/ai/edit" || route === "/api/code/ai/agent") {
@@ -4079,6 +4232,17 @@ async function handleFeltusCodeRequest(req, res, url) {
     send(res, 404, { code: "CODE_ROUTE_NOT_FOUND", error: "FELTUS CODE route not found." });
     return true;
   } catch (error) {
+    if (codeAgentStream) {
+      const status = Number.isInteger(error?.status) ? error.status : 500;
+      codeAgentStream.error({
+        ok: false,
+        code: error?.code || "FELTUS_CODE_REQUEST_FAILED",
+        error: status >= 500 && !["REQUEST_CANCELLED", "AI_AGENT_INVALID_RESPONSE"].includes(error?.code) ? "FELTUS CODE agent failed." : error?.message || "FELTUS CODE agent failed.",
+        ...(error?.recovery ? { recovery: error.recovery } : {}),
+        request_id: requestContext.getStore()?.requestId || null
+      });
+      return true;
+    }
     if (codePlanStreamStarted) {
       if (!res.writableEnded && !res.destroyed) {
         const status = Number.isInteger(error?.status) ? error.status : 500;

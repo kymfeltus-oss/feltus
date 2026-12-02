@@ -549,6 +549,16 @@ export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, v
       result: await getAgent().architectPlan({ prompt, context, model, signal })
     }),
     aiDesignProposal: async input => ({ ok: true, result: await getAgent().proposeDesignChanges(input) }),
+    // Agent run_command: allowlisted tasks only, always in an isolated validation copy.
+    // Staged agent edits are overlaid onto that copy; the real workspace is never touched.
+    runAgentCommand: async ({ task, changeSet = null }, { signal } = {}) => {
+      if (signal?.aborted) throw Object.assign(new Error("Agent command was cancelled."), { code: "REQUEST_CANCELLED" });
+      if (changeSet?.operations?.length) {
+        await reviewChangeSet({ repoRoot, changeSet });
+        return { ok: true, result: await tasks.runAgainstChangeSet(task, changeSet, { signal }) };
+      }
+      return { ok: true, result: await tasks.runIsolated(task, { signal }) };
+    },
     aiChangeSet: async ({ prompt, context, plan, model, mode, previousChangeSet, repairValidation }, { signal } = {}) => ({
       ok: true,
       result: await getAgent().proposeChangeSet({ prompt, context, plan, model, mode, previousChangeSet, repairValidation, signal })

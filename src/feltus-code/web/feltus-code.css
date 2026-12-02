@@ -973,3 +973,34 @@ footer,
     background: #eeeafe;
   }
 }
+
+/* FELTUS CODE agent loop: threads, approval mode, and live execution timeline */
+.code-thread-controls { display: flex; align-items: center; gap: 6px; }
+.code-thread-history { position: relative; }
+.code-thread-history > summary { min-height: 32px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 7px; color: #dce3f2; background: #151a2b; cursor: pointer; list-style: none; font-size: 12px; }
+.code-thread-history > summary::-webkit-details-marker { display: none; }
+.code-thread-history[open] > select { position: absolute; z-index: 40; top: calc(100% + 6px); right: 0; width: min(320px, 80vw); padding: 6px; border: 1px solid var(--border); border-radius: 8px; color: #edf1fa; background: var(--surface-2); }
+.approval-mode-control { display: flex; flex: 0 0 auto; flex-direction: column; gap: 2px; color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .04em; }
+.approval-mode-control select { min-height: 30px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 8px; color: #edf1fa; background: var(--surface-2); font-size: 12px; text-transform: none; letter-spacing: 0; }
+.agent-execution { margin: 10px 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.agent-execution .mini-heading { justify-content: space-between; margin-bottom: 8px; }
+.agent-execution-list { display: grid; gap: 6px; }
+.agent-execution-step { border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
+.agent-execution-step > summary { display: flex; align-items: center; gap: 8px; padding: 7px 10px; cursor: pointer; list-style: none; }
+.agent-execution-step > summary::-webkit-details-marker { display: none; }
+.agent-execution-step > summary small { overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+.agent-execution-badge { flex: 0 0 auto; min-width: 26px; padding: 1px 7px; border-radius: 999px; color: #c9d1e6; background: var(--surface-3); font-size: 11px; font-variant-numeric: tabular-nums; text-align: center; }
+.agent-execution-step.complete .agent-execution-badge { color: #0b0e14; background: var(--green); }
+.agent-execution-step.failed .agent-execution-badge { color: #0b0e14; background: var(--danger); }
+.agent-execution-step.paused .agent-execution-badge { color: #0b0e14; background: #f2cc60; }
+.agent-execution-output { max-height: 320px; margin: 0; padding: 10px 12px; overflow: auto; border-top: 1px solid var(--border); color: #c9d1e6; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+.agent-execution-output:empty { display: none; }
+.agent-execution-step.command { border-color: #2b3040; background: #05070d; }
+.agent-execution-step.command .agent-execution-output { color: #d7f5e3; background: #020308; }
+.agent-execution-step.command.failed .agent-execution-output { color: #ffd2d7; }
+.agent-execution-step.file-diff .agent-execution-output { color: #dce3f2; }
+.agent-execution-approve { margin: 0 12px 10px; }
+@media (max-width: 760px) {
+  .code-thread-history > summary, #new-code-thread { min-height: 30px; padding: 4px 8px; font-size: 10px; }
+  .approval-mode-control span { display: none; }
+}

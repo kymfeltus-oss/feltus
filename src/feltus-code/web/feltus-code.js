@@ -29,6 +29,10 @@ const state = {
   changeSet: null,
   selectedChangeIds: new Set(),
   contextReferences: [],
+  approvalMode: "auto_edit",
+  codeThreadId: null,
+  codeThreads: [],
+  executionSteps: new Map(),
   aiRequest: null,
   taskRequest: null,
   context: null,
@@ -737,8 +741,315 @@ function requestBody(prompt) {
     open_paths: openPaths(),
     selected_text: selectedText(),
     context_refs: state.contextReferences,
-    task_state: state.taskResult || null
+    task_state: state.taskResult || null,
+    approval_mode: state.approvalMode,
+    thread_id: state.codeThreadId || undefined
   };
+}
+
+function setApprovalMode(value) {
+  const mode = ["suggest", "auto_edit", "full_auto"].includes(value) ? value : "auto_edit";
+  state.approvalMode = mode;
+  const control = $("approval-mode");
+  if (control) control.value = mode;
+  updateContextChips();
+}
+
+function threadTitle(thread) {
+  const title = String(thread?.title || thread?.summary || "Untitled thread").trim();
+  return title.slice(0, 72) || "Untitled thread";
+}
+
+function renderCodeThreads() {
+  const select = $("code-thread-select");
+  if (!select) return;
+  const selected = state.codeThreadId || "";
+  select.replaceChildren();
+  const current = document.createElement("option");
+  current.value = "";
+  current.textContent = state.codeThreads.length ? "Choose a thread" : "Current thread";
+  select.append(current);
+  for (const thread of state.codeThreads) {
+    if (!thread?.id) continue;
+    const option = document.createElement("option");
+    option.value = thread.id;
+    option.textContent = threadTitle(thread);
+    select.append(option);
+  }
+  select.value = selected;
+}
+
+function clearThreadPresentation() {
+  const conversation = $("conversation");
+  conversation?.querySelectorAll(".chat-message, #chat-progress").forEach(node => node.remove());
+  resetExecutionTimeline();
+  renderPlan(null);
+  renderChangeSet(null);
+  state.applicationCreated = false;
+  state.undo = null;
+  $("undo-section").hidden = true;
+  $("chat-welcome").hidden = false;
+}
+
+function rememberCodeThread(thread) {
+  if (!thread?.id) return;
+  state.codeThreadId = thread.id;
+  const index = state.codeThreads.findIndex(item => item.id === thread.id);
+  if (index >= 0) state.codeThreads[index] = { ...state.codeThreads[index], ...thread };
+  else state.codeThreads.unshift(thread);
+  renderCodeThreads();
+}
+
+function renderPersistedMessages(messages) {
+  if (!Array.isArray(messages)) return;
+  for (const message of messages) {
+    const role = message?.role === "assistant" ? "assistant" : "user";
+    appendMessage(role, role === "assistant" ? "FELTUS CODE" : "You", message?.content || message?.summary || "");
+  }
+}
+
+async function loadCodeThreads({ includeCurrent = false } = {}) {
+  try {
+    const suffix = includeCurrent && state.codeThreadId ? `?thread_id=${encodeURIComponent(state.codeThreadId)}` : "";
+    const result = await api(projectQuery(`/api/code/threads${suffix}`));
+    state.codeThreads = Array.isArray(result.threads) ? result.threads : [];
+    if (!state.codeThreadId && result.thread_id) state.codeThreadId = result.thread_id;
+    renderCodeThreads();
+    if (includeCurrent && Array.isArray(result.messages)) {
+      clearThreadPresentation();
+      renderPersistedMessages(result.messages);
+    }
+  } catch {
+    // Threads are an enhancement: older servers remain usable while they roll out.
+    renderCodeThreads();
+  }
+}
+
+async function createCodeThread() {
+  const result = await api(projectQuery("/api/code/threads"), {
+    method: "POST",
+    body: JSON.stringify({ app_id: projectId, title: "New coding thread" })
+  });
+  const thread = result.thread || result;
+  rememberCodeThread(thread);
+  clearThreadPresentation();
+  setStatus("New coding thread started.");
+}
+
+async function selectCodeThread(threadId) {
+  state.codeThreadId = threadId || null;
+  renderCodeThreads();
+  if (!state.codeThreadId) return clearThreadPresentation();
+  await loadCodeThreads({ includeCurrent: true });
+  setStatus("Coding thread selected.");
+}
+
+function resetExecutionTimeline() {
+  state.executionSteps.clear();
+  const panel = $("agent-execution");
+  const list = $("agent-execution-list");
+  if (list) list.replaceChildren();
+  if (panel) panel.hidden = true;
+  const label = $("agent-execution-state");
+  if (label) label.textContent = "Waiting";
+}
+
+function safeExecutionText(value, limit = 8000) {
+  if (value === undefined || value === null || value === "") return "";
+  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  return text.length > limit ? `${text.slice(0, limit)}\n…output truncated` : text;
+}
+
+function toolTitle(tool) {
+  const labels = {
+    list_files: "Listed files",
+    search_code: "Searched codebase",
+    read_file: "Read file",
+    edit_file: "Edited file",
+    write_file: "Wrote file",
+    delete_file: "Proposed deletion",
+    run_command: "Ran command",
+    apply: "Applied changes"
+  };
+  return labels[tool] || String(tool || "Agent action").replaceAll("_", " ");
+}
+
+function eventBody(data) {
+  if (data?.diff) return safeExecutionText(data.diff);
+  if (data?.tool === "run_command" && (data?.stdout || data?.stderr || data?.status)) {
+    const header = `$ ${data.task_or_cmd || "task"}`;
+    const status = data.status === "approval_required" ? "\nPaused: this command needs your approval." : "";
+    return safeExecutionText([header + status, data.stdout, data.stderr].filter(Boolean).join("\n"));
+  }
+  return safeExecutionText(
+    data?.stdout || data?.stderr || data?.snippet || data?.summary || data?.message || data?.result || data?.arguments || data?.input || ""
+  );
+}
+
+function executionBadge(type, data) {
+  if (type === "agent.thinking") return "…";
+  if (type === "tool.call") return "→";
+  if (type === "file.diff") return data?.operation === "delete" ? "−" : `+${Number(data?.added) || 0}/−${Number(data?.removed) || 0}`;
+  if (data?.status === "approval_required") return "⏸";
+  if (data?.error) return "!";
+  if (Number.isFinite(Number(data?.code)) && data?.code !== null) return Number(data.code) === 0 ? "exit 0" : `exit ${data.code}`;
+  return "✓";
+}
+
+function addExecutionStep(type, data = {}) {
+  const panel = $("agent-execution");
+  const list = $("agent-execution-list");
+  if (!panel || !list) return;
+  panel.hidden = false;
+  $("chat-welcome").hidden = true;
+  const tool = data.tool || data.name || data.tool_name;
+  const callId = String(data.call_id || data.tool_call_id || data.id || `${type}-${state.executionSteps.size + 1}`);
+  let step = state.executionSteps.get(callId);
+  if (!step) {
+    step = document.createElement("details");
+    step.className = `agent-execution-step ${type.replaceAll(".", "-")}`;
+    const summary = document.createElement("summary");
+    const badge = document.createElement("span");
+    badge.className = "agent-execution-badge";
+    const label = document.createElement("strong");
+    const meta = document.createElement("small");
+    const output = document.createElement("pre");
+    output.className = "agent-execution-output";
+    summary.append(badge, label, meta);
+    step.append(summary, output);
+    list.append(step);
+    state.executionSteps.set(callId, step);
+  }
+  const badge = step.querySelector(".agent-execution-badge");
+  const label = step.querySelector("strong");
+  const meta = step.querySelector("small");
+  const output = step.querySelector("pre");
+  const isCommand = tool === "run_command";
+  badge.textContent = executionBadge(type, data);
+  label.textContent = type === "agent.thinking" ? "Thinking" : type === "turn.error" ? "Agent stopped" : toolTitle(tool);
+  meta.textContent = data.path || data.dir || data.query || data.task_or_cmd || data.command || (isCommand ? "Validation command" : "");
+  output.textContent = eventBody(data);
+  if (isCommand) step.classList.add("command");
+  if (type === "tool.result" || type === "file.diff") {
+    step.classList.add("complete");
+    const failed = data.error || (data.code !== null && data.code !== undefined && Number.isFinite(Number(data.code)) && Number(data.code) !== 0);
+    step.classList.toggle("failed", Boolean(failed));
+    step.classList.toggle("paused", data.status === "approval_required");
+    if (failed && isCommand) step.open = true;
+  }
+  if (type === "agent.thinking") step.open = true;
+  return step;
+}
+
+function updateStreamedChangeSet(changeSet) {
+  if (!changeSet?.operations?.length) return;
+  const count = changeSet.operations.length;
+  $("change-count").hidden = false;
+  $("change-count").textContent = count;
+}
+
+function renderPendingCommands(tasks = []) {
+  for (const task of Array.isArray(tasks) ? tasks : []) {
+    const step = addExecutionStep("tool.result", {
+      call_id: `pending-command-${task}`,
+      tool: "run_command",
+      task_or_cmd: task,
+      status: "approval_required",
+      stdout: "FELTUS CODE paused before running this command. Run it when you have reviewed the changes."
+    });
+    if (!step || step.querySelector(".agent-execution-approve")) continue;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "agent-execution-approve";
+    button.textContent = `Run ${task}`;
+    button.disabled = !state.capabilities.canUseTerminal;
+    button.onclick = () => runTask(task).catch(showError);
+    step.append(button);
+  }
+}
+
+function handleStudioAgentEvent(eventName, data = {}) {
+  const type = data?.event || data?.type || eventName || "message";
+  if (data?.thread_id) {
+    state.codeThreadId = data.thread_id;
+    renderCodeThreads();
+  }
+  if (type === "thread.started") {
+    const label = $("agent-execution-state");
+    if (label) label.textContent = "Running";
+    return;
+  }
+  if (["agent.thinking", "tool.call", "tool.result"].includes(type)) {
+    addExecutionStep(type, data);
+    const label = $("agent-execution-state");
+    if (label) label.textContent = type === "tool.result" ? "Working" : "Thinking";
+    return;
+  }
+  if (type === "file.diff") {
+    updateStreamedChangeSet(data.change_set || data.changeSet || data);
+    addExecutionStep(type, { ...data, tool: data.tool === "apply" ? "apply" : data.tool || "edit_file", summary: data.summary || "Updated proposed file diff" });
+    return;
+  }
+  if (type === "turn.completed") {
+    const label = $("agent-execution-state");
+    if (label) label.textContent = "Complete";
+    return;
+  }
+  if (type === "turn.error") {
+    const label = $("agent-execution-state");
+    if (label) label.textContent = "Needs attention";
+    addExecutionStep(type, { ...data, call_id: "turn-error", tool: "agent", error: data.code || "AGENT_FAILED", summary: data.error || data.message || "Agent request failed" });
+  }
+}
+
+function parseSseBlock(block) {
+  let event = "message";
+  const data = [];
+  for (const line of block.split(/\r?\n/)) {
+    if (line.startsWith("event:")) event = line.slice(6).trim();
+    else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+  }
+  if (!data.length) return null;
+  const raw = data.join("\n");
+  try { return { event, data: JSON.parse(raw) }; } catch { return { event, data: { message: raw } }; }
+}
+
+async function requestStudioAgentResponse(body, controller) {
+  const response = await fetch(projectQuery("/api/code/ai/studio-agent"), {
+    method: "POST",
+    credentials: "same-origin",
+    cache: "no-store",
+    signal: controller.signal,
+    headers: { Accept: "text/event-stream, application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  const contentType = response.headers.get("content-type") || "";
+  if (!response.ok) {
+    const payload = contentType.includes("application/json") ? await response.json().catch(() => ({})) : {};
+    throw Object.assign(new Error(payload.error || `Request failed (${response.status}).`), { code: payload.code, requestId: payload.request_id });
+  }
+  if (!contentType.includes("text/event-stream")) return response.json();
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("FELTUS CODE did not provide an agent event stream.");
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let completed = null;
+  while (true) {
+    const { done, value } = await reader.read();
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+    const blocks = buffer.split(/\r?\n\r?\n/);
+    buffer = blocks.pop() || "";
+    for (const block of blocks) {
+      const frame = parseSseBlock(block);
+      if (!frame) continue;
+      handleStudioAgentEvent(frame.event, frame.data);
+      if (frame.event === "turn.error") throw Object.assign(new Error(frame.data?.error || frame.data?.message || "FELTUS CODE agent failed."), { code: frame.data?.code, requestId: frame.data?.request_id });
+      if (frame.event === "turn.completed") completed = frame.data?.result ? { ...frame.data, result: frame.data.result } : frame.data;
+    }
+    if (done) break;
+  }
+  if (!completed?.result) throw new Error("FELTUS CODE agent stream ended before completion.");
+  return completed;
 }
 
 function beginAI(agent) {
@@ -855,55 +1166,75 @@ async function requestChangeSet(prompt, mode = "build") {
 async function runStudioAgent(promptOverride = null) {
   const prompt = String(promptOverride ?? $("prompt").value).trim();
   if (!prompt) throw new Error("Describe what you want FELTUS to build.");
-  const controller = beginAI("app-architect");
+  const controller = beginAI("code-agent");
   if (!controller) return;
   appendMessage("user", "You", prompt);
-  setChatProgress("Building your app and checking the proposed changes…");
-  setStatus("Building your app and checking the proposed changes…");
+  resetExecutionTimeline();
+  setChatProgress("FELTUS CODE is reading your project and working through the request…");
+  setStatus(`FELTUS CODE is working (${state.approvalMode.replace("_", " ")} mode)…`);
   try {
-    const result = await api(projectQuery("/api/code/ai/studio-agent"), {
-      method: "POST",
-      signal: controller.signal,
-      body: JSON.stringify({ ...requestBody(prompt), plan: state.plan, task: $("agent-task").value, repair_limit: 2, auto_apply: true })
-    });
-    renderPlan(result.result.plan);
-    const validation = result.result.validation;
-    state.taskResult = validation;
-    const validationLabel = validation?.skipped && validation?.code === 0
-      ? "Structural checks passed"
-      : validation?.skipped ? "Unavailable" : validation?.code === 0 ? "Passed" : "Failed";
-    showTaskOutput(validation, validationLabel);
-    const applied = result.result.applied;
-    if (applied) {
+    const result = await requestStudioAgentResponse({ ...requestBody(prompt), plan: state.plan, task: $("agent-task").value || undefined, auto_apply: true }, controller);
+    if (result.thread_id) {
+      if (state.codeThreads.some(thread => thread.id === result.thread_id)) {
+        state.codeThreadId = result.thread_id;
+        renderCodeThreads();
+      } else {
+        rememberCodeThread({ id: result.thread_id, title: prompt });
+      }
+    }
+    const value = result.result || {};
+    renderPlan(value.plan || null);
+    const validation = value.validation;
+    if (validation) {
+      state.taskResult = validation;
+      const validationLabel = validation.skipped && validation.code === 0
+        ? "Structural checks passed"
+        : validation.skipped ? "Unavailable" : validation.code === 0 ? "Passed" : "Failed";
+      showTaskOutput(validation, validationLabel);
+    }
+    const lines = [value.summary || "Agent turn complete."];
+    const applied = value.applied;
+    if (applied?.undo_token) {
       state.undo = { token: applied.undo_token, summary: applied.summary, autoApplied: true };
       state.applicationCreated = true;
-      state.appliedSummary = applied.summary || result.result.changeSet.summary || "";
-      state.lastAppliedPaths = applied.applied.flatMap(operation => operation.type === "rename" ? [operation.from, operation.to] : [operation.path]);
+      state.appliedSummary = applied.summary || value.summary || "";
+      state.lastAppliedPaths = (applied.applied || []).flatMap(operation => operation.type === "rename" ? [operation.from, operation.to] : [operation.path]);
       $("undo-section").hidden = false;
-      const validationSummary = validation?.skipped
-        ? "Structural checks passed; no project test task was available."
-        : `Validation passed (${validation.task}).`;
-      $("undo-description").textContent = `${applied.summary} ${validationSummary}`;
+      const validationSummary = !validation
+        ? "No validation command ran in this mode."
+        : validation.skipped ? "Structural checks passed; no project test task was available." : `Validation ${validation.code === 0 ? "passed" : "failed"} (${validation.task}).`;
+      $("undo-description").textContent = `${applied.summary} ${validationSummary} One click undoes every file from this turn.`;
       state.files.clear();
       state.activePath = null;
       renderTabs();
       renderEditor();
       renderChangeSet(applied.review, { readOnly: true });
-      await Promise.all([loadTree(), refreshGitStatus(), loadCheckpoints(), refreshStudioActivity(), loadPreviewStatus()]);
+      await Promise.all([loadTree(), refreshGitStatus(), loadCheckpoints(), loadPreviewStatus()]);
       if (state.preview.status === "running") await restartPreview();
-      appendMessage("assistant", "Studio agents", `${applied.summary}\n${validationSummary} Applied ${applied.applied.length} file change(s). Use Undo to roll back this change set.`);
-      setStatus(`${applied.applied.length} validated change(s) applied. One-click Undo is available.`);
-    } else {
+      lines.push(`Applied ${(applied.applied || []).length} file change(s). ${validationSummary} Use Undo to roll back this whole turn.`);
+    }
+    const pending = value.pending_approval;
+    if (pending?.change_set?.operations?.length) {
       const reviewed = await api(projectQuery("/api/code/change-set/review"), {
         method: "POST",
         signal: controller.signal,
-        body: JSON.stringify({ app_id: projectId, change_set: result.result.changeSet })
+        body: JSON.stringify({ app_id: projectId, change_set: pending.change_set })
       });
       renderChangeSet(reviewed.result);
-      appendMessage("assistant", "Studio agents", result.result.blocker || `${result.result.changeSet.summary}\nValidation ${validation?.code === 0 ? "passed" : validation?.skipped ? "was unavailable" : "failed"}. Review the proposed files.`);
-      setStatus(result.result.blocker || "Agent work is ready for review.", Boolean(result.result.blocker));
+      const reasons = [...new Set((pending.operations || []).map(item => item.reason).filter(Boolean))];
+      lines.push(`${pending.change_set.operations.length} change(s) are waiting for your approval in Changes.${reasons.length ? ` ${reasons.join(" ")}` : ""}`);
     }
+    if (value.pending_commands?.length) {
+      renderPendingCommands(value.pending_commands);
+      lines.push(`Paused before running: ${value.pending_commands.join(", ")}.`);
+    }
+    if (value.blocker) lines.push(value.blocker);
+    appendMessage("assistant", "FELTUS CODE", lines.join("\n"));
+    setStatus(value.blocker || (applied?.undo_token ? "Agent changes applied. One-click Undo is available." : pending ? "Agent work is ready for your review." : "Agent turn complete."), Boolean(value.blocker));
     await refreshStudioActivity();
+  } catch (error) {
+    handleStudioAgentEvent("turn.error", { error: errorMessage(error) });
+    throw error;
   } finally {
     finishAI(controller);
   }
@@ -2354,6 +2685,7 @@ async function loadWorkspace() {
   await loadCheckpoints(contextResult.checkpoints || []);
   renderStudioActivity();
   renderConversationFromActivity();
+  loadCodeThreads().catch(() => {});
   renderApplicationResult();
   renderSchema();
   applyPermissions();
@@ -2493,6 +2825,9 @@ function bindEvents() {
   $("replace-code").onclick = () => replaceInFile();
   $("goto-line").onclick = () => goToLine();
   $("send-ai").onclick = () => handleAI().catch(showError);
+  $("approval-mode").onchange = event => setApprovalMode(event.target.value);
+  $("new-code-thread").onclick = () => createCodeThread().catch(showError);
+  $("code-thread-select").onchange = event => selectCodeThread(event.target.value).catch(showError);
   $$("[data-chat-prompt]").forEach(button => button.addEventListener("click", () => {
     $("prompt").value = button.dataset.chatPrompt;
     handleAI().catch(showError);

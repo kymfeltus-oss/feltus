@@ -13,7 +13,17 @@
     <header class="studio-header">
       <a class="brand-lockup" href="/apps" target="_top" aria-label="FELTUS Home"><span class="brand-mark">F</span><div><strong>FELTUS</strong><small id="session-title">Your app workspace</small></div></a>
       <div class="header-context"><span id="branch" class="branch">Reading Git state…</span><span id="status" class="task-status" role="status" aria-live="polite">Starting Build Studio…</span></div>
-      <div class="header-actions"><button id="refresh-studio" type="button" title="Refresh project state">Refresh</button></div>
+      <div class="header-actions">
+        <div class="code-thread-controls" aria-label="Coding thread controls">
+          <details id="code-thread-history" class="code-thread-history">
+            <summary>Thread history</summary>
+            <label class="sr-only" for="code-thread-select">Coding thread</label>
+            <select id="code-thread-select" aria-label="Coding thread"><option value="">Current thread</option></select>
+          </details>
+          <button id="new-code-thread" type="button" title="Start a new coding thread">New thread</button>
+        </div>
+        <button id="refresh-studio" type="button" title="Refresh project state">Refresh</button>
+      </div>
     </header>
 
     <nav id="primary-nav" class="primary-nav" aria-label="Application">
@@ -74,6 +84,10 @@
             </div>
           </div>
           <div id="conversation" class="conversation" aria-live="polite">
+            <section id="agent-execution" class="agent-execution" aria-label="Live agent execution" hidden>
+              <div class="mini-heading"><div><span class="eyebrow">Live execution</span><strong>FELTUS CODE</strong></div><span id="agent-execution-state" class="status-pill">Waiting</span></div>
+              <div id="agent-execution-list" class="agent-execution-list"></div>
+            </section>
             <article id="application-result-card" class="application-result-card" hidden>
               <div class="application-result-copy"><span class="eyebrow">Your application</span><h2 id="application-result-name"></h2><p id="application-result-summary"></p><span id="application-result-status" class="status-pill">Changes applied</span></div>
               <div class="application-result-actions"><button type="button" data-workspace-tab="preview">Open Preview</button><button id="request-app-change" type="button">Request Changes</button></div>
@@ -103,6 +117,7 @@
             <div id="assistant-error" class="assistant-error" role="alert" aria-live="assertive" hidden></div>
             <label class="sr-only" for="prompt">Describe what you want your app to do</label>
             <div class="chat-composer">
+              <label class="approval-mode-control" for="approval-mode"><span>Approval mode</span><select id="approval-mode"><option value="suggest">Suggest</option><option value="auto_edit" selected>Auto Edit</option><option value="full_auto">Full Auto</option></select></label>
               <textarea id="prompt" rows="1" placeholder="Tell FELTUS what you want your app to do…" aria-label="Describe what you want your app to do"></textarea>
               <button id="send-ai" class="primary send-button" type="button" aria-label="Run FELTUS CODE agent">Run agent <span aria-hidden="true">↑</span></button>
             </div>

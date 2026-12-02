@@ -11,8 +11,45 @@ const CONTEXT_LIMITS = Object.freeze({
   errors: 30,
   taskOutputBytes: 30000,
   folderDirectories: 48,
-  folderDepth: 8
+  folderDepth: 8,
+  threadTurns: 12,
+  threadBytes: 24000,
+  threadToolEvents: 24
 });
+
+function boundedText(value, max) {
+  return redactSecrets(String(value ?? "")).slice(0, max);
+}
+
+// Prior turns of a FELTUS CODE thread, redacted and bounded so follow-up prompts keep
+// awareness of earlier requests, tool calls, diffs, and validation without exceeding caps.
+// Oldest turns are dropped first when the serialized history exceeds the byte budget.
+export function normalizeThreadHistory(history = []) {
+  const turns = (Array.isArray(history) ? history : []).slice(-CONTEXT_LIMITS.threadTurns).map(turn => {
+    const details = turn?.details && typeof turn.details === "object" ? turn.details : {};
+    return {
+      prompt: boundedText(turn?.prompt, 2000),
+      summary: boundedText(turn?.summary, 1500),
+      result_status: boundedText(turn?.result_status || "complete", 32),
+      created_at: turn?.created_at || null,
+      approval_mode: details.approval_mode ? boundedText(details.approval_mode, 20) : null,
+      paths: (Array.isArray(details.paths) ? details.paths : []).slice(0, 24).map(item => boundedText(item, 300)),
+      validation_code: Number.isInteger(details.validation_code) ? details.validation_code : null,
+      pending_paths: (Array.isArray(details.pending_paths) ? details.pending_paths : []).slice(0, 24).map(item => boundedText(item, 300)),
+      tool_events: (Array.isArray(details.tool_events) ? details.tool_events : []).slice(-CONTEXT_LIMITS.threadToolEvents).map(event => ({
+        type: boundedText(event?.type, 20),
+        tool: event?.tool ? boundedText(event.tool, 40) : null,
+        path: event?.path ? boundedText(event.path, 300) : null,
+        task: event?.task ? boundedText(event.task, 80) : null,
+        code: Number.isInteger(event?.code) ? event.code : null,
+        summary: boundedText(event?.summary, 300)
+      }))
+    };
+  });
+  while (turns.length > 1 && Buffer.byteLength(JSON.stringify(turns)) > CONTEXT_LIMITS.threadBytes) turns.shift();
+  if (turns.length && Buffer.byteLength(JSON.stringify(turns)) > CONTEXT_LIMITS.threadBytes) turns[0].tool_events = turns[0].tool_events.slice(-4);
+  return turns;
+}
 
 function uniqueStrings(values, max) {
   return [...new Set((Array.isArray(values) ? values : [])
@@ -138,7 +175,8 @@ export async function buildStudioContext({
   taskState = {},
   contextReferences = [],
   recentActions = [],
-  currentVersion = null
+  currentVersion = null,
+  threadHistory = []
 }) {
   const files = createFileTools({ repoRoot });
   const git = createGitTools({ repoRoot });
@@ -206,6 +244,7 @@ export async function buildStudioContext({
       } : null
     },
     current_version: currentVersion,
+    conversation: normalizeThreadHistory(threadHistory),
     recent_activity: safeArray(recentActions, 20).map(action => ({
       action_type: action.action_type,
       summary: String(action.summary || "").slice(0, 1000),
@@ -222,6 +261,7 @@ export function serializeStudioContext(context, maxBytes = 180000) {
   const compact = {
     ...context,
     repo: { ...context.repo, diff: String(context.repo?.diff || "").slice(0, 10000) },
+    conversation: Array.isArray(context.conversation) ? context.conversation.slice(-4) : [],
     editor: {
       ...context.editor,
       selected_files: context.editor?.selected_files?.map(file => ({ ...file, content: file.content.slice(0, 12000) })),

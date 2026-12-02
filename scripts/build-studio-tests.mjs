@@ -12,9 +12,9 @@ import { applyChangeSet, resolveChangeSetSelection, reviewChangeSet, undoChangeS
 import { createFileTools } from "../src/feltus-code/server/file-tools.mjs";
 import { createTaskRunner } from "../src/feltus-code/server/task-runner.mjs";
 import { buildStudioContext } from "../src/feltus-code/server/studio-context.mjs";
-import { createCodeAgent, looksLikePlaceholderImplementation } from "../src/feltus-code/server/agent.mjs";
+import { createCodeAgent, createWorkspaceTools, looksLikePlaceholderImplementation } from "../src/feltus-code/server/agent.mjs";
 import { createFeltusCodeAIGateway } from "../src/feltus-code/server/ai-gateway.mjs";
-import { runStudioAgent } from "../src/feltus-code/server/studio-workflow.mjs";
+import { AGENT_TURN_LIMIT, createAgentEventStream, runCodexAgentLoop, runStudioAgent } from "../src/feltus-code/server/studio-workflow.mjs";
 import { createPreviewManager } from "../src/feltus-code/server/preview-manager.mjs";
 import { createDockerPreviewLauncher } from "../src/feltus-code/server/docker-preview-runner.mjs";
 import { createFeltusCodeHandlers } from "../src/feltus-code/server/routes.mjs";
@@ -1223,3 +1223,360 @@ assert.doesNotMatch(webSource, /coolify/i);
 assert.match(infrastructureSource, /docker_registry_image_name/);
 assert.doesNotMatch(serverSource.match(/function codePreviewManager[\s\S]*?async function ensureCodeSession/)?.[0] || "", /Coolify|registry_image|artifact_digest/);
 console.log("PASS Studio route, workspace tabs, data/version/testing handoff, and one guarded deployment submission path");
+
+// ---------------------------------------------------------------------------
+// Codex-style iterative agent loop, approval modes, thread continuity, and SSE.
+// ---------------------------------------------------------------------------
+const agentTempRoot = await fs.mkdtemp(path.join(tempParent, tempRootPrefix));
+try {
+  const agentValidationRoot = path.join(agentTempRoot, "validation-workspaces");
+  const nodeCheckTasks = { "node-check": { command: process.execPath, args: ["check.mjs"] } };
+
+  async function agentWorkspace(name, { add = "a - b", extra = {} } = {}) {
+    const workspace = path.join(agentTempRoot, name);
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.writeFile(path.join(workspace, "package.json"), JSON.stringify({ name, private: true, type: "module" }));
+    await fs.writeFile(path.join(workspace, "app.js"), `export function add(a, b) {\n  return ${add};\n}\n`);
+    await fs.writeFile(path.join(workspace, "check.mjs"), 'import { add } from "./app.js";\nconst actual = add(2, 3);\nif (actual !== 5) {\n  console.error(`add(2, 3) expected 5 but received ${actual}`);\n  process.exit(1);\n}\nconsole.log("add() check passed");\n');
+    await fs.writeFile(path.join(workspace, ".env"), "SECRET_TOKEN=never-read-by-agent\n");
+    for (const [file, content] of Object.entries(extra)) await fs.writeFile(path.join(workspace, file), content);
+    return workspace;
+  }
+
+  function scriptedGateway(responses) {
+    const seen = [];
+    let index = 0;
+    return {
+      seen,
+      async complete({ messages }) {
+        seen.push(messages.map(message => ({ ...message })));
+        const next = responses[Math.min(index, responses.length - 1)];
+        index += 1;
+        return { content: JSON.stringify(typeof next === "function" ? next(messages) : next), model: "fixture", usage: { input_tokens: 2, output_tokens: 1 } };
+      }
+    };
+  }
+
+  function agentHarness(workspace, { spy = { runs: 0 } } = {}) {
+    const handlers = createFeltusCodeHandlers({ repoRoot: workspace, approvedTasks: nodeCheckTasks, validationTempRoot: agentValidationRoot });
+    const tools = createWorkspaceTools({
+      repoRoot: workspace,
+      listTasks: async () => (await handlers.listTasks()),
+      runCommand: async ({ task, changeSet, signal }) => {
+        spy.runs += 1;
+        return (await handlers.runAgentCommand({ task, changeSet }, { signal })).result;
+      }
+    });
+    return {
+      handlers,
+      tools,
+      spy,
+      review: async ({ changeSet }) => reviewChangeSet({ repoRoot: workspace, changeSet }),
+      apply: async ({ changeSet, selectedIds }) => applyChangeSet({ repoRoot: workspace, changeSet, selectedIds })
+    };
+  }
+
+  // (a) read_file -> edit_file -> run_command failure -> self-repair -> run_command pass.
+  const loopWorkspace = await agentWorkspace("agent-loop");
+  const originalLoopApp = await fs.readFile(path.join(loopWorkspace, "app.js"), "utf8");
+  const loopGateway = scriptedGateway([
+    { thought: "Inspect the implementation first.", tool_calls: [{ id: "read", name: "read_file", arguments: { path: "app.js" } }] },
+    { thought: "Change the operator.", tool_calls: [{ id: "edit-1", name: "edit_file", arguments: { path: "app.js", old_text: "return a - b;", new_text: "return a * b;" } }] },
+    { thought: "Validate the change.", tool_calls: [{ id: "check-1", name: "run_command", arguments: { task_or_cmd: "node-check" } }] },
+    messages => {
+      assert.match(messages.at(-1).content, /expected 5 but received 6/, "the failing command output is fed back into the next agent turn");
+      return { thought: "The check expects addition; repair it.", tool_calls: [{ id: "edit-2", name: "edit_file", arguments: { path: "app.js", old_text: "return a * b;", new_text: "return a + b;" } }] };
+    },
+    { thought: "Re-run validation.", tool_calls: [{ id: "check-2", name: "run_command", arguments: { task_or_cmd: "node-check" } }] },
+    { thought: "Validation passes.", final: { title: "Fix add()", summary: "Fixed add() to return the sum and verified it with node-check." } }
+  ]);
+  const loopHarness = agentHarness(loopWorkspace);
+  const loopEvents = [];
+  let diskDuringFailure = null;
+  const loopResult = await runCodexAgentLoop({
+    prompt: "Fix the add function so the check passes",
+    context: {},
+    aiGateway: loopGateway,
+    tools: loopHarness.tools,
+    model: "fixture",
+    approvalMode: "full_auto",
+    canApply: true,
+    canRunCommands: true,
+    review: loopHarness.review,
+    apply: loopHarness.apply,
+    onEvent: async event => {
+      loopEvents.push(event);
+      if (event.type === "tool.result" && event.tool === "run_command" && event.code === 1) diskDuringFailure = await fs.readFile(path.join(loopWorkspace, "app.js"), "utf8");
+    }
+  });
+  assert.equal(loopResult.turns, 6, "the loop iterates turn by turn until the model finishes");
+  assert.ok(loopResult.turns <= AGENT_TURN_LIMIT && AGENT_TURN_LIMIT === 15, "the loop is capped at 15 turns per prompt");
+  assert.deepEqual(loopResult.attempts.map(attempt => attempt.code), [1, 0], "validation fails once, then passes after self-repair");
+  assert.equal(diskDuringFailure, originalLoopApp, "staged edits run in the isolated workspace and do not touch disk before the turn completes");
+  assert.deepEqual(
+    loopEvents.filter(event => event.type === "tool.call").map(event => event.tool),
+    ["read_file", "edit_file", "run_command", "edit_file", "run_command"]
+  );
+  assert.equal(loopEvents[0].type, "thread.started");
+  assert.ok(loopEvents.some(event => event.type === "agent.thinking"));
+  assert.ok(loopEvents.some(event => event.type === "file.diff" && /\+  return a \+ b;/.test(event.diff)), "file diffs stream as unified previews");
+  assert.ok(loopResult.applied?.undo_token, "full_auto applies the verified turn and returns one undo token");
+  assert.match(await fs.readFile(path.join(loopWorkspace, "app.js"), "utf8"), /return a \+ b;/);
+  assert.equal(loopResult.validation.code, 0);
+  assert.equal(loopResult.blocker, undefined);
+  await undoChangeSet({ repoRoot: loopWorkspace, token: loopResult.applied.undo_token, confirm: true });
+  assert.equal(await fs.readFile(path.join(loopWorkspace, "app.js"), "utf8"), originalLoopApp, "the turn's undo token restores the original file");
+  console.log("PASS iterative agent loop reads, edits, fails validation, self-repairs, passes, and applies one undoable turn");
+
+  // Workspace tools stay inside repoRoot and away from secrets.
+  const guardTools = loopHarness.tools;
+  await assert.rejects(() => guardTools.execute("read_file", { path: ".env" }), error => error.code === "SENSITIVE_FILE_BLOCKED");
+  await assert.rejects(() => guardTools.execute("read_file", { path: "../agent-loop/app.js" }), error => error.code === "INVALID_REPO_PATH");
+  await assert.rejects(() => guardTools.execute("write_file", { path: ".env.local", content: "X=1" }), error => error.code === "SENSITIVE_FILE_BLOCKED");
+  await assert.rejects(() => guardTools.execute("write_file", { path: "stub.js", content: "export function later() {}\n" }), error => error.code === "AI_CHANGE_SET_PLACEHOLDER_RESPONSE");
+  const listing = await guardTools.execute("list_files", { dir: ".", depth: 3 });
+  assert.ok(listing.entries.some(entry => entry.path === "app.js"));
+  assert.ok(!listing.entries.some(entry => /^\.env|^\.git|node_modules|\.feltus-code-backups/.test(entry.path)), "listings exclude secrets, Git, dependencies, and backups");
+  const searched = await guardTools.execute("search_code", { query: "add\\(\\d", regex: true });
+  assert.ok(searched.matches.some(match => match.path === "check.mjs" && match.line === 2 && /add\(2, 3\)/.test(match.snippet)));
+  assert.ok(!searched.matches.some(match => match.path.startsWith(".env")));
+  const ranged = await guardTools.execute("read_file", { path: "check.mjs", start_line: 2, end_line: 3 });
+  assert.equal(ranged.content.split("\n").length, 2);
+  const blockedCommand = await guardTools.execute("run_command", { task_or_cmd: "rm -rf /" });
+  assert.equal(blockedCommand.error, "TASK_NOT_ALLOWED", "run_command accepts only allowlisted tasks");
+  console.log("PASS agent workspace tools enforce path containment, secret exclusion, placeholder rejection, and the task allowlist");
+
+  // (b) suggest vs auto_edit vs full_auto approval gates.
+  const gateScript = () => [
+    { thought: "Inspect.", tool_calls: [{ id: "read", name: "read_file", arguments: { path: "app.js" } }] },
+    { thought: "Edit, add, and remove files.", tool_calls: [
+      { id: "edit", name: "edit_file", arguments: { path: "app.js", old_text: "return a + b;", new_text: "return b + a;" } },
+      { id: "create", name: "write_file", arguments: { path: "feature.js", content: "export const feature = () => \"enabled\";\n" } },
+      { id: "remove", name: "delete_file", arguments: { path: "old.txt" } }
+    ] },
+    { thought: "Validate.", tool_calls: [{ id: "check", name: "run_command", arguments: { task_or_cmd: "node-check" } }] },
+    { thought: "Done.", final: { summary: "Reordered add(), added feature.js, and proposed removing old.txt." } }
+  ];
+  async function runGate(mode, { canApply = true, classifyContracts } = {}) {
+    const workspace = await agentWorkspace(`gate-${mode}-${canApply ? "apply" : "readonly"}${classifyContracts ? "-contract" : ""}`, { add: "a + b", extra: { "old.txt": "legacy notes\n" } });
+    const harness = agentHarness(workspace);
+    const result = await runCodexAgentLoop({
+      prompt: "Refactor add and add a feature",
+      context: {},
+      aiGateway: scriptedGateway(gateScript()),
+      tools: harness.tools,
+      approvalMode: mode,
+      canApply,
+      canRunCommands: true,
+      review: harness.review,
+      classifyContracts,
+      apply: harness.apply
+    });
+    const read = file => fs.readFile(path.join(workspace, file), "utf8").catch(() => null);
+    return { workspace, harness, result, read };
+  }
+
+  const suggest = await runGate("suggest");
+  assert.equal(suggest.result.applied, null, "suggest never writes to disk");
+  assert.equal(suggest.harness.spy.runs, 0, "suggest never runs commands");
+  assert.match(await suggest.read("app.js"), /return a \+ b;/);
+  assert.equal(await suggest.read("feature.js"), null);
+  assert.equal(await suggest.read("old.txt"), "legacy notes\n");
+  assert.equal(suggest.result.pending_approval.change_set.operations.length, 3, "suggest collects every edit into one reviewed change set");
+  assert.deepEqual(suggest.result.pending_commands, ["node-check"]);
+
+  const autoEdit = await runGate("auto_edit");
+  assert.equal(autoEdit.harness.spy.runs, 0, "auto_edit pauses before shell commands");
+  assert.deepEqual(autoEdit.result.pending_commands, ["node-check"]);
+  assert.match(await autoEdit.read("app.js"), /return b \+ a;/, "auto_edit applies non-destructive updates");
+  assert.match(await autoEdit.read("feature.js"), /enabled/, "auto_edit applies creates");
+  assert.equal(await autoEdit.read("old.txt"), "legacy notes\n", "auto_edit pauses deletions");
+  assert.deepEqual(autoEdit.result.pending_approval.change_set.operations.map(operation => operation.type), ["delete"]);
+  assert.ok(autoEdit.result.applied.undo_token);
+  const autoEditBackup = JSON.parse(await fs.readFile(path.join(autoEdit.workspace, ".feltus-code-backups", `${autoEdit.result.applied.undo_token}.json`), "utf8"));
+  assert.deepEqual(autoEditBackup.operations.map(operation => operation.path).sort(), ["app.js", "feature.js"], "the backup snapshot covers every applied file in the turn");
+  await undoChangeSet({ repoRoot: autoEdit.workspace, token: autoEdit.result.applied.undo_token, confirm: true });
+  assert.match(await autoEdit.read("app.js"), /return a \+ b;/);
+  assert.equal(await autoEdit.read("feature.js"), null, "one undo token reverts every file from the turn");
+
+  const readOnly = await runGate("auto_edit", { canApply: false });
+  assert.equal(readOnly.result.applied, null, "auto_edit without canApplyAIChanges writes nothing");
+  assert.match(await readOnly.read("app.js"), /return a \+ b;/);
+
+  const contract = await runGate("auto_edit", {
+    classifyContracts: async ({ changeSet }) => ({
+      blocked_operations: changeSet.operations.filter(operation => operation.path === "app.js").map(operation => ({ operation_id: operation.id, path: operation.path })),
+      review_required_operations: []
+    })
+  });
+  assert.match(await contract.read("app.js"), /return a \+ b;/, "protected-contract edits pause for owner approval");
+  assert.match(await contract.read("feature.js"), /enabled/);
+  assert.deepEqual(contract.result.pending_approval.change_set.operations.map(operation => operation.path).sort(), ["app.js", "old.txt"]);
+
+  const fullAuto = await runGate("full_auto");
+  assert.equal(fullAuto.harness.spy.runs, 1, "full_auto executes the bounded validation command in isolation");
+  assert.equal(fullAuto.result.validation.code, 0);
+  assert.match(await fullAuto.read("app.js"), /return b \+ a;/);
+  assert.match(await fullAuto.read("feature.js"), /enabled/);
+  assert.equal(await fullAuto.read("old.txt"), "legacy notes\n", "full_auto still pauses deletions");
+  await undoChangeSet({ repoRoot: fullAuto.workspace, token: fullAuto.result.applied.undo_token, confirm: true });
+  assert.match(await fullAuto.read("app.js"), /return a \+ b;/);
+  assert.equal(await fullAuto.read("feature.js"), null, "full_auto returns a single undo token for the entire turn");
+
+  const failingWorkspace = await agentWorkspace("full-auto-failing");
+  const failingHarness = agentHarness(failingWorkspace);
+  const failing = await runCodexAgentLoop({
+    prompt: "Touch the add function",
+    context: {},
+    aiGateway: scriptedGateway([
+      { thought: "Edit.", tool_calls: [{ id: "edit", name: "edit_file", arguments: { path: "app.js", old_text: "return a - b;", new_text: "return a - b - 0;" } }] },
+      { thought: "Done.", final: { summary: "Edited add()." } }
+    ]),
+    tools: failingHarness.tools,
+    approvalMode: "full_auto",
+    canApply: true,
+    canRunCommands: true,
+    review: failingHarness.review,
+    apply: failingHarness.apply,
+    maxTurns: 2
+  });
+  assert.equal(failing.applied, null, "full_auto does not apply a turn whose final validation fails");
+  assert.match(failing.blocker, /Validation still fails/);
+  assert.equal(failing.attempts.at(-1).automatic, true, "full_auto runs the default validation task before finishing");
+  assert.match(await fs.readFile(path.join(failingWorkspace, "app.js"), "utf8"), /return a - b;/);
+  console.log("PASS suggest, auto_edit, and full_auto approval gates with single-token turn rollback");
+
+  // (c) multi-turn follow-up context continuity with redaction and bounds.
+  const threadWorkspace = await agentWorkspace("thread-continuity", { add: "a + b", extra: { "styles.css": ".hero { display: flex; align-items: start; }\n" } });
+  const threadHarness = agentHarness(threadWorkspace);
+  const firstTurn = await runCodexAgentLoop({
+    prompt: "fix that CSS alignment",
+    context: {},
+    aiGateway: scriptedGateway([
+      { thought: "Center the hero.", tool_calls: [{ id: "css", name: "edit_file", arguments: { path: "styles.css", old_text: "align-items: start;", new_text: "align-items: center;" } }] },
+      { thought: "Done.", final: { summary: "Centered the hero alignment in styles.css." } }
+    ]),
+    tools: threadHarness.tools,
+    approvalMode: "auto_edit",
+    canApply: true,
+    review: threadHarness.review,
+    apply: threadHarness.apply,
+    threadId: "11111111-1111-4111-8111-111111111111"
+  });
+  const leakedSecret = "sk-live_abcdefghijklmnopqrstuvwxyz123456";
+  const history = [
+    { prompt: "fix that CSS alignment", summary: firstTurn.summary, result_status: "complete", details: { approval_mode: firstTurn.approval_mode, paths: firstTurn.applied.applied.map(operation => operation.path), tool_events: firstTurn.tool_events, undo_token: firstTurn.applied.undo_token } },
+    { prompt: `why did the test fail? token=${leakedSecret}`, summary: `The node-check task failed with api_key: ${leakedSecret}`, details: { validation_code: 1, tool_events: [{ type: "tool.result", tool: "run_command", task: "node-check", code: 1, summary: `stderr ${leakedSecret}` }] } }
+  ];
+  const threadContext = await buildStudioContext({ repoRoot: threadWorkspace, prompt: "now wire it to the SDK", threadHistory: history });
+  assert.equal(threadContext.conversation.length, 2);
+  assert.doesNotMatch(JSON.stringify(threadContext.conversation), new RegExp(leakedSecret), "thread history is secret-redacted");
+  const bounded = await buildStudioContext({ repoRoot: threadWorkspace, threadHistory: Array.from({ length: 40 }, (_, index) => ({ prompt: `prompt ${index} ${"y".repeat(1900)}`, summary: "s".repeat(1400), details: {} })) });
+  assert.ok(bounded.conversation.length <= 12 && Buffer.byteLength(JSON.stringify(bounded.conversation)) <= 24000, "thread history stays within its turn and byte caps");
+  assert.match(bounded.conversation.at(-1).prompt, /prompt 39/, "the most recent turns are kept when history is trimmed");
+  const followUpGateway = scriptedGateway([
+    messages => {
+      const request = messages[1].content;
+      assert.match(request, /fix that CSS alignment/, "the follow-up sees the earlier prompt");
+      assert.match(request, /Centered the hero alignment/, "the follow-up sees the earlier summary");
+      assert.match(request, /styles\.css/, "the follow-up sees earlier diffs and paths");
+      assert.match(request, /why did the test fail/, "the follow-up sees earlier validation questions");
+      assert.doesNotMatch(request, new RegExp(leakedSecret), "secrets never reach the model through thread history");
+      assert.match(request, /User request:\nnow wire it to the SDK/);
+      return { thought: "Continue from the prior turn.", final: { summary: "Reviewed the previous turn; no further changes required." } };
+    }
+  ]);
+  const followUp = await runCodexAgentLoop({
+    prompt: "now wire it to the SDK",
+    context: threadContext,
+    aiGateway: followUpGateway,
+    tools: agentHarness(threadWorkspace).tools,
+    approvalMode: "auto_edit",
+    canApply: true,
+    threadId: "11111111-1111-4111-8111-111111111111"
+  });
+  assert.equal(followUpGateway.seen.length, 1);
+  assert.equal(followUp.thread_id, "11111111-1111-4111-8111-111111111111");
+  assert.equal(followUp.changeSet, null, "a follow-up that makes no edits produces no change set");
+  console.log("PASS multi-turn follow-ups carry bounded, redacted thread history, tool calls, and diffs");
+
+  // SSE streaming of live agent events.
+  function fakeEventResponse() {
+    return {
+      chunks: [], status: null, headers: null, writableEnded: false, destroyed: false,
+      writeHead(status, headers) { this.status = status; this.headers = headers; },
+      write(chunk) { this.chunks.push(String(chunk)); return true; },
+      end() { this.writableEnded = true; }
+    };
+  }
+  const sseWorkspace = await agentWorkspace("sse-stream");
+  const sseHarness = agentHarness(sseWorkspace);
+  const sseResponse = fakeEventResponse();
+  const stream = createAgentEventStream(sseResponse, { heartbeatMs: 0 });
+  const sseResult = await runCodexAgentLoop({
+    prompt: "Fix add and verify",
+    context: {},
+    aiGateway: scriptedGateway([
+      { thought: "Fix it.", tool_calls: [{ id: "edit", name: "edit_file", arguments: { path: "app.js", old_text: "return a - b;", new_text: "return a + b;" } }, { id: "check", name: "run_command", arguments: { task_or_cmd: "node-check" } }] },
+      { thought: `Done; never echo ${leakedSecret}.`, final: { summary: "Fixed add()." } }
+    ]),
+    tools: sseHarness.tools,
+    approvalMode: "full_auto",
+    canApply: true,
+    canRunCommands: true,
+    review: sseHarness.review,
+    apply: sseHarness.apply,
+    onEvent: event => stream.send(event),
+    threadId: "22222222-2222-4222-8222-222222222222"
+  });
+  const { events: _sseEvents, ...sseCompleted } = sseResult;
+  stream.completed({ ok: true, result: sseCompleted, thread_id: "22222222-2222-4222-8222-222222222222" });
+  assert.equal(sseResponse.status, 200);
+  assert.match(sseResponse.headers["Content-Type"], /^text\/event-stream/);
+  assert.equal(sseResponse.writableEnded, true);
+  const frames = sseResponse.chunks.join("").split("\n\n").filter(block => block.startsWith("event:")).map(block => ({
+    event: /^event: (.+)$/m.exec(block)[1],
+    data: JSON.parse(/^data: (.+)$/m.exec(block)[1])
+  }));
+  const frameTypes = frames.map(frame => frame.event);
+  assert.equal(frameTypes[0], "thread.started");
+  assert.equal(frameTypes.at(-1), "turn.completed");
+  for (const type of ["agent.thinking", "tool.call", "tool.result", "file.diff"]) assert.ok(frameTypes.includes(type), `SSE streams ${type}`);
+  assert.ok(frameTypes.indexOf("tool.call") < frameTypes.indexOf("tool.result"), "events stream in chronological order");
+  assert.ok(frames.every(frame => frame.data.type === frame.event), "each SSE data payload is valid JSON naming its event");
+  assert.equal(frames.at(-1).data.result.applied.undo_token, sseResult.applied.undo_token, "the completion frame carries the turn undo token intact");
+  assert.doesNotMatch(sseResponse.chunks.join(""), new RegExp(leakedSecret), "streamed events are secret-redacted");
+  const commandFrame = frames.find(frame => frame.event === "tool.result" && frame.data.tool === "run_command");
+  assert.equal(commandFrame.data.code, 0);
+  assert.match(commandFrame.data.stdout, /add\(\) check passed/);
+  const errorResponse = fakeEventResponse();
+  createAgentEventStream(errorResponse, { heartbeatMs: 0 }).error({ ok: false, code: "AI_AGENT_INVALID_RESPONSE", error: "protocol failure" });
+  assert.match(errorResponse.chunks.join(""), /event: turn\.error\ndata: \{"ok":false,"code":"AI_AGENT_INVALID_RESPONSE"/);
+  assert.equal(errorResponse.writableEnded, true);
+  console.log("PASS SSE streams thread.started, thinking, tool calls/results, diffs, and completion with redaction");
+} finally {
+  await fs.rm(agentTempRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
+}
+
+const studioAgentRouteSource = serverSource.match(/\["\/api\/code\/ai\/architect", "\/api\/code\/ai\/change-set", "\/api\/code\/ai\/studio-agent"[\s\S]*?\n    if \(route === "\/api\/code\/ai\/plan"/)?.[0] || "";
+assert.match(studioAgentRouteSource, /text\/event-stream[\s\S]*createAgentEventStream\(res\)/, "studio-agent upgrades to SSE when the client accepts text/event-stream");
+assert.match(studioAgentRouteSource, /runCodexAgentLoop\(\{/, "studio-agent runs the iterative tool loop");
+assert.match(studioAgentRouteSource, /normalizeApprovalMode\(body\.approval_mode\)/);
+assert.match(studioAgentRouteSource, /canRunCommands: capabilities\.canUseTerminal === true/);
+assert.match(studioAgentRouteSource, /send\(res, 200, \{ \.\.\.result/, "non-streaming callers still receive JSON");
+assert.match(serverSource, /route === "\/api\/code\/threads" && method === "GET"/);
+assert.match(serverSource, /route === "\/api\/code\/threads" && method === "POST"/);
+assert.match(serverSource, /if \(route === "\/api\/code\/threads"\) return "canRunAgent"/, "creating threads requires agent permission");
+assert.match(serverSource, /details->>thread_id=eq\./, "threads are scoped by thread id inside the existing session storage");
+assert.match(webHtml, /id="approval-mode"[\s\S]*value="suggest"[\s\S]*value="auto_edit" selected[\s\S]*value="full_auto"/, "the composer offers Suggest, Auto Edit, and Full Auto");
+assert.match(webHtml, /id="new-code-thread"/);
+assert.match(webHtml, /id="code-thread-select"/);
+assert.match(webHtml, /id="agent-execution-list"/);
+assert.match(webSource, /approval_mode: state\.approvalMode/);
+assert.match(webSource, /thread_id: state\.codeThreadId/);
+assert.match(webSource, /Accept: "text\/event-stream, application\/json"/);
+assert.match(webSource, /\$\("approval-mode"\)\.onchange/);
+assert.match(webSource, /\$\("new-code-thread"\)\.onclick/);
+assert.match(webSource, /requestStudioAgentResponse\(\{ \.\.\.requestBody\(prompt\)/, "Build prompts stream the agent loop");
+assert.match(webCss, /\.agent-execution-step\.command \.agent-execution-output/, "Ran command steps render as dark console blocks");
+console.log("PASS FELTUS CODE agent route, thread routes, approval selector, and live execution UI wiring");

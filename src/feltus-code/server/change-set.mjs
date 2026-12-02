@@ -46,6 +46,75 @@ export function looksLikePlaceholderImplementation(content) {
   ].some(pattern => pattern.test(text));
 }
 
+export const APPROVAL_MODES = Object.freeze(["suggest", "auto_edit", "full_auto"]);
+export const DEFAULT_APPROVAL_MODE = "auto_edit";
+
+export function normalizeApprovalMode(value) {
+  if (value === undefined || value === null || value === "") return DEFAULT_APPROVAL_MODE;
+  const mode = String(value).trim().toLowerCase().replace(/-/g, "_");
+  if (!APPROVAL_MODES.includes(mode)) {
+    throw fail("Approval mode must be suggest, auto_edit, or full_auto.", "INVALID_APPROVAL_MODE");
+  }
+  return mode;
+}
+
+// Splits one agent turn's change set into the operations an approval mode may apply
+// automatically and the operations that must pause for explicit user confirmation.
+// Deletions, renames, and protected-contract edits always pause; suggest pauses everything.
+export function partitionTurnChangeSet(changeSet, { approvalMode = DEFAULT_APPROVAL_MODE, canApply = false, contractReview = null } = {}) {
+  const mode = normalizeApprovalMode(approvalMode);
+  const operations = Array.isArray(changeSet?.operations) ? changeSet.operations : [];
+  const blocked = new Set((contractReview?.blocked_operations || []).map(item => item.operation_id));
+  const reviewRequired = new Set((contractReview?.review_required_operations || []).map(item => item.operation_id));
+  const automatic = [];
+  const held = [];
+  for (const operation of operations) {
+    let reason = null;
+    if (mode === "suggest") reason = "Suggest mode collects every edit for review before writing to disk.";
+    else if (!canApply) reason = "Your role cannot apply AI changes; review is required.";
+    else if (operation.type === "delete") reason = "File deletions require explicit confirmation.";
+    else if (operation.type === "rename") reason = "File renames require explicit confirmation.";
+    else if (blocked.has(operation.id)) reason = "This edit touches a protected contract and requires owner approval.";
+    else if (reviewRequired.has(operation.id)) reason = "This medium-risk contract edit requires explicit review.";
+    if (reason) held.push({ id: operation.id, type: operation.type, path: operation.path || operation.to, reason });
+    else automatic.push(operation.id);
+  }
+  return { approval_mode: mode, automatic_ids: automatic, held };
+}
+
+// Bounded unified-diff preview used for live agent events. It trims the common
+// prefix/suffix and shows the changed region with context; it is not used for applying changes.
+export function unifiedDiffPreview(before, after, filePath = "file", { context = 3, maxLines = 160 } = {}) {
+  const a = before === null || before === undefined ? [] : String(before).split(/\r?\n/);
+  const b = after === null || after === undefined ? [] : String(after).split(/\r?\n/);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
+  let endA = a.length - 1;
+  let endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) { endA -= 1; endB -= 1; }
+  const from = Math.max(0, start - context);
+  const toA = Math.min(a.length - 1, endA + context);
+  const toB = Math.min(b.length - 1, endB + context);
+  const lines = [
+    `--- ${before === null || before === undefined ? "/dev/null" : `a/${filePath}`}`,
+    `+++ ${after === null || after === undefined ? "/dev/null" : `b/${filePath}`}`,
+    `@@ -${a.length ? from + 1 : 0},${Math.max(0, toA - from + 1)} +${b.length ? from + 1 : 0},${Math.max(0, toB - from + 1)} @@`
+  ];
+  for (let index = from; index < start; index += 1) lines.push(` ${a[index]}`);
+  for (let index = start; index <= endA; index += 1) lines.push(`-${a[index]}`);
+  for (let index = start; index <= endB; index += 1) lines.push(`+${b[index]}`);
+  for (let index = endA + 1; index <= toA; index += 1) lines.push(` ${a[index]}`);
+  const added = Math.max(0, endB - start + 1);
+  const removed = Math.max(0, endA - start + 1);
+  const truncated = lines.length > maxLines;
+  return {
+    diff: redactSecrets((truncated ? [...lines.slice(0, maxLines), `… ${lines.length - maxLines} more diff line(s)`] : lines).join("\n")),
+    added,
+    removed,
+    truncated
+  };
+}
+
 function cleanPath(value) {
   const normalized = normalizeRelativePath(value);
   if (!normalized || normalized === "." || isSensitivePath(normalized) || normalized.startsWith(`${BACKUP_FOLDER}/`)) {

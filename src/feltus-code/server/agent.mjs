@@ -1,8 +1,378 @@
+import crypto from "node:crypto";
+import path from "node:path";
 import { buildRepoMap } from "./repo-map.mjs";
-import { looksLikePlaceholderImplementation, normalizeChangeSet } from "./change-set.mjs";
+import { looksLikePlaceholderImplementation, normalizeChangeSet, reviewChangeSet, unifiedDiffPreview } from "./change-set.mjs";
+import { createFileTools } from "./file-tools.mjs";
+import { isSensitivePath, normalizeRelativePath, redactSecrets } from "./security.mjs";
 import { serializeStudioContext } from "./studio-context.mjs";
 
 export { looksLikePlaceholderImplementation };
+
+export const WORKSPACE_TOOL_NAMES = Object.freeze([
+  "list_files", "search_code", "read_file", "edit_file", "write_file", "delete_file", "run_command"
+]);
+
+export const WORKSPACE_TOOL_LIMITS = Object.freeze({
+  listEntries: 400,
+  listDepth: 6,
+  searchResults: 60,
+  searchFiles: 1500,
+  searchFileBytes: 512 * 1024,
+  queryLength: 200,
+  lineScanLength: 2000,
+  readLines: 400,
+  readBytes: 48000,
+  writeBytes: 512 * 1024,
+  stagedFiles: 24,
+  commandOutput: 8000
+});
+
+const EXCLUDED_SEGMENTS = new Set([".git", "node_modules", ".feltus-code-backups"]);
+
+function toolError(message, code) {
+  return Object.assign(new Error(message), { code, toolError: true });
+}
+
+function sha256Text(value) {
+  return crypto.createHash("sha256").update(String(value)).digest("hex");
+}
+
+function workspacePath(value, { allowRoot = false } = {}) {
+  const raw = typeof value === "string" ? value.trim() : "";
+  const normalized = normalizeRelativePath(raw || ".").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "") || ".";
+  if (normalized === "." && !allowRoot) throw toolError("A project-relative file path is required.", "INVALID_REPO_PATH");
+  const segments = normalized.split("/").filter(Boolean);
+  if (segments.some(segment => EXCLUDED_SEGMENTS.has(segment) || /^\.env/i.test(segment)) || (normalized !== "." && isSensitivePath(normalized))) {
+    throw toolError("Secret, environment, Git, dependency, and backup paths are excluded from FELTUS CODE tools.", "SENSITIVE_FILE_BLOCKED");
+  }
+  return normalized;
+}
+
+function tail(value, limit) {
+  const text = redactSecrets(String(value ?? ""));
+  return text.length > limit ? `…${text.slice(-limit)}` : text;
+}
+
+function htmlLocalAssets(htmlPath, content) {
+  const baseDir = path.posix.dirname(htmlPath);
+  const assets = [];
+  for (const match of String(content || "").matchAll(/<(?:link|script)\b[^>]*?\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+    const rawRef = String(match[1] ?? match[2] ?? match[3] ?? "").trim().split(/[?#]/, 1)[0];
+    if (!rawRef || /^(?:[a-z]+:|\/\/|#)/i.test(rawRef) || !/\.(?:css|m?js)$/i.test(rawRef)) continue;
+    const resolved = rawRef.startsWith("/")
+      ? path.posix.normalize(rawRef.slice(1))
+      : path.posix.normalize(baseDir === "." ? rawRef : `${baseDir}/${rawRef}`);
+    if (!resolved.startsWith("..")) assets.push(resolved);
+  }
+  return [...new Set(assets)];
+}
+
+// Codex-style workspace tools for one agent turn. Every path is project-relative and
+// resolved through the existing file tools (path containment, symlink, and secret guards).
+// Edits are staged in an in-memory overlay so nothing is written to disk until the
+// approval mode allows the whole turn to be applied through applyChangeSet (one backup,
+// one undo token). Commands run only through the allowlisted, isolated task runner.
+export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ repoRoot }), listTasks, runCommand, signal } = {}) {
+  if (!repoRoot) throw new Error("Workspace tools require a repository root.");
+  const staged = new Map();
+  let version = 0;
+
+  async function diskFile(relativePath) {
+    try {
+      return await fileTools.inspect(relativePath, { forAI: true });
+    } catch (error) {
+      if (error?.code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  async function currentFile(relativePath) {
+    const entry = staged.get(relativePath);
+    if (entry) {
+      if (entry.type === "delete") throw toolError(`${relativePath} is staged for deletion in this turn.`, "ENOENT");
+      return { content: entry.content, sha256: sha256Text(entry.content), staged: true };
+    }
+    const file = await diskFile(relativePath);
+    if (!file) throw toolError(`File not found: ${relativePath}`, "ENOENT");
+    return { content: file.content, sha256: file.sha256, staged: false };
+  }
+
+  async function listDirectory(relativePath) {
+    try {
+      return await fileTools.list(relativePath);
+    } catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return [];
+      throw error;
+    }
+  }
+
+  function visible(entryPath) {
+    try { workspacePath(entryPath); return true; } catch { return false; }
+  }
+
+  async function list_files({ dir = ".", depth = 2 } = {}) {
+    const root = workspacePath(dir, { allowRoot: true });
+    const maxDepth = Math.min(Math.max(Number(depth) || 1, 1), WORKSPACE_TOOL_LIMITS.listDepth);
+    const entries = [];
+    const queue = [{ path: root, depth: 1 }];
+    let truncated = false;
+    while (queue.length) {
+      const current = queue.shift();
+      for (const entry of await listDirectory(current.path)) {
+        if (!visible(entry.path)) continue;
+        const staging = staged.get(entry.path);
+        if (staging?.type === "delete") continue;
+        if (entries.length >= WORKSPACE_TOOL_LIMITS.listEntries) { truncated = true; break; }
+        entries.push({ path: entry.path, type: entry.type });
+        if (entry.type === "directory" && current.depth < maxDepth) queue.push({ path: entry.path, depth: current.depth + 1 });
+        else if (entry.type === "directory") truncated = true;
+      }
+      if (truncated && entries.length >= WORKSPACE_TOOL_LIMITS.listEntries) break;
+    }
+    for (const [stagedPath, entry] of staged) {
+      if (entry.type !== "create" || entries.some(item => item.path === stagedPath)) continue;
+      if (root === "." || stagedPath.startsWith(`${root}/`)) entries.push({ path: stagedPath, type: "file", staged: true });
+    }
+    return { dir: root, entries, truncated };
+  }
+
+  async function search_code({ query, path: searchPath = ".", regex = false } = {}) {
+    const text = String(query ?? "");
+    if (!text.trim() || text.length > WORKSPACE_TOOL_LIMITS.queryLength) {
+      throw toolError(`Search query must contain 1 to ${WORKSPACE_TOOL_LIMITS.queryLength} characters.`, "INVALID_SEARCH_QUERY");
+    }
+    let matcher;
+    if (regex === true) {
+      try { matcher = new RegExp(text, "i"); }
+      catch { throw toolError("Search regex is invalid.", "INVALID_SEARCH_QUERY"); }
+    } else {
+      const needle = text.toLowerCase();
+      matcher = { test: line => line.toLowerCase().includes(needle) };
+    }
+    const root = workspacePath(searchPath, { allowRoot: true });
+    const files = [];
+    const queue = [root];
+    let truncated = false;
+    let rootIsFile = false;
+    if (root !== ".") {
+      rootIsFile = Boolean(staged.get(root) && staged.get(root).type !== "delete") || Boolean(await diskFile(root).catch(() => null));
+    }
+    if (rootIsFile) files.push(root);
+    else {
+      while (queue.length && files.length < WORKSPACE_TOOL_LIMITS.searchFiles) {
+        const directory = queue.shift();
+        for (const entry of await listDirectory(directory)) {
+          if (!visible(entry.path)) continue;
+          if (entry.type === "directory") queue.push(entry.path);
+          else files.push(entry.path);
+          if (files.length >= WORKSPACE_TOOL_LIMITS.searchFiles) { truncated = true; break; }
+        }
+      }
+      for (const [stagedPath, entry] of staged) {
+        if (entry.type === "create" && !files.includes(stagedPath) && (root === "." || stagedPath.startsWith(`${root}/`))) files.push(stagedPath);
+      }
+    }
+    const matches = [];
+    for (const filePath of files) {
+      if (signal?.aborted) throw toolError("Agent request was cancelled.", "REQUEST_CANCELLED");
+      let file;
+      try { file = await currentFile(filePath); } catch { continue; }
+      if (Buffer.byteLength(file.content) > WORKSPACE_TOOL_LIMITS.searchFileBytes) continue;
+      const lines = file.content.split(/\r?\n/);
+      for (let index = 0; index < lines.length; index += 1) {
+        if (matcher.test(lines[index].slice(0, WORKSPACE_TOOL_LIMITS.lineScanLength))) {
+          matches.push({ path: filePath, line: index + 1, snippet: lines[index].trim().slice(0, 240) });
+          if (matches.length >= WORKSPACE_TOOL_LIMITS.searchResults) { truncated = true; break; }
+        }
+      }
+      if (matches.length >= WORKSPACE_TOOL_LIMITS.searchResults) break;
+    }
+    return { query: text, path: root, matches, truncated };
+  }
+
+  async function read_file({ path: filePath, start_line = 1, end_line } = {}) {
+    const relativePath = workspacePath(filePath);
+    const file = await currentFile(relativePath);
+    const lines = file.content.split(/\r?\n/);
+    const start = Math.min(Math.max(Math.trunc(Number(start_line) || 1), 1), Math.max(lines.length, 1));
+    const requestedEnd = end_line === undefined || end_line === null ? start + WORKSPACE_TOOL_LIMITS.readLines - 1 : Math.trunc(Number(end_line) || start);
+    const end = Math.min(Math.max(requestedEnd, start), lines.length, start + WORKSPACE_TOOL_LIMITS.readLines - 1);
+    let content = lines.slice(start - 1, end).join("\n");
+    let truncated = end < lines.length;
+    if (Buffer.byteLength(content) > WORKSPACE_TOOL_LIMITS.readBytes) {
+      content = content.slice(0, WORKSPACE_TOOL_LIMITS.readBytes);
+      truncated = true;
+    }
+    return { path: relativePath, start_line: start, end_line: end, total_lines: lines.length, staged: file.staged, truncated, content };
+  }
+
+  async function stage(relativePath, nextContent) {
+    const content = String(nextContent ?? "");
+    if (Buffer.byteLength(content) > WORKSPACE_TOOL_LIMITS.writeBytes) throw toolError("File content exceeds the agent write limit.", "FILE_TOO_LARGE");
+    if (looksLikePlaceholderImplementation(content)) {
+      throw toolError(`Rejected placeholder implementation for ${relativePath}. Write the complete working source instead of TODOs, stubs, empty handlers, or ellipses.`, "AI_CHANGE_SET_PLACEHOLDER_RESPONSE");
+    }
+    const existing = staged.get(relativePath);
+    const disk = existing ? null : await diskFile(relativePath);
+    if (!existing && !disk && staged.size >= WORKSPACE_TOOL_LIMITS.stagedFiles) {
+      throw toolError(`A single agent turn may change at most ${WORKSPACE_TOOL_LIMITS.stagedFiles} files.`, "AGENT_CHANGE_LIMIT");
+    }
+    const previous = existing ? (existing.type === "delete" ? null : existing.content) : disk?.content ?? null;
+    const base = existing || (disk
+      ? { type: "update", before_sha256: disk.sha256, before_content: disk.content }
+      : { type: "create", before_sha256: null, before_content: null });
+    const type = base.type === "delete" ? "update" : base.type;
+    staged.set(relativePath, { ...base, type, content });
+    version += 1;
+    const preview = unifiedDiffPreview(base.before_content, content, relativePath);
+    const warnings = [];
+    if (/\.html?$/i.test(relativePath)) {
+      for (const asset of htmlLocalAssets(relativePath, content)) {
+        const stagedAsset = staged.get(asset);
+        if (stagedAsset && stagedAsset.type !== "delete") continue;
+        if (!stagedAsset && await diskFile(asset).catch(() => null)) continue;
+        warnings.push(`missing local asset: ${asset} (create it before finishing)`);
+      }
+    }
+    return {
+      path: relativePath,
+      type,
+      added: preview.added,
+      removed: preview.removed,
+      diff: preview.diff,
+      previous_changed: previous !== content,
+      warnings
+    };
+  }
+
+  async function edit_file({ path: filePath, old_text, new_text } = {}) {
+    const relativePath = workspacePath(filePath);
+    if (typeof old_text !== "string" || !old_text) throw toolError("edit_file requires a non-empty old_text copied exactly from read_file.", "INVALID_EDIT");
+    if (typeof new_text !== "string") throw toolError("edit_file requires new_text.", "INVALID_EDIT");
+    const file = await currentFile(relativePath);
+    const occurrences = file.content.split(old_text).length - 1;
+    if (occurrences === 0) throw toolError(`old_text was not found in ${relativePath}. Read the file again and copy the exact text.`, "EDIT_TEXT_NOT_FOUND");
+    if (occurrences > 1) throw toolError(`old_text matches ${occurrences} locations in ${relativePath}. Include more surrounding lines so it is unique.`, "EDIT_TEXT_AMBIGUOUS");
+    const index = file.content.indexOf(old_text);
+    return stage(relativePath, `${file.content.slice(0, index)}${new_text}${file.content.slice(index + old_text.length)}`);
+  }
+
+  async function write_file({ path: filePath, content } = {}) {
+    const relativePath = workspacePath(filePath);
+    if (typeof content !== "string") throw toolError("write_file requires string content.", "INVALID_EDIT");
+    return stage(relativePath, content);
+  }
+
+  async function delete_file({ path: filePath } = {}) {
+    const relativePath = workspacePath(filePath);
+    const existing = staged.get(relativePath);
+    if (existing?.type === "create") {
+      staged.delete(relativePath);
+      version += 1;
+      return { path: relativePath, type: "delete", unstaged_create: true };
+    }
+    const disk = existing ? { content: existing.before_content, sha256: existing.before_sha256 } : await diskFile(relativePath);
+    if (!disk) throw toolError(`File not found: ${relativePath}`, "ENOENT");
+    staged.set(relativePath, { type: "delete", before_sha256: disk.sha256, before_content: disk.content, content: null });
+    version += 1;
+    return { path: relativePath, type: "delete", ...unifiedDiffPreview(disk.content, null, relativePath), requires_confirmation: true };
+  }
+
+  async function resolveTask(taskOrCommand) {
+    const requested = String(taskOrCommand ?? "").trim();
+    const catalog = typeof listTasks === "function" ? await listTasks() : { tasks: [], unavailable: [], default_task: null };
+    const available = Array.isArray(catalog.tasks) ? catalog.tasks : [];
+    if (!requested) return { task: catalog.default_task || null, catalog };
+    const normalized = requested.replace(/\s+/g, " ");
+    const npmScript = /^npm (?:run )?([A-Za-z0-9:_-]+)$/.exec(normalized)?.[1];
+    const candidates = [normalized, npmScript ? `npm-${npmScript.replaceAll(":", "-")}` : null, npmScript === "test" ? "npm-test" : null].filter(Boolean);
+    return { task: candidates.find(candidate => available.includes(candidate)) || null, catalog, requested };
+  }
+
+  function changeSet(summary = "FELTUS CODE agent changes") {
+    if (!staged.size) return null;
+    let index = 0;
+    const operations = [...staged].map(([relativePath, entry]) => {
+      index += 1;
+      return {
+        id: `agent-${index}`,
+        type: entry.type,
+        path: relativePath,
+        ...(entry.type === "delete" ? {} : { content: entry.content }),
+        ...(entry.type === "create" ? {} : { before_sha256: entry.before_sha256 }),
+        reason: "Edited by the FELTUS CODE agent loop",
+        agent: "code-agent"
+      };
+    });
+    return normalizeChangeSet({ summary: String(summary || "FELTUS CODE agent changes").slice(0, 2000), operations });
+  }
+
+  async function run_command({ task_or_cmd } = {}) {
+    const resolved = await resolveTask(task_or_cmd);
+    if (!resolved.task) {
+      return {
+        task: null,
+        requested: resolved.requested || null,
+        code: null,
+        stdout: "",
+        stderr: "",
+        error: "TASK_NOT_ALLOWED",
+        message: "Only allowlisted project validation tasks may run. Choose one of available_tasks.",
+        available_tasks: resolved.catalog.tasks || []
+      };
+    }
+    if (typeof runCommand !== "function") throw toolError("The isolated task runner is unavailable.", "TASK_UNAVAILABLE");
+    const pending = changeSet();
+    let result;
+    try {
+      result = await runCommand({ task: resolved.task, changeSet: pending, signal });
+    } catch (error) {
+      if (["MISSING_LOCAL_ASSET", "AI_CHANGE_SET_PLACEHOLDER_RESPONSE", "EDIT_CONFLICT", "INVALID_CHANGE_SET"].includes(error?.code)) {
+        result = { task: resolved.task, code: 1, stdout: "", stderr: error.message, error_code: error.code };
+      } else if (error?.code === "TASK_UNAVAILABLE") {
+        result = { task: resolved.task, code: null, stdout: "", stderr: error.message, skipped: true };
+      } else {
+        throw error;
+      }
+    }
+    return {
+      task: result.task || resolved.task,
+      code: Number.isInteger(result.code) ? result.code : null,
+      skipped: result.skipped === true,
+      stdout: tail(result.stdout, WORKSPACE_TOOL_LIMITS.commandOutput),
+      stderr: tail(result.stderr, WORKSPACE_TOOL_LIMITS.commandOutput),
+      ...(result.error_code ? { error_code: result.error_code } : {}),
+      isolated: true
+    };
+  }
+
+  async function verifyStaged() {
+    const pending = changeSet();
+    if (!pending) return { ok: true };
+    try {
+      await reviewChangeSet({ repoRoot, changeSet: pending });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, code: error?.code || "INVALID_CHANGE_SET", message: redactSecrets(String(error?.message || "Staged changes failed validation.")) };
+    }
+  }
+
+  const handlers = { list_files, search_code, read_file, edit_file, write_file, delete_file, run_command };
+
+  return {
+    names: WORKSPACE_TOOL_NAMES,
+    async execute(name, args = {}) {
+      if (!Object.hasOwn(handlers, name)) throw toolError(`Unknown tool: ${String(name).slice(0, 60)}`, "UNKNOWN_TOOL");
+      if (args !== undefined && (args === null || typeof args !== "object" || Array.isArray(args))) throw toolError("Tool arguments must be a JSON object.", "INVALID_TOOL_ARGUMENTS");
+      return handlers[name](args || {});
+    },
+    changeSet,
+    verifyStaged,
+    resolveTask,
+    stagedPaths: () => [...staged.keys()],
+    get version() { return version; }
+  };
+}
 
 const AI_CHANGE_TYPES = new Set(["create", "update", "rename", "delete"]);
 
