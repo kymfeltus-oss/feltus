@@ -28,6 +28,37 @@ FELTUS CODE can initialize a new empty private repository per application, or se
 
 The standalone scaffold's mock `dev-server.mjs`, nested package manifest, and scaffold migration are retained for local reference but excluded from the production Docker build context. Production CODE UI/API routes use only the core FELTUS server and its configured AI Gateway.
 
+## Standalone extraction inventory
+
+This inventory covers the full `/code` workspace, including the editor, agent, Git, local folders, Preview, Design, Data, and Release. The localhost scaffold exposes file, Git, and task endpoints. A full extraction needs its own entry point wired to the existing CODE handlers, project identity and authorization, workspace storage, and AI runtime.
+
+### CODE-owned files
+
+The paths below are relative to `src/feltus-code/`.
+
+- **Browser workspace.** `web/index.html`, `web/feltus-code.css`, and `web/feltus-code.js`.
+- **Handlers and access.** `server/routes.mjs`, `server/security.mjs`, and `server/studio-capabilities.mjs`.
+- **Files, Git, and folders.** `server/file-tools.mjs`, `server/git-tools.mjs`, `server/git-import.mjs`, `server/repo-map.mjs`, `server/local-folders.mjs`, `server/local-sync.mjs`, and `server/local-source-seeder.mjs`.
+- **AI, execution, and review.** `server/agent.mjs`, `server/agent-workflow.mjs`, `server/ai-gateway.mjs`, `server/studio-context.mjs`, `server/studio-workflow.mjs`, `server/execution-store.mjs`, and `server/change-set.mjs`.
+- **Tasks and Preview.** `server/task-runner.mjs`, `server/preview-manager.mjs`, and `server/docker-preview-runner.mjs`.
+- **Design, Release, and export.** `server/design-studio.mjs`, `server/design-studio-lifecycle.mjs`, `server/repository-productionization.mjs`, `server/release-readiness.mjs`, and `server/portable-export.mjs`.
+- **Local scaffold and smoke tests.** `dev-server.mjs`, `package.json`, `migrations/20261102_feltus_code.sql`, and `tests/smoke.mjs`.
+
+### Shared code and runtime contracts
+
+- **HTTP entry point.** `src/server.js` supplies `handleFeltusCodeRequest`, the `/api/code/ui` and `/code-assets/` routes, project authorization, server-side repository resolution, AI streaming, session and thread history, activity and checkpoint persistence, and the Preview proxy.
+- **Project shell.** `index.html`, `src/app-wizard/app.js`, `src/app-wizard/app.css`, and `src/app-wizard/capabilities.js` supply the shell, project selection, workspace creation, import, and the embedded workspace. The shared contracts are `src/lib/feltus-app-wizard.js` and `src/lib/feltus-app-wizard-shared.js`. The GitHub account flow uses `src/lib/feltus-github.js` and `src/lib/feltus-github-api.js`. Team access uses `src/lib/feltus-authorization.js` and `src/lib/feltus-team-api.js`.
+- **AI runtime.** `src/lib/feltus-ai.js`, `src/lib/feltus-ai-providers.js`, `src/lib/feltus-ai-router.js`, `src/lib/feltus-ai-policy.js`, `src/lib/feltus-ai-history.js`, and `src/lib/feltus-ai-prompt.js` support model discovery, provider calls, endpoint trust, and prompt context.
+- **Design, Data, and Release.** `src/lib/feltus-design-state-storage.js` and `src/lib/feltus-data-model-api.js` supply the Design State and data-model contracts. The version, environment, build, Blueprint, and deployment APIs use `src/lib/feltus-application-state.js`, `src/lib/feltus-application-state-api.js`, `src/lib/feltus-day2-reconciliation.js`, and `src/lib/feltus-infrastructure-contract.js`. The application-state API also imports `src/lib/feltus-safe-endpoint-observer.js` and `src/lib/feltus-generated-app-auth.js`. The workspace loads version and environment data during startup, so a narrower extraction requires changing that startup wiring.
+- **Database.** `supabase/migrations/20261102010000_feltus_code.sql` is the integrated schema for sessions, actions, and checkpoints. It uses Supabase Auth, `feltus_applications`, and the `feltus_can_access_app` RLS function. See `supabase/migrations/20261024000001_v1_core_schema.sql`, `supabase/migrations/20261102000000_feltus_core_platform.sql`, and `supabase/migrations/20261102020000_feltus_deployment_control_plane.sql` for their definitions. The app wizard, application state, team accounts, and lifecycle migrations supply the surrounding project schema. Execution snapshots and undo records also use the persistent workspace filesystem.
+- **Runtime setup.** `scripts/dev.js`, the root `package.json` and `package-lock.json`, `.env.example`, `supabase/config.toml`, and `Dockerfile` describe the integrated setup. An extracted service requires Node.js, Git, persistent workspace storage, a configured AI runtime, and Docker for isolated Preview.
+
+### Verification files
+
+- **Primary suites.** `src/feltus-code/tests/smoke.mjs`, `scripts/code-ui-browser-check.mjs`, `scripts/code-agent-acceptance.mjs`, `scripts/code-agent-execution-tests.mjs`, and `scripts/build-studio-tests.mjs`.
+- **Feature suites.** `scripts/build-studio-preview-docker-integration.mjs`, `scripts/design-studio-tests.mjs`, `scripts/design-studio-preview-integration.mjs`, `scripts/local-workspace-seed-tests.mjs`, `scripts/productionization-tests.mjs`, and `scripts/release-readiness-tests.mjs`.
+- **Browser fixture.** `development/test-fixtures/feltus-code-e2e/`. The browser UI and acceptance suites currently rely on the integrated server and its project routes.
+
 ## Repository finalization and Day-2 lifecycle
 
 **Complexity absorption principle:** “FELTUS absorbs implementation complexity by default. Users interact with intent, outcomes, exceptions, and material decisions. Technical implementation evidence remains available through progressive disclosure.”
