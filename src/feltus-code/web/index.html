@@ -37,8 +37,8 @@
         </div>
       </details>
       <a class="side-nav" href="/apps/import" target="_top" data-add-project><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h7l2 2h9v12H3zM12 11v6m-3-3h6"/></svg>Add a project</a>
-      <div class="side-section"><span>Projects</span><a class="iconbtn" href="/apps/import" target="_top" aria-label="Add a project" title="Add a project"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></a></div>
-      <nav id="code-project-list" class="code-project-list" aria-label="Projects and threads"><p class="side-empty">Loading projects…</p></nav>
+      <div class="side-section"><span>Projects</span><button id="new-code-workspace" class="iconbtn" type="button" aria-label="New coding workspace" title="New coding workspace" hidden><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button></div>
+      <nav id="code-project-list" class="code-project-list" aria-label="Projects"><a class="side-nav project-link" href="/code" target="_top">Browse coding workspaces</a></nav>
       <nav id="primary-nav" class="primary-nav" aria-label="Application">
         <a href="/apps" target="_top">Home</a>
         <button class="active" type="button" data-workspace-tab="chat" aria-current="page">Create</button>
@@ -57,6 +57,7 @@
           <button type="button" data-workspace-tab="launch">Release tools</button>
           <button type="button" data-workspace-tab="terminal">Terminal</button>
           <button type="button" data-workspace-tab="changes">Changes</button>
+          <a id="code-source-link" href="/apps/import" target="_top">Connect GitHub Repo</a>
           <button id="quick-run" type="button">Run check</button>
         </nav>
       </details>
@@ -71,8 +72,8 @@
         <div class="header-context"><strong id="session-title" class="thread-title">Your app workspace</strong><span id="branch" class="branch">Reading Git state…</span></div>
         <span id="status" class="task-status" role="status" aria-live="polite">Starting Build Studio…</span>
         <div class="header-actions">
-          <button id="refresh-studio" class="outline" type="button" title="Refresh project state"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>Refresh</button>
-          <button id="toggle-panel" class="iconbtn" type="button" aria-label="Hide side panel" aria-expanded="true"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
+          <button id="refresh-studio" class="outline" type="button" aria-label="Refresh project state" title="Refresh project state"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg><span>Refresh</span></button>
+          <button id="toggle-panel" class="iconbtn" type="button" aria-label="Hide side panel" aria-controls="panel-tabs" aria-expanded="true" hidden><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
         </div>
       </header>
       <section id="workspace-setup" class="workspace-setup" hidden>
@@ -99,7 +100,8 @@
             <button id="close-panel" class="iconbtn" type="button" aria-label="Close side panel" title="Close side panel"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
           </nav>
           <section id="pane-chat" class="workspace-pane active" data-pane="chat">
-            <div id="chat-welcome" class="chat-welcome newpage"><span class="brand-mark welcome-mark" aria-hidden="true">F</span><h1>Let’s build</h1><p class="welcome-project" data-welcome-project>Describe what you want to make or change.</p>
+            <div id="conversation" class="conversation" aria-live="polite">
+              <div id="chat-welcome" class="chat-welcome newpage"><span class="brand-mark welcome-mark" aria-hidden="true">F</span><h1>Let’s build</h1><p class="welcome-project" data-welcome-project>Describe what you want to make or change.</p>
               <div class="chat-suggestions" aria-label="Ideas to get started">
                 <button type="button" data-chat-prompt="Build an appointment booking app for my business.">Appointment booking</button>
                 <button type="button" data-chat-prompt="Create a customer management system to track clients and follow-ups.">Customer management</button>
@@ -108,7 +110,6 @@
                 <button type="button" data-chat-prompt="Build a business dashboard to manage day-to-day operations.">Business dashboard</button>
               </div>
             </div>
-            <div id="conversation" class="conversation" aria-live="polite">
               <section id="agent-execution" class="agent-execution" aria-label="Live agent execution" hidden>
                 <div class="mini-heading"><div><span class="eyebrow">Live execution</span><strong>FELTUS CODE</strong></div><span id="agent-execution-state" class="status-pill">Waiting</span></div>
                 <div id="agent-execution-list" class="agent-execution-list"></div>

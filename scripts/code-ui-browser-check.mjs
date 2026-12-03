@@ -3,7 +3,7 @@
 //
 // Opens the local FELTUS CODE workspace (/code) in headless Chromium at desktop and
 // narrow viewports and checks the embedded /api/code/ui iframe for:
-//   - no horizontal overflow, with the composer inside the viewport
+//   - working sidebar and panel controls, with the composer inside the viewport
 //   - readable foreground/background contrast on "Run agent" and "Preview my app"
 //   - a submitted prompt stays cleared when the agent stream fails, and the thread
 //     shows the exact error with a Retry button (turn.error, HTTP error, network drop)
@@ -29,7 +29,8 @@ const CODE_PATH = process.env.FELTUS_CODE_UI_PATH || "/code";
 const IN_CI = ["1", "true"].includes(String(process.env.CI || "").toLowerCase()) || Boolean(process.env.GITHUB_ACTIONS);
 const VIEWPORTS = [
   { name: "desktop", width: 1440, height: 900 },
-  { name: "narrow", width: 960, height: 800 }
+  { name: "narrow", width: 960, height: 800 },
+  { name: "mobile", width: 390, height: 844 }
 ];
 const MIN_CONTRAST = 4.5;
 const UI_EXECUTION_ID = "11111111-2222-4333-8444-555555555555";
@@ -221,6 +222,34 @@ async function checkNoOverflow(frame, label) {
   }
 }
 
+async function checkWorkspaceNavigation(page, frame, viewport) {
+  const sidebar = frame.locator("#code-sidebar");
+  const sidebarToggle = frame.locator("#toggle-sidebar");
+  const panelToggle = frame.locator("#toggle-panel");
+  const panelTabs = frame.locator("#panel-tabs");
+  check(await sidebar.isVisible() === (viewport.width > 760), "sidebar starts open on wide screens and closes on mobile");
+  if (!(await sidebar.isVisible())) await sidebarToggle.click();
+  check(await frame.locator('#code-project-list [aria-current="page"]').count() === 1, "sidebar shows the active coding project");
+  await frame.locator("#new-code-workspace").click();
+  const createDialog = page.getByRole("dialog", { name: "New Coding Workspace" });
+  await createDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await sidebarToggle.click();
+  check(!(await sidebar.isVisible()) && await sidebarToggle.getAttribute("aria-expanded") === "false", "sidebar toggle hides the sidebar and updates its accessible state");
+
+  if (!(await panelTabs.isVisible())) await panelToggle.click();
+  await panelTabs.locator('[data-workspace-tab="changes"]').click();
+  check(await frame.locator("#pane-changes").isVisible() && await frame.locator("#pane-chat").isVisible(), "Review displays changes alongside the conversation");
+  await frame.locator("#close-panel").click();
+  check(!(await frame.locator("#pane-changes").isVisible()) && await panelToggle.getAttribute("aria-expanded") === "false", "close panel returns the workspace to chat");
+  await panelToggle.click();
+  await panelTabs.getByRole("button", { name: "Files" }).click();
+  check(await frame.locator("#tree").isVisible(), "Files opens the existing file tree");
+  check(await frame.locator("#code").isVisible(), "Files opens the existing editor");
+  await frame.locator("#close-panel").click();
+  if (viewport.width > 760) await sidebarToggle.click();
+  if (viewport.width > 850) await panelToggle.click();
+}
+
 function sseBody(frames) {
   return frames.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`).join("");
 }
@@ -335,9 +364,13 @@ async function run() {
           return role && !/checking access/i.test(role) && document.getElementById("send-ai")?.disabled === false;
         }, null, { timeout: 30000 });
 
-        const outer = await page.evaluate(() => ({ scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth, innerWidth: window.innerWidth, iframeRight: document.querySelector('iframe[src*="/api/code/ui"]').getBoundingClientRect().right }));
+        const outer = await page.evaluate(() => {
+          const iframe = document.querySelector('iframe[src*="/api/code/ui"]').getBoundingClientRect();
+          return { scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth, innerWidth: window.innerWidth, left: iframe.left, top: iframe.top, right: iframe.right, bottom: iframe.bottom, innerHeight: window.innerHeight };
+        });
         check(outer.scrollWidth <= outer.clientWidth, `/code page: no horizontal overflow (scrollWidth ${outer.scrollWidth} <= clientWidth ${outer.clientWidth})`);
-        check(outer.iframeRight <= outer.innerWidth, `/code page: workspace iframe right edge ${outer.iframeRight.toFixed(1)} <= innerWidth ${outer.innerWidth}`);
+        check(outer.left === 0 && outer.top === 0 && outer.right === outer.innerWidth && outer.bottom === outer.innerHeight, "/code page: workspace fills the viewport");
+        await checkWorkspaceNavigation(page, frame, viewport);
         await checkNoOverflow(frame, "workspace iframe");
 
         await checkContrast(frame, "#send-ai", "Primary button \"Run agent\"");
@@ -400,7 +433,7 @@ async function run() {
     console.error(`\nFAIL FELTUS CODE browser UI check: ${failures.length} assertion(s) failed.`);
     process.exit(1);
   }
-  console.log("\nPASS FELTUS CODE browser UI check: layout, contrast, and stream-failure handling at 1440x900 and 960x800");
+  console.log("\nPASS FELTUS CODE browser UI check: navigation, layout, contrast, and stream-failure handling at desktop, narrow, and mobile widths");
 }
 
 await run();

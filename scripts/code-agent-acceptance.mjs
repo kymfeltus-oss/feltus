@@ -314,7 +314,7 @@ async function main() {
     if (result.status !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr}`);
   }
   await startServer();
-  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+  const stamp = new Date().toISOString().replace(/[:.TZ]/g, "-");
   const appA = await createApp(`CODE acceptance A ${stamp}`);
   const appB = await createApp(`CODE acceptance B ${stamp}`);
   evidence.apps = [appA.id, appB.id];
@@ -600,20 +600,22 @@ async function main() {
       await page.fill("#import-repository-url", "https://github.com/acme/storefront");
       check(await page.inputValue("#existing-app-name") === "storefront", "H1 the project name is suggested from the repository");
       await page.fill("#import-repository-url", "https://evil.example/acme/storefront");
+      const storefrontName = `CODE acceptance storefront ${stamp}`;
+      await page.fill("#existing-app-name", storefrontName);
       await page.click("#existing-app-form [type=submit]");
       await page.waitForFunction(() => (document.getElementById("existing-app-error")?.textContent || "").length > 0, null, { timeout: 30000 });
       const repoError = await page.textContent("#existing-app-error");
       check(/github\.com/.test(repoError) && /was created/.test(repoError), `H1 an unsupported address explains what is accepted and keeps the created project (${repoError.slice(0, 120)})`);
       const createdForRetry = await api("/api/apps");
-      const storefront = (Array.isArray(createdForRetry.data) ? createdForRetry.data : []).filter(item => item.app_name === "storefront");
+      const storefront = (Array.isArray(createdForRetry.data) ? createdForRetry.data : []).filter(item => item.app_name === storefrontName);
       storefront.forEach(item => evidence.apps.push(item.id));
       await page.evaluate(() => { document.getElementById("existing-app-error").textContent = ""; });
       await page.click("#existing-app-form [type=submit]");
       await page.waitForFunction(() => (document.getElementById("existing-app-error")?.textContent || "").length > 0, null, { timeout: 30000 });
-      const afterRetry = [].concat((await api("/api/apps")).data || []).filter(item => item.app_name === "storefront");
+      const afterRetry = [].concat((await api("/api/apps")).data || []).filter(item => item.app_name === storefrontName);
       check(storefront.length === 1 && afterRetry.length === 1, `H1 retrying reuses the project instead of creating another (${storefront.length} → ${afterRetry.length})`);
       await page.click('[data-import-source="folder"]');
-      await page.fill("#existing-app-name", "Folder project");
+      await page.fill("#existing-app-name", `CODE acceptance folder ${stamp}`);
       await page.click("#existing-app-form [type=submit]");
       await page.waitForURL(/\/code\/[0-9a-f-]{36}\?connect=folder$/, { timeout: 30000 });
       const folderAppId = page.url().match(/\/code\/([0-9a-f-]{36})/)?.[1];

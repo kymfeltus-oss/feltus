@@ -1257,9 +1257,37 @@ async function renderStandaloneWorkspace(route) {
     const workspace = app
       ? workspaceError
         ? `<div class="standalone-code-message"><div class="error-banner" role="alert">${esc(workspaceError)}</div><button class="button button-primary" type="button" data-retry-code-workspace>Retry workspace setup</button><a class="button button-quiet" href="/apps/${encodeURIComponent(app.id)}/source" data-nav>Connect GitHub Repo</a></div>`
-        : `<iframe title="FELTUS CODE workspace for ${esc(app.app_name)}" src="/api/code/ui?app_id=${encodeURIComponent(app.id)}&amp;embedded=1${new URLSearchParams(location.search).get("connect") === "folder" ? "&amp;connect=folder" : ""}" referrerpolicy="no-referrer"></iframe>`
+        : `<iframe title="FELTUS CODE workspace for ${esc(app.app_name)}" src="/api/code/ui?app_id=${encodeURIComponent(app.id)}&amp;embedded=1${new URLSearchParams(location.search).get("connect") === "folder" ? "&amp;connect=folder" : ""}&amp;surface=code" referrerpolicy="no-referrer"></iframe>`
       : `<div class="empty-state"><strong>No active project yet.</strong>Create a coding workspace to open FELTUS CODE, or add a project from a GitHub repository or a folder on this computer.<div class="action-row" style="justify-content:center"><button class="button button-primary" type="button" data-standalone-create="code">+ New Coding Workspace</button><a class="button" href="/apps/import" data-nav data-add-project>Add a project</a></div></div>`;
-    view.innerHTML = `<div class="standalone-product-shell standalone-code-shell">${standaloneHeader(product, apps, app, section)}<main class="standalone-code-content">${workspace}</main></div>`;
+    const header = app && !workspaceError ? "" : standaloneHeader(product, apps, app, section);
+    view.innerHTML = `<div class="standalone-product-shell standalone-code-shell">${header}<main class="standalone-code-content">${workspace}</main></div>`;
+    const frame = view.querySelector(".standalone-code-content iframe");
+    frame?.addEventListener("load", () => {
+      const frameDocument = frame.contentDocument;
+      const projectList = frameDocument?.getElementById("code-project-list");
+      const create = frameDocument?.getElementById("new-code-workspace");
+      if (!projectList || !create) return;
+      projectList.replaceChildren(...apps.map(project => {
+        const link = frameDocument.createElement("a");
+        const href = `/code/${encodeURIComponent(project.id)}`;
+        link.className = "side-nav project-link";
+        link.href = href;
+        link.target = "_top";
+        link.textContent = project.app_name;
+        if (project.id === app.id) link.setAttribute("aria-current", "page");
+        link.addEventListener("click", event => {
+          if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          state.activeOrganizationId = UUID_PATTERN.test(String(project.organization_id || ""))
+            ? project.organization_id
+            : state.session?.tenant?.organization_id || null;
+          navigate(href);
+        });
+        return link;
+      }));
+      create.hidden = false;
+      create.onclick = () => openStandaloneCreate("code");
+    });
     view.querySelector("[data-retry-code-workspace]")?.addEventListener("click", () => renderStandaloneWorkspace(route));
     return;
   }

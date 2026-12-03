@@ -1402,9 +1402,9 @@ input[type="checkbox"] {
 .standalone-create-dialog .section-subtitle{margin-bottom:12px}
 .standalone-modal-close{position:absolute;top:12px;right:13px;width:36px;height:36px;border:1px solid var(--line);border-radius:9px;color:var(--text);background:transparent;font-size:20px}
 body.standalone-code-route{padding:0;overflow:hidden}
-body.standalone-code-route>.app-shell{height:100dvh;min-height:0}
+body.standalone-code-route>.app-shell{height:100dvh;min-height:0;grid-template:minmax(0,1fr)/minmax(0,1fr)}
 body.standalone-code-route>.app-shell>.customer-sidebar,body.standalone-code-route>.app-shell>.topbar,body.standalone-code-route>.app-shell>.mobile-nav{display:none}
-body.standalone-code-route #view{height:100dvh;min-height:0;overflow:hidden}
+body.standalone-code-route #view{grid-area:1/1;height:100dvh;min-height:0;overflow:hidden}
 @media(max-width:760px){.standalone-header{align-items:flex-start;flex-wrap:wrap;gap:10px;padding:11px 13px}.standalone-product-title{align-self:center}.standalone-project-switcher{flex:1;min-width:140px}.standalone-header-actions{width:100%;margin-left:0}.standalone-header-actions .button{flex:1;min-height:38px;padding-inline:9px;font-size:11px}.standalone-header-actions .cap-status{font-size:9px}.standalone-backend-layout{display:block}.standalone-backend-sidebar{padding:8px;border-right:0;border-bottom:1px solid var(--line);overflow-x:auto}.standalone-backend-sidebar nav{position:static;display:flex;width:max-content;gap:3px}.standalone-backend-link{padding:9px 11px;white-space:nowrap}.standalone-backend-content{padding:22px 15px 44px}.standalone-backend-heading{align-items:center}.standalone-backend-heading h1{font-size:24px}.standalone-code-shell .standalone-header-actions .button{flex:1}.cap-realtime-events{max-height:45vh}}
 
 body.standalone-backend-route,

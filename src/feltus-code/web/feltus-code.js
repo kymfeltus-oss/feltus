@@ -1,11 +1,16 @@
 const $ = id => document.getElementById(id);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-const projectId = new URLSearchParams(location.search).get("app_id");
-if (new URLSearchParams(location.search).get("embedded") === "1") document.body.classList.add("embedded-studio");
+const studioParams = new URLSearchParams(location.search);
+const projectId = studioParams.get("app_id");
+const embedded = studioParams.get("embedded") === "1" && studioParams.get("surface") !== "code";
+const compactSidebar = matchMedia("(max-width: 760px)");
+const compactPanel = matchMedia("(max-width: 850px)");
+if (embedded) document.body.classList.add("embedded-studio");
 if (projectId) {
   const appPath = `/apps/${encodeURIComponent(projectId)}`;
   $("connections-link").href = `${appPath}/relationships`;
   $("my-app-link").href = appPath;
+  $("code-source-link").href = `${appPath}/source`;
 }
 let previewHeartbeatTimer = null;
 let previewHeartbeatBusy = false;
@@ -145,29 +150,47 @@ function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
 }
 
-function switchPane(name) {
+function setSidebarOpen(open) {
+  $("code-sidebar").hidden = !open;
+  $("code-shell").classList.toggle("sidebar-closed", !open);
+  $("toggle-sidebar").setAttribute("aria-expanded", String(open));
+  $("toggle-sidebar").setAttribute("aria-label", open ? "Hide sidebar" : "Show sidebar");
+}
+
+function switchPane(name, { showPanel = name !== "chat" || !compactPanel.matches } = {}) {
   if (!$("pane-" + name)) return;
   state.activePane = name;
   const splitPanes = ["chat", "changes", "preview", "design", "launch"];
   const splitWorkspace = splitPanes.includes(name);
-  document.querySelector(".workspace-panel").classList.toggle("split-workspace", splitWorkspace);
+  const workspace = document.querySelector(".workspace-panel");
+  workspace.classList.toggle("split-workspace", splitWorkspace);
+  $("code-shell").classList.toggle("panel-closed", !showPanel);
+  $("panel-tabs").hidden = !showPanel;
+  $("toggle-panel").setAttribute("aria-expanded", String(showPanel));
+  $("toggle-panel").setAttribute("aria-label", showPanel ? "Hide side panel" : "Show side panel");
   const inspectionPane = name === "chat" ? "preview" : name;
   $$('[data-workspace-tab]').forEach(button => {
-    const active = button.dataset.workspaceTab === name;
+    const active = button.dataset.workspaceTab === (button.closest("#panel-tabs") ? inspectionPane : name);
     button.classList.toggle("active", active);
     if (active) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   });
   $$('[data-pane]').forEach(pane => {
     const active = splitWorkspace
-      ? pane.dataset.pane === "chat" || pane.dataset.pane === inspectionPane
+      ? pane.dataset.pane === "chat" || (showPanel && pane.dataset.pane === inspectionPane)
       : pane.dataset.pane === name;
     pane.hidden = !active;
     pane.classList.toggle("active", active);
   });
   if (name === "data") renderSchema();
-  if (inspectionPane === "preview") renderPreview();
-  if (name === "design") loadDesign().catch(showError);
+  if (showPanel && inspectionPane === "preview") renderPreview();
+  if (showPanel && name === "design") loadDesign().catch(showError);
+}
+
+function closeSidePanel() {
+  const isSplit = document.querySelector(".workspace-panel").classList.contains("split-workspace");
+  switchPane(isSplit ? state.activePane : "chat", { showPanel: false });
+  $("toggle-panel").focus();
 }
 
 function setChatProgress(message) {
@@ -617,11 +640,13 @@ function renderConversationFromActivity() {
   const actions = state.context?.recent_activity || [];
   if (!actions.length) return;
   const conversation = $("conversation");
+  const welcome = $("chat-welcome");
   const executionPanel = $("agent-execution");
   const resultCard = $("application-result-card");
   const previewCard = $("chat-preview-card");
   conversation.replaceChildren();
-  // Static panels live inside #conversation; re-append them so the live agent timeline survives re-renders.
+  // Keep the welcome view and live panels mounted when rebuilding the thread from activity.
+  conversation.append(welcome);
   if (executionPanel) conversation.append(executionPanel);
   if (resultCard) conversation.append(resultCard);
   if (previewCard) conversation.append(previewCard);
@@ -844,6 +869,9 @@ async function createCodeThread() {
   const thread = result.thread || result;
   rememberCodeThread(thread);
   clearThreadPresentation();
+  switchPane("chat");
+  if (compactSidebar.matches || embedded) setSidebarOpen(false);
+  $("prompt").focus();
   setStatus("New coding thread started.");
 }
 
@@ -1537,6 +1565,7 @@ async function loadLocalFolderControls() {
   if (!localFolderPromptShown && new URLSearchParams(location.search).get("connect") === "folder" &&
       !localFolder.linked && !localBridge.handle && !$("local-folder-control").hidden) {
     localFolderPromptShown = true;
+    setSidebarOpen(true);
     $("local-folder-control").open = true;
     (localFolder.enabled ? $("local-folder-list") : $("local-bridge-connect"))?.scrollIntoView?.({ block: "nearest" });
     setStatus(localFolder.enabled
@@ -3281,6 +3310,7 @@ async function loadWorkspace() {
     document.body.classList.add("workspace-not-initialized");
     $("workspace-setup").hidden = false;
     $("workspace-app").hidden = true;
+    $("toggle-panel").hidden = true;
     $("primary-nav").hidden = true;
     $("initialize-workspace").disabled = !state.capabilities.canEditCode;
     setStatus(state.capabilities.canEditCode ? "Your application is ready to set up." : "Ask an app editor to prepare this workspace.");
@@ -3291,6 +3321,7 @@ async function loadWorkspace() {
   $("workspace-setup").hidden = true;
   $("primary-nav").hidden = false;
   $("workspace-app").hidden = false;
+  $("toggle-panel").hidden = false;
   const [sessionResult, access, taskCatalog, contextResult, appResult] = await Promise.all([
     api(projectQuery("/api/code/session")),
     api(projectQuery("/api/code/capabilities")),
@@ -3412,7 +3443,32 @@ function updateSelectionState() {
 }
 
 function bindEvents() {
-  $$('[data-workspace-tab]').forEach(button => button.addEventListener("click", () => switchPane(button.dataset.workspaceTab)));
+  $("toggle-sidebar").onclick = () => setSidebarOpen($("code-sidebar").hidden);
+  $("toggle-panel").onclick = () => {
+    if ($("panel-tabs").hidden) switchPane(state.activePane, { showPanel: true });
+    else closeSidePanel();
+  };
+  $("close-panel").onclick = closeSidePanel;
+  compactSidebar.addEventListener("change", () => setSidebarOpen(!embedded && !compactSidebar.matches));
+  compactPanel.addEventListener("change", () => {
+    if (state.activePane === "chat" && !$("workspace-app").hidden) switchPane("chat");
+  });
+  document.addEventListener("keydown", event => {
+    if (event.defaultPrevented || event.key !== "Escape") return;
+    if ((compactSidebar.matches || embedded) && !$("code-sidebar").hidden) {
+      setSidebarOpen(false);
+      $("toggle-sidebar").focus();
+    } else if (compactPanel.matches && !$("workspace-app").hidden && !$("panel-tabs").hidden) {
+      closeSidePanel();
+    }
+  });
+  $$('[data-workspace-tab]').forEach(button => button.addEventListener("click", () => {
+    switchPane(button.dataset.workspaceTab);
+    if ((compactSidebar.matches || embedded) && button.closest("#code-sidebar")) {
+      setSidebarOpen(false);
+      $("toggle-sidebar").focus();
+    }
+  }));
   $$('[data-ai-mode]').forEach(button => button.addEventListener("click", () => {
     state.aiMode = button.dataset.aiMode;
     $$('[data-ai-mode]').forEach(item => item.classList.toggle("active", item === button));
@@ -3617,6 +3673,7 @@ async function exportApplication() {
 }
 
 async function boot() {
+  setSidebarOpen(!embedded && !compactSidebar.matches);
   bindEvents();
   if (!projectId) {
     setStatus("No authorized FELTUS app was selected.", true);
