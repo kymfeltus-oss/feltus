@@ -106,7 +106,7 @@ export function createExecutionStore({ repoRoot, leaseMs = 120000, now = () => D
     return { holder: instanceId, token: crypto.randomUUID(), expires_at: new Date(now() + leaseMs).toISOString() };
   }
 
-  async function create({ executionId = crypto.randomUUID(), appId, ownerId, actorId, threadId = null, prompt, approvalMode, model = null }) {
+  async function create({ executionId = crypto.randomUUID(), appId, ownerId, actorId, threadId = null, prompt, approvalMode, approvedPlan = null, model = null }) {
     const id = assertExecutionId(executionId);
     if (await read(id)) throw fail("Execution already exists.", "EXECUTION_EXISTS", 409);
     const timestamp = new Date(now()).toISOString();
@@ -118,6 +118,7 @@ export function createExecutionStore({ repoRoot, leaseMs = 120000, now = () => D
       thread_id: threadId,
       prompt: String(prompt || "").slice(0, 8000),
       approval_mode: approvalMode,
+      ...(approvedPlan ? { approved_plan: approvedPlan } : {}),
       model,
       status: "running",
       stage: "starting",

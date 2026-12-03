@@ -507,7 +507,7 @@ for (const response of [localStateResponse, localEnvironmentResponse, localBuild
   assert.doesNotMatch(response.body, /Blueprint history could not be loaded/, "empty Blueprint history must not show a startup error");
 }
 assert.equal(hostedBranchReads, 0, "local CODE branch state must not query hosted repository branches");
-assert.match(webSource, /async function refreshGitStatus\(\)[\s\S]*?api\(projectQuery\("\/api\/code\/git\/status"\)\)/);
+assert.match(webSource, /async function refreshGitStatus\(\{ prefetched = null \} = \{\}\)[\s\S]*?prefetched \|\| await api\(projectQuery\("\/api\/code\/git\/status"\)\)/, "Git status uses bootstrap data when present and its own route otherwise");
 assert.match(webSource, /async function loadCheckpoints\([\s\S]*?api\(projectQuery\("\/api\/code\/git\/log\?limit=100"\)\)/);
 assert.match(webSource, /async function loadVersion\(\)[\s\S]*?api\(`\/api\/apps\/\$\{encodeURIComponent\(projectId\)\}\/state`\)[\s\S]*?\/environments[\s\S]*?\/builds/);
 assert.match(webSource, /async function loadWorkspace\(\)[\s\S]*?loadVersion\(\)/, "Build Studio startup must continue to load authoritative version state");
@@ -1202,7 +1202,7 @@ assert.match(webSource, /function renderFriendlyError\(node, error\)[\s\S]*Techn
 assert.match(webSource, /async function applyChanges\(selectedOnly\)[\s\S]*?if \(!window\.confirm\(wording\)\) return;[\s\S]*?\/api\/code\/change-set\/apply/, "AI changes remain subject to explicit approval before application");
 const runStudioAgentSource = webSource.match(/async function runStudioAgent\([\s\S]*?\n\}/)?.[0] || "";
 assert.doesNotMatch(runStudioAgentSource, /window\.confirm/, "sending a Build request starts the agent without a redundant confirmation");
-assert.match(runStudioAgentSource, /auto_apply: true/, "Build opts into automatic apply after validation");
+assert.match(runStudioAgentSource, /auto_apply: !approvedPlan/, "Build opts into automatic apply after validation, except for an approved plan, which stages its changes for review");
 assert.match(runStudioAgentSource, /applied\.undo_token[\s\S]*renderChangeSet\(applied\.review, \{ readOnly: true \}\)/, "the validated diff and undo token are surfaced after automatic apply");
 assert.match(webSource, /!state\.undo\.autoApplied && !window\.confirm/, "automatically applied changes have one-click Undo");
 assert.match(serverSource, /body\.auto_apply !== false[\s\S]*canApplyAIChanges/, "automatic apply respects the explicit opt-out and existing apply capability");
@@ -1585,7 +1585,7 @@ assert.match(webSource, /thread_id: state\.codeThreadId/);
 assert.match(webSource, /Accept: "text\/event-stream, application\/json"/);
 assert.match(webSource, /\$\("approval-mode"\)\.onchange/);
 assert.match(webSource, /\$\("new-code-thread"\)\.onclick/);
-assert.match(webSource, /requestStudioAgentResponse\(\{ \.\.\.requestBody\(prompt\)/, "Build prompts stream the agent loop");
+assert.match(webSource, /requestStudioAgentResponse\(\{\s*\.\.\.requestBody\(prompt\)/, "Build prompts stream the agent loop");
 assert.match(webCss, /\.agent-execution-step\.command \.agent-execution-output/, "Ran command steps render as dark console blocks");
 console.log("PASS FELTUS CODE agent route, thread routes, approval selector, and live execution UI wiring");
 
@@ -1627,11 +1627,12 @@ console.log("PASS FELTUS CODE agent route, thread routes, approval selector, and
   assert.ok(runSource.indexOf('$("prompt").value = "";') > -1 && runSource.indexOf('$("prompt").value = "";') < runSource.indexOf('appendMessage("user"'), "the composer is cleared when the user bubble is appended");
   assert.doesNotMatch(runSource.replaceAll('$("prompt").value = "";', ""), /\$\("prompt"\)\.value\s*=/, "a failed stream never writes the sent prompt back into the composer");
   assert.doesNotMatch(webSource, /\$\("prompt"\)\.value = prompt;/, "no flow restores a submitted prompt into the composer");
-  assert.match(runSource, /catch \(error\) \{\s*\$\("chat-progress"\)\?\.remove\(\);[\s\S]*renderAgentErrorBanner\(error, prompt\)/, "errors stop the progress indicator and render an in-thread banner");
+  assert.match(runSource, /catch \(error\) \{\s*\$\("chat-progress"\)\?\.remove\(\);[\s\S]*renderAgentErrorBanner\(error, retryAction/, "errors stop the progress indicator and render an in-thread banner");
   const bannerSource = webSource.match(/function renderAgentErrorBanner\([\s\S]*?\n\}/)?.[0] || "";
   assert.match(bannerSource, /message\.textContent = errorMessage\(error\)/, "the banner shows the exact error message");
-  assert.match(bannerSource, /retry\.textContent = "Retry"[\s\S]*runStudioAgent\(prompt, \{ retry: true \}\)/, "Retry resends the same prompt without duplicating the user bubble");
-  assert.match(runSource, /if \(!retry && !resumeExecutionId\) appendMessage\("user", "You", prompt\)/, "Retry and Resume never duplicate the user message");
+  assert.match(bannerSource, /retry\.textContent = "Retry"[\s\S]*retryAction\(\)/, "the banner's Retry button runs the retry action");
+  assert.match(runSource, /const retryAction = prompt && !resumeExecutionId \? \(\) => runStudioAgent\(prompt, \{ retry: true, approvedPlan \}\)/, "Retry resends the same prompt (and approved plan) without duplicating the user bubble");
+  assert.match(runSource, /if \(!retry && !resumeExecutionId && !approvedPlan\) appendMessage\("user", "You", prompt\)/, "Retry, Resume, and approved-plan runs never duplicate the user message");
 
   // Behavioral check of the browser stream reader with a stubbed fetch.
   const parseSource = webSource.match(/function parseSseBlock\([\s\S]*?\n\}/)?.[0];

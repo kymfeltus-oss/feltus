@@ -2,10 +2,12 @@ import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { assertNoSymlinkTraversal, normalizeRelativePath, redactSecrets, safeProjectEnvironment } from "./security.mjs";
+import { DEPENDENCIES_NOT_INSTALLED, inspectDependencies } from "./task-runner.mjs";
+import { STATIC_PREVIEW_CANDIDATES, matchFrameworkPreviewScript, normalizeScriptValue } from "./preview-scripts.mjs";
 
 const MAX_OUTPUT = 200000;
 const MAX_PROXY_BYTES = 8 * 1024 * 1024;
-const READY_TIMEOUT_MS = 30000;
+const READY_TIMEOUT_MS = 90000;
 const DEFAULT_IDLE_TIMEOUT_MS = 120000;
 
 function previewError(message, code, status = 400) {
@@ -25,19 +27,10 @@ function allocatePort() {
 }
 
 function previewCommand(scriptName, scriptValue, port) {
-  const command = String(scriptValue || "").trim().replace(/\s+/g, " ");
-  const npmRun = args => ({ command: "npm", args: ["run", scriptName, "--ignore-scripts", "--", ...args] });
-  if (scriptName === "dev" && command === "vite") {
-    return npmRun(["--host", "0.0.0.0", "--port", String(port), "--strictPort"]);
-  }
-  if (scriptName === "preview" && command === "vite preview") {
-    return npmRun(["--host", "0.0.0.0", "--port", String(port), "--strictPort"]);
-  }
-  if (scriptName === "dev" && command === "next dev") {
-    return npmRun(["--hostname", "0.0.0.0", "--port", String(port)]);
-  }
-  if (scriptName === "start" && command === "next start") {
-    return npmRun(["--hostname", "0.0.0.0", "--port", String(port)]);
+  const command = normalizeScriptValue(scriptValue);
+  const framework = matchFrameworkPreviewScript(scriptName, command);
+  if (framework) {
+    return { command: "npm", args: ["run", scriptName, "--ignore-scripts", "--", ...framework.previewArgs(port)] };
   }
   if (scriptName === "dev") {
     const match = command.match(/^node\s+((?:\.\/)?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.(?:js|mjs|cjs))$/i);
@@ -69,7 +62,7 @@ async function readPreviewScript(repoRoot, port) {
     }
   }
 
-  for (const candidate of ["index.html", "src/index.html"]) {
+  for (const candidate of STATIC_PREVIEW_CANDIDATES) {
     await assertNoSymlinkTraversal(repoRoot, candidate);
     const stat = await fs.stat(path.join(repoRoot, candidate)).catch(() => null);
     if (!stat?.isFile()) continue;
@@ -175,9 +168,29 @@ export function createPreviewManager({
   if (!repoRoot) throw new TypeError("Preview manager requires repoRoot.");
   let processState = null;
   let idleTimer = null;
+  // Set when the last start found package.json dependencies without node_modules. A clean,
+  // non-failed state: nothing was launched, and installing dependencies resolves it.
+  let dependencyBlock = null;
   const errors = [];
 
+  function dependencyState() {
+    return {
+      status: "dependencies_not_installed",
+      code: DEPENDENCIES_NOT_INSTALLED,
+      available: true,
+      reason: `Install this project's dependencies to start Preview: package.json declares ${dependencyBlock.dependencies.declared} package(s) and node_modules is missing.`,
+      dependencies: dependencyBlock.dependencies,
+      script: dependencyBlock.script,
+      port: null,
+      url: null,
+      stdout: "",
+      stderr: "",
+      errors: [...errors]
+    };
+  }
+
   function publicState() {
+    if (!processState && dependencyBlock) return dependencyState();
     if (!processState) return {
       status: typeof launchIsolatedPreview === "function" ? "stopped" : "unavailable",
       available: typeof launchIsolatedPreview === "function",
@@ -249,9 +262,19 @@ export function createPreviewManager({
     if (typeof launchIsolatedPreview !== "function") {
       throw previewError("Secure preview is not available in this workspace yet.", "PREVIEW_ISOLATION_UNAVAILABLE", 503);
     }
+    dependencyBlock = null;
     const port = await allocate();
     const script = await readPreviewScript(repoRoot, port);
-    const launch = await launchIsolatedPreview({
+    if (script.name !== "static") {
+      const dependencies = inspectDependencies(repoRoot);
+      if (dependencies.missing) {
+        dependencyBlock = { script: script.name, dependencies };
+        return dependencyState();
+      }
+    }
+    let launch;
+    try {
+      launch = await launchIsolatedPreview({
       cwd: repoRoot,
       repoRoot,
       command: script.command,
@@ -265,7 +288,12 @@ export function createPreviewManager({
         BROWSER: "none",
         FELTUS_PREVIEW: "1"
       } })
-    });
+      });
+    } catch (error) {
+      if (error?.code !== DEPENDENCIES_NOT_INSTALLED) throw error;
+      dependencyBlock = { script: script.name, dependencies: error.dependencies || inspectDependencies(repoRoot) };
+      return dependencyState();
+    }
     if (!launch || launch.isolated !== true || launch.port !== port || !launch.child || typeof launch.child.kill !== "function") {
       launch?.child?.kill?.("SIGTERM");
       throw previewError("The configured preview runner did not confirm an isolated project container.", "PREVIEW_ISOLATION_UNAVAILABLE", 503);
@@ -324,6 +352,7 @@ export function createPreviewManager({
 
   async function stop() {
     clearIdleTimer();
+    dependencyBlock = null;
     const child = processState?.child;
     if (!child || processState.childClosed) return publicState();
     if (!["starting", "running", "stopping", "failed"].includes(processState.status)) return publicState();

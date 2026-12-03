@@ -27,6 +27,7 @@ const state = {
   unavailableTasks: [],
   aiMode: "Build",
   plan: null,
+  planPrompt: null,
   appName: "Your application",
   appDescription: "",
   applicationCreated: false,
@@ -221,7 +222,9 @@ function renderChatPreviewCard() {
   const frame = $("chat-preview-frame");
   const status = $("chat-preview-status");
   const start = $("chat-start-preview");
-  status.textContent = running ? "Your app is running in a safe preview." : "See your app as it comes together.";
+  status.textContent = running ? "Your app is running in a safe preview."
+    : state.preview.status === "dependencies_not_installed" ? "Install this project’s dependencies from Preview to see your app."
+      : "See your app as it comes together.";
   frame.hidden = !running;
   start.hidden = running;
   start.disabled = !state.capabilities.canUseTerminal || state.preview.available === false;
@@ -308,8 +311,10 @@ function applyPermissions() {
   $("rename-file").disabled = !can.canEditCode || !state.activePath;
   $("delete-file").disabled = !can.canEditCode || !state.activePath;
   $("replace-code").disabled = !can.canEditCode || !state.activePath || state.files.get(state.activePath)?.editable === false;
-  $("send-ai").disabled = !can.canRunAgent;
-  $("run-agent").disabled = !can.canRunAgent;
+  $("send-ai").disabled = !can.canRunAgent || Boolean(state.aiRequest);
+  $("run-agent").disabled = $("send-ai").disabled;
+  $("start-build").disabled = $("send-ai").disabled || !state.planPrompt;
+  $("dismiss-plan").disabled = Boolean(state.aiRequest);
   $("run-task").disabled = !can.canUseTerminal || !state.tasks.length;
   $("start-preview").disabled = !can.canUseTerminal || state.preview.available === false;
   $("chat-start-preview").disabled = !can.canUseTerminal || state.preview.available === false;
@@ -473,8 +478,8 @@ function makeTreeRow(item, depth) {
   return wrapper;
 }
 
-async function fillTree(container, directory = ".", depth = 0) {
-  const result = await api(projectQuery(`/api/code/tree?path=${encodeURIComponent(directory)}`));
+async function fillTree(container, directory = ".", depth = 0, prefetched = null) {
+  const result = prefetched || await api(projectQuery(`/api/code/tree?path=${encodeURIComponent(directory)}`));
   container.replaceChildren();
   const items = result.items || [];
   for (const item of items) container.append(makeTreeRow(item, depth));
@@ -489,14 +494,15 @@ async function fillTree(container, directory = ".", depth = 0) {
   }
 }
 
-async function loadTree() {
+// Loaders take { prefetched } from the workspace bootstrap; without it they call their own route.
+async function loadTree({ prefetched = null } = {}) {
   $("tree-path").textContent = ".";
-  await fillTree($("tree"), ".", 0);
+  await fillTree($("tree"), ".", 0, prefetched);
 }
 
-async function refreshGitStatus() {
+async function refreshGitStatus({ prefetched = null } = {}) {
   try {
-    const result = await api(projectQuery("/api/code/git/status"));
+    const result = prefetched || await api(projectQuery("/api/code/git/status"));
     state.gitStatus = result.stdout || "";
     const branchLine = state.gitStatus.split(/\r?\n/)[0] || "";
     const branchName = branchLine.match(/^## No commits yet on (.+)$/)?.[1] || branchLine.match(/^## (.+?)(?:\.\.\..*)?$/)?.[1];
@@ -656,8 +662,9 @@ function renderConversationFromActivity() {
   }
 }
 
-function renderPlan(plan) {
+function renderPlan(plan, prompt = null) {
   state.plan = plan;
+  state.planPrompt = plan ? prompt : null;
   $("plan-card").hidden = !plan;
   $("plan-steps").replaceChildren();
   $("plan-files").replaceChildren();
@@ -1148,7 +1155,7 @@ async function requestStudioAgentResponse(body, controller, endpoint = "/api/cod
 
 // A failed or interrupted agent turn is reported in the thread with the exact message and a
 // Retry action. The submitted prompt is never put back into the composer.
-function renderAgentErrorBanner(error, prompt) {
+function renderAgentErrorBanner(error, retryAction) {
   $("chat-progress")?.remove();
   const conversation = $("conversation");
   conversation.querySelectorAll(".agent-error-banner").forEach(node => node.remove());
@@ -1160,14 +1167,14 @@ function renderAgentErrorBanner(error, prompt) {
   const message = document.createElement("p");
   message.textContent = errorMessage(error);
   banner.append(title, message);
-  if (prompt) {
+  if (retryAction) {
     const retry = document.createElement("button");
     retry.type = "button";
     retry.className = "agent-error-retry";
     retry.textContent = "Retry";
     retry.onclick = () => {
       banner.remove();
-      runStudioAgent(prompt, { retry: true }).catch(showError);
+      retryAction().catch(showError);
     };
     banner.append(retry);
   }
@@ -1183,6 +1190,8 @@ function beginAI(agent) {
   $("cancel-ai").hidden = false;
   $("send-ai").disabled = true;
   $("run-agent").disabled = true;
+  $("start-build").disabled = true;
+  $("dismiss-plan").disabled = true;
   setAssistantError();
   setAgentState(agent);
   return controller;
@@ -1213,7 +1222,7 @@ async function requestArchitectPlan(prompt) {
       signal: controller.signal,
       body: JSON.stringify(requestBody(prompt))
     });
-    renderPlan(result.result);
+    renderPlan(result.result, prompt);
     appendMessage("assistant", "App Architect", result.result.summary || result.result.title);
     setStatus("Plan ready for review.");
     switchPane("chat");
@@ -1292,23 +1301,29 @@ async function requestChangeSet(prompt, mode = "build") {
   }
 }
 
-async function runStudioAgent(promptOverride = null, { retry = false, resumeExecutionId = null } = {}) {
+async function runStudioAgent(promptOverride = null, { retry = false, resumeExecutionId = null, approvedPlan = null } = {}) {
   const prompt = String(promptOverride ?? $("prompt").value).trim();
   if (!prompt && !resumeExecutionId) throw new Error("Describe what you want FELTUS to build.");
   const controller = beginAI("code-agent");
   if (!controller) return;
-  $("prompt").value = "";
+  if (!approvedPlan && !resumeExecutionId) $("prompt").value = "";
   $("conversation").querySelectorAll(".agent-error-banner, .agent-execution-banner").forEach(node => node.remove());
-  if (!retry && !resumeExecutionId) appendMessage("user", "You", prompt);
+  if (!retry && !resumeExecutionId && !approvedPlan) appendMessage("user", "You", prompt);
   resetExecutionTimeline();
   state.activeExecutionId = resumeExecutionId;
   setChatProgress(resumeExecutionId ? "Resuming the saved agent execution…" : "FELTUS CODE is reading your project and working through the request…");
-  setStatus(`FELTUS CODE is working (${state.approvalMode.replace("_", " ")} mode)…`);
+  setStatus(approvedPlan ? "Preparing changes from your approved plan…" : `FELTUS CODE is working (${state.approvalMode.replace("_", " ")} mode)…`);
+  const retryAction = prompt && !resumeExecutionId ? () => runStudioAgent(prompt, { retry: true, approvedPlan }) : null;
   try {
     if (localBridge.handle && localBridge.permission === "granted") await withBridgeBusy(() => uploadLocalChanges({ quiet: true }));
     const result = resumeExecutionId
       ? await requestStudioAgentResponse({ app_id: projectId, execution_id: resumeExecutionId, model: $("model").value || undefined }, controller, "/api/code/ai/resume")
-      : await requestStudioAgentResponse({ ...requestBody(prompt), plan: state.plan, task: $("agent-task").value || undefined, auto_apply: true }, controller);
+      : await requestStudioAgentResponse({
+        ...requestBody(prompt),
+        task: $("agent-task").value || undefined,
+        auto_apply: !approvedPlan,
+        ...(approvedPlan ? { approved_plan: approvedPlan, approval_mode: "suggest" } : {})
+      }, controller);
     if (result.thread_id) {
       if (state.codeThreads.some(thread => thread.id === result.thread_id)) {
         state.codeThreadId = result.thread_id;
@@ -1318,7 +1333,7 @@ async function runStudioAgent(promptOverride = null, { retry = false, resumeExec
       }
     }
     const value = result.result || {};
-    renderPlan(value.plan || null);
+    if (approvedPlan && state.plan === approvedPlan) renderPlan(null);
     const validation = value.validation;
     if (validation) {
       state.taskResult = validation;
@@ -1341,7 +1356,8 @@ async function runStudioAgent(promptOverride = null, { retry = false, resumeExec
       $("undo-section").hidden = false;
       const validationSummary = !validation
         ? "No validation command ran in this mode."
-        : validation.skipped ? "Structural checks passed; no project test task was available." : `Validation ${validation.code === 0 ? "passed" : "failed"} (${validation.task}).`;
+        : validation.status === "dependencies_not_installed" ? `Validation skipped: dependencies are not installed (${validation.task}).`
+          : validation.skipped ? "Structural checks passed; no project test task was available." : `Validation ${validation.code === 0 ? "passed" : "failed"} (${validation.task}).`;
       $("undo-description").textContent = `${applied.summary} ${validationSummary} One click undoes every file from this turn.`;
       renderChangeSet(applied.review, { readOnly: true });
       lines.push(`Applied ${(applied.applied || []).length} file change(s). ${validationSummary} Use Undo to roll back this whole turn.`);
@@ -1368,7 +1384,7 @@ async function runStudioAgent(promptOverride = null, { retry = false, resumeExec
     if (value.blocker) lines.push(`${value.blocker_code ? `${value.blocker_code}: ` : ""}${value.blocker}`);
     for (const warning of value.warnings || []) lines.push(`Note: ${warning}`);
     appendMessage("assistant", "FELTUS CODE", lines.join("\n"));
-    if (!["completed", "awaiting_approval"].includes(status)) renderExecutionBanner(value, prompt);
+    if (!["completed", "awaiting_approval"].includes(status)) renderExecutionBanner(value, retryAction);
     const statusMessage = status === "completed"
       ? (applied?.undo_token ? "Agent changes applied. One-click Undo is available." : value.no_changes ? "Agent finished: no changes were needed." : "Agent turn complete.")
       : status === "awaiting_approval" ? "Agent work is ready for your review."
@@ -1378,7 +1394,7 @@ async function runStudioAgent(promptOverride = null, { retry = false, resumeExec
   } catch (error) {
     $("chat-progress")?.remove();
     handleStudioAgentEvent("turn.error", { error: errorMessage(error), code: error?.code });
-    renderAgentErrorBanner(error, prompt);
+    renderAgentErrorBanner(error, retryAction || (resumeExecutionId ? () => runStudioAgent(null, { resumeExecutionId }) : null));
     setStatus(errorMessage(error), true);
   } finally {
     finishAI(controller);
@@ -1767,7 +1783,7 @@ async function refreshAfterAgentApply(paths) {
   // Show a working preview after an authorized apply when the project supports one.
   if (state.preview.status === "running") {
     await attempt("preview restart", restartPreview);
-  } else if (state.capabilities.canUseTerminal && state.preview.available !== false && !["starting", "failed"].includes(state.preview.status)) {
+  } else if (state.capabilities.canUseTerminal && state.preview.available !== false && !["starting", "failed", "dependencies_not_installed"].includes(state.preview.status)) {
     try {
       await startPreview();
     } catch (error) {
@@ -1777,7 +1793,7 @@ async function refreshAfterAgentApply(paths) {
   return issues;
 }
 
-function renderExecutionBanner(execution, prompt = "") {
+function renderExecutionBanner(execution, retryAction = null) {
   const conversation = $("conversation");
   conversation.querySelectorAll(".agent-execution-banner").forEach(node => node.remove());
   const banner = document.createElement("article");
@@ -1812,12 +1828,12 @@ function renderExecutionBanner(execution, prompt = "") {
     };
     banner.append(resume);
   }
-  if (prompt && execution.status !== "running") {
+  if (retryAction && execution.status !== "running") {
     const retry = document.createElement("button");
     retry.type = "button";
     retry.className = "agent-error-retry";
     retry.textContent = "Retry";
-    retry.onclick = () => { banner.remove(); runStudioAgent(prompt, { retry: true }).catch(showError); };
+    retry.onclick = () => { banner.remove(); retryAction().catch(showError); };
     banner.append(retry);
   }
   conversation.append(banner);
@@ -1873,7 +1889,8 @@ async function reconcileExecutions() {
     }
   }
   if (["interrupted", "blocked"].includes(latest.status)) {
-    renderExecutionBanner({ ...latest, ...(latest.result || {}), status: latest.status, resumable: latest.resumable, execution_id: latest.execution_id, staged_paths: latest.staged_paths }, latest.prompt);
+    const retryAction = latest.prompt ? () => runStudioAgent(latest.prompt, { retry: true, approvedPlan: latest.approved_plan || null }) : null;
+    renderExecutionBanner({ ...latest, ...(latest.result || {}), status: latest.status, resumable: latest.resumable, execution_id: latest.execution_id, staged_paths: latest.staged_paths }, retryAction);
     setStatus(`${executionStatusLabel(latest.status)}: ${latest.result?.blocker || latest.error?.message || "saved work can be resumed."}`, true);
     return;
   }
@@ -2078,7 +2095,10 @@ function renderPreview() {
   const running = state.preview.status === "running";
   const available = state.preview.available !== false;
   $("preview-dot").className = `state-dot ${running ? "running" : state.preview.status === "failed" ? "failed" : ""}`;
-  $("preview-status").textContent = running ? `Running · npm run ${state.preview.script}` : state.preview.status === "failed" ? "Startup failed" : !available ? "Preview unavailable" : "Not running";
+  const needsDependencies = state.preview.status === "dependencies_not_installed";
+  $("preview-status").textContent = running ? `Running · npm run ${state.preview.script}` : state.preview.status === "failed" ? "Startup failed" : needsDependencies ? "Dependencies not installed" : !available ? "Preview unavailable" : "Not running";
+  $("install-dependencies").hidden = !needsDependencies;
+  $("install-dependencies").disabled = !state.capabilities.canUseTerminal || state.dependencyInstallBusy === true;
   $("preview-empty").hidden = running;
   $("preview-frame").hidden = !running;
   const frame = $("preview-frame");
@@ -2089,7 +2109,7 @@ function renderPreview() {
     frame.removeAttribute("src");
   }
   frame.dataset.previewRunning = String(running);
-  $("start-preview").hidden = running;
+  $("start-preview").hidden = running || needsDependencies;
   $("start-preview").disabled = !available || !state.capabilities.canUseTerminal;
   const previewMessage = $("preview-empty").querySelector("p");
   if (previewMessage) previewMessage.textContent = state.preview.reason || "Start Preview to run this project’s isolated development script.";
@@ -2504,8 +2524,8 @@ async function initializeDesign() {
   finally { state.designBusy = false; applyPermissions(); }
 }
 
-async function loadPreviewStatus() {
-  const result = await api(projectQuery("/api/code/preview/status"));
+async function loadPreviewStatus({ prefetched = null } = {}) {
+  const result = prefetched || await api(projectQuery("/api/code/preview/status"));
   state.preview = result.preview;
   renderPreview();
   syncPreviewHeartbeat();
@@ -2537,10 +2557,10 @@ async function startPreview() {
   try {
     const result = await api(projectQuery("/api/code/preview/start"), { method: "POST", body: JSON.stringify({ app_id: projectId }) });
     state.preview = result.preview;
-    $("preview-frame").src = `${result.frame_url}&refresh=${Date.now()}`;
+    if (result.preview.status === "running") $("preview-frame").src = `${result.frame_url}&refresh=${Date.now()}`;
     renderPreview();
     syncPreviewHeartbeat();
-    setStatus("Preview is running.");
+    setStatus(result.preview.status === "dependencies_not_installed" ? "Preview needs this project’s dependencies. Use Install dependencies to add them." : "Preview is running.");
   } finally {
     applyPermissions();
   }
@@ -2550,10 +2570,36 @@ async function restartPreview() {
   $("preview-status").textContent = "Restarting…";
   const result = await api(projectQuery("/api/code/preview/reload"), { method: "POST", body: JSON.stringify({ app_id: projectId }) });
   state.preview = result.preview;
-  $("preview-frame").src = `${result.frame_url}&refresh=${Date.now()}`;
+  if (result.preview.status === "running") $("preview-frame").src = `${result.frame_url}&refresh=${Date.now()}`;
   renderPreview();
   syncPreviewHeartbeat();
-  setStatus("Preview restarted with current project files.");
+  setStatus(result.preview.status === "dependencies_not_installed" ? "Preview needs this project’s dependencies. Use Install dependencies to add them." : "Preview restarted with current project files.");
+}
+
+// Explicit, user-approved install: npm runs with --ignore-scripts in an isolated container,
+// so no package install script executes. Preview starts again once it succeeds.
+async function installDependencies() {
+  const declared = state.preview.dependencies?.declared;
+  const wording = `Install ${declared ? `${declared} package(s) declared in` : "the packages declared in"} package.json?\n\n` +
+    "FELTUS downloads them from the public npm registry and runs npm with --ignore-scripts in an isolated container, so no package install scripts run. Only node_modules is written to this project.";
+  if (!window.confirm(wording)) return;
+  state.dependencyInstallBusy = true;
+  renderPreview();
+  $("preview-status").textContent = "Installing dependencies…";
+  setStatus("Installing dependencies in an isolated container…");
+  try {
+    const { result } = await api(projectQuery("/api/code/dependencies/install"), { method: "POST", body: JSON.stringify({ app_id: projectId, confirm: true }) });
+    if (result.code !== 0) {
+      const detail = String(result.stderr || result.stdout || "").trim().split("\n").slice(-3).join(" ");
+      throw Object.assign(new Error(`Dependency installation failed (${result.command} exited ${result.code}).${detail ? ` ${detail}` : ""}`), { code: "DEPENDENCY_INSTALL_FAILED" });
+    }
+    setStatus("Dependencies installed. Starting Preview…");
+    state.dependencyInstallBusy = false;
+    await startPreview();
+  } finally {
+    state.dependencyInstallBusy = false;
+    renderPreview();
+  }
 }
 
 async function stopPreview() {
@@ -2951,8 +2997,8 @@ function renderProductionization(value) {
   applyPermissions();
 }
 
-async function loadProductionization() {
-  const value = await api(projectQuery("/api/code/productionization"));
+async function loadProductionization({ prefetched = null } = {}) {
+  const value = prefetched || await api(projectQuery("/api/code/productionization"));
   renderProductionization(value.result || value);
 }
 
@@ -3051,8 +3097,8 @@ function renderReleaseReadiness(value) {
   applyPermissions();
 }
 
-async function loadReleaseReadiness() {
-  const value = await api(projectQuery("/api/code/release-readiness"));
+async function loadReleaseReadiness({ prefetched = null } = {}) {
+  const value = prefetched || await api(projectQuery("/api/code/release-readiness"));
   renderReleaseReadiness(value);
 }
 
@@ -3300,10 +3346,25 @@ async function initializeWorkspace() {
   }
 }
 
+// One /api/code/bootstrap request replaces the startup burst of individual /api/code calls.
+// A section the bootstrap could not load (or an older server without the route) falls back to
+// that section's own route, so startup behaves exactly as before.
+async function loadCodeBootstrap() {
+  try {
+    const bootstrap = await api(projectQuery("/api/code/bootstrap"));
+    return bootstrap?.sections && typeof bootstrap.sections === "object" ? bootstrap.sections : {};
+  } catch {
+    return {};
+  }
+}
+
 async function loadWorkspace() {
-  const workspace = await api(projectQuery("/api/code/workspace"));
+  const sections = await loadCodeBootstrap();
+  const prefetched = name => sections[name]?.ok === true ? sections[name].data : null;
+  const section = (name, route) => prefetched(name) || api(projectQuery(route));
+  const workspace = await section("workspace", "/api/code/workspace");
   if (!workspace.initialized) {
-    const access = await api(projectQuery("/api/code/capabilities"));
+    const access = await section("capabilities", "/api/code/capabilities");
     state.capabilities = access.capabilities || {};
     state.role = access.role || "viewer";
     state.isAppOwner = access.is_app_owner === true;
@@ -3323,18 +3384,18 @@ async function loadWorkspace() {
   $("workspace-app").hidden = false;
   $("toggle-panel").hidden = false;
   const [sessionResult, access, taskCatalog, contextResult, appResult] = await Promise.all([
-    api(projectQuery("/api/code/session")),
-    api(projectQuery("/api/code/capabilities")),
-    api(projectQuery("/api/code/tasks")),
-    api(projectQuery("/api/code/context")),
+    section("session", "/api/code/session"),
+    section("capabilities", "/api/code/capabilities"),
+    section("tasks", "/api/code/tasks"),
+    section("context", "/api/code/context"),
     api(`/api/apps/${encodeURIComponent(projectId)}`),
     loadModels(),
-    loadTree(),
-    refreshGitStatus(),
-    loadPreviewStatus(),
+    loadTree({ prefetched: prefetched("tree") }),
+    refreshGitStatus({ prefetched: prefetched("git_status") }),
+    loadPreviewStatus({ prefetched: prefetched("preview") }),
     loadVersion(),
-    loadProductionization(),
-    loadReleaseReadiness()
+    loadProductionization({ prefetched: prefetched("productionization") }),
+    loadReleaseReadiness({ prefetched: prefetched("release_readiness") })
   ]);
   state.capabilities = access.capabilities || {};
   state.role = access.role || "viewer";
@@ -3540,7 +3601,10 @@ function bindEvents() {
   $("chat-start-preview").onclick = () => startPreview().catch(showError);
   $("run-agent").onclick = () => runStudioAgent().catch(showError);
   $("cancel-ai").onclick = () => cancelActiveExecution().catch(() => state.aiRequest?.abort());
-  $("start-build").onclick = () => requestChangeSet($("prompt").value.trim() || state.plan?.summary || "Implement the approved plan.", "build").catch(showError);
+  $("start-build").onclick = () => {
+    if (!state.plan || !state.planPrompt || !state.capabilities.canRunAgent || state.aiRequest) return;
+    runStudioAgent(state.planPrompt, { approvedPlan: state.plan }).catch(showError);
+  };
   $("dismiss-plan").onclick = () => renderPlan(null);
   $("apply-all").onclick = () => applyChanges(false).catch(showError);
   $("apply-selected").onclick = () => applyChanges(true).catch(showError);
@@ -3554,6 +3618,7 @@ function bindEvents() {
   $("git-log").onclick = () => { switchPane("changes"); loadCheckpoints().catch(showError); };
   $("create-checkpoint").onclick = () => createCheckpoint().catch(showError);
   $("start-preview").onclick = () => startPreview().catch(showError);
+  $("install-dependencies").onclick = () => installDependencies().catch(showError);
   $("reload-preview").onclick = () => restartPreview().catch(showError);
   $("refresh-preview").onclick = () => { $("preview-frame").src = `${projectQuery("/api/code/preview/frame")}&refresh=${Date.now()}`; };
   $("open-preview").onclick = () => window.open(projectQuery("/api/code/preview/frame"), "_blank", "noopener,noreferrer");

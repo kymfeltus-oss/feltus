@@ -36,6 +36,55 @@ const NPM_SCRIPTS = Object.freeze({
   "npm-regression": "regression"
 });
 const WINDOWS_PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
+// Tasks that resolve packages from node_modules (npx included).
+const DEPENDENCY_COMMANDS = new Set(["npm", "pnpm", "yarn", "bun", "npx"]);
+const DEPENDENCY_FIELDS = ["dependencies", "devDependencies", "optionalDependencies"];
+const OTHER_MANAGER_LOCKFILES = Object.freeze({ "yarn.lock": "yarn", "pnpm-lock.yaml": "pnpm", "bun.lockb": "bun", "bun.lock": "bun" });
+const NPM_REGISTRY = "https://registry.npmjs.org/";
+const DEPENDENCY_INSTALL_TIMEOUT_MS = 10 * 60 * 1000;
+export const DEPENDENCIES_NOT_INSTALLED = "DEPENDENCIES_NOT_INSTALLED";
+// Sandboxed npm must never read the host's npmrc. npm refuses to load one file as both the user
+// and the global config ("double-loading config"), so each gets its own path on the container's
+// private /tmp tmpfs. The files never exist there, and npm treats a missing config file as empty.
+export const SANDBOX_NPM_USERCONFIG = "/tmp/.feltus-user-npmrc";
+export const SANDBOX_NPM_GLOBALCONFIG = "/tmp/.feltus-global-npmrc";
+
+// Deterministic dependency state of a project: package.json declares packages and whether a
+// real (non-linked) node_modules directory exists. Nothing is executed or installed here.
+export function inspectDependencies(repoRoot) {
+  const none = { manifest: false, valid: false, declared: 0, required: false, installed: false, missing: false, lockfile: null, manager: null };
+  const manifestStat = requireStat(path.join(repoRoot, "package.json"));
+  if (!manifestStat?.isFile() || manifestStat.isSymbolicLink()) return none;
+  let manifest;
+  try { manifest = JSON.parse(requireText(path.join(repoRoot, "package.json"))); } catch { return { ...none, manifest: true }; }
+  const declared = DEPENDENCY_FIELDS.reduce((sum, field) => {
+    const value = manifest?.[field];
+    return sum + (value && typeof value === "object" && !Array.isArray(value) ? Object.keys(value).length : 0);
+  }, 0);
+  const modules = requireStat(path.join(repoRoot, "node_modules"));
+  const installed = Boolean(modules?.isDirectory() && !modules.isSymbolicLink());
+  const lockfileExists = name => Boolean(requireStat(path.join(repoRoot, name))?.isFile());
+  const npmLock = ["package-lock.json", "npm-shrinkwrap.json"].find(lockfileExists) || null;
+  const otherLock = npmLock ? null : Object.keys(OTHER_MANAGER_LOCKFILES).find(lockfileExists) || null;
+  return {
+    manifest: true,
+    valid: true,
+    declared,
+    required: declared > 0,
+    installed,
+    missing: declared > 0 && !installed,
+    lockfile: npmLock || otherLock,
+    manager: npmLock ? "npm" : otherLock ? OTHER_MANAGER_LOCKFILES[otherLock] : "npm"
+  };
+}
+
+export function dependenciesNotInstalledError(taskName, dependencies) {
+  const subject = taskName ? `to run ${taskName}` : "to run this project";
+  return Object.assign(
+    new Error(`Dependencies are not installed: package.json declares ${dependencies.declared} package(s) but node_modules is missing. Install dependencies ${subject}.`),
+    { code: DEPENDENCIES_NOT_INSTALLED, status: 409, task: taskName || null, dependencies }
+  );
+}
 
 function taskInvocation(task) {
   if (process.platform !== "win32" || !WINDOWS_PACKAGE_MANAGERS.has(task.command)) {
@@ -205,7 +254,7 @@ export function createDockerValidationSandbox({ dockerCommand = "docker", image 
         "--mount", `type=bind,source=${cwd},target=/workspace`,
         ...(dependencyRoot ? ["--mount", `type=bind,source=${dependencyRoot},target=/workspace/node_modules,readonly`] : []),
         "--env", "CI=1", "--env", "NO_COLOR=1", "--env", "HOME=/tmp", "--env", "NPM_CONFIG_CACHE=/tmp/npm-cache",
-        "--env", "NPM_CONFIG_USERCONFIG=/dev/null", "--env", "NPM_CONFIG_GLOBALCONFIG=/dev/null",
+        "--env", `NPM_CONFIG_USERCONFIG=${SANDBOX_NPM_USERCONFIG}`, "--env", `NPM_CONFIG_GLOBALCONFIG=${SANDBOX_NPM_GLOBALCONFIG}`,
         "--env", "NPM_CONFIG_AUDIT=false", "--env", "NPM_CONFIG_FUND=false", "--env", "NPM_CONFIG_OFFLINE=true",
         image, command, ...args
       ];
@@ -214,11 +263,80 @@ export function createDockerValidationSandbox({ dockerCommand = "docker", image 
       if (result.aborted) throw Object.assign(new Error("Validation was cancelled."), { code: "REQUEST_CANCELLED" });
       if (result.spawnError) throw sandboxUnavailable("Docker is not available for isolated validation.");
       return { code: result.timedOut ? null : result.code, stdout: result.stdout, stderr: result.timedOut ? `${result.stderr}\nValidation timed out after ${Math.round(timeoutMs / 1000)}s.` : result.stderr, sandbox: "docker", timedOut: result.timedOut === true };
+    },
+    // User-approved dependency installation. Same container hardening as validation, except
+    // that it needs registry network access and writes node_modules into the mounted project.
+    // Callers pass npm arguments that always include --ignore-scripts, so no package lifecycle
+    // script (preinstall, install, postinstall, prepare) runs.
+    async install({ cwd, args, timeoutMs = DEPENDENCY_INSTALL_TIMEOUT_MS, signal }) {
+      if (!Array.isArray(args) || !args.includes("--ignore-scripts")) throw new TypeError("Dependency installation must ignore package scripts.");
+      await ensureImage();
+      const name = `feltus-install-${crypto.randomUUID().replaceAll("-", "")}`;
+      const runArgs = [
+        "run", "--rm", "--init", "--name", name,
+        "--label", "com.feltus.validation.managed=true",
+        "--network", "bridge",
+        "--cpus", cpus, "--memory", "1g", "--memory-swap", "1g", "--pids-limit", pids,
+        "--security-opt", "no-new-privileges:true", "--cap-drop", "ALL", "--read-only",
+        "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m",
+        "--user", "1000:1000", "--workdir", "/workspace",
+        "--mount", `type=bind,source=${cwd},target=/workspace`,
+        "--env", "CI=1", "--env", "NO_COLOR=1", "--env", "HOME=/tmp", "--env", "NPM_CONFIG_CACHE=/tmp/npm-cache",
+        "--env", `NPM_CONFIG_USERCONFIG=${SANDBOX_NPM_USERCONFIG}`, "--env", `NPM_CONFIG_GLOBALCONFIG=${SANDBOX_NPM_GLOBALCONFIG}`,
+        "--env", "NPM_CONFIG_AUDIT=false", "--env", "NPM_CONFIG_FUND=false", "--env", "NPM_CONFIG_UPDATE_NOTIFIER=false",
+        image, "npm", ...args
+      ];
+      const result = await docker(runArgs, { timeoutMs, signal });
+      if (result.timedOut || result.aborted) await docker(["rm", "--force", name]).catch(() => {});
+      if (result.aborted) throw Object.assign(new Error("Dependency installation was cancelled."), { code: "REQUEST_CANCELLED" });
+      if (result.spawnError) throw sandboxUnavailable("Docker is not available for isolated dependency installation.");
+      return { code: result.timedOut ? null : result.code, stdout: result.stdout, stderr: result.timedOut ? `${result.stderr}\nDependency installation timed out after ${Math.round(timeoutMs / 1000)}s.` : result.stderr, sandbox: "docker", timedOut: result.timedOut === true };
     }
   };
 }
 
-export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 120000, validationTempRoot = os.tmpdir(), isolatedValidationWorkspace = false, sandbox = null, sandboxRequired = false, dependencyRoot = null }) {
+export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 120000, validationTempRoot = os.tmpdir(), isolatedValidationWorkspace = false, sandbox = null, sandboxRequired = false, dependencyRoot = null, installSandbox = null }) {
+  // Checked against the real project before a snapshot is made (snapshots never copy
+  // node_modules; it is mounted or linked in from the project).
+  function assertDependenciesReady(taskName) {
+    if (!DEPENDENCY_COMMANDS.has(tasks[taskName]?.command)) return;
+    const dependencies = inspectDependencies(repoRoot);
+    if (dependencies.missing) throw dependenciesNotInstalledError(taskName, dependencies);
+  }
+
+  // Runs only on an explicit, user-approved request. npm ci when an npm lockfile exists (the
+  // lockfile is never rewritten), otherwise npm install without creating a lockfile, so the
+  // project's own files stay untouched apart from node_modules.
+  async function installDependencies({ signal } = {}) {
+    const dependencies = inspectDependencies(repoRoot);
+    if (!dependencies.manifest || !dependencies.valid) {
+      throw Object.assign(new Error("A valid package.json is required to install dependencies."), { code: "PACKAGE_JSON_UNAVAILABLE", status: 409 });
+    }
+    if (dependencies.manager !== "npm") {
+      throw Object.assign(new Error(`This project uses ${dependencies.manager} (${dependencies.lockfile}); only npm installation is supported.`), { code: "DEPENDENCY_MANAGER_UNSUPPORTED", status: 409 });
+    }
+    const modules = requireStat(path.join(repoRoot, "node_modules"));
+    if (modules?.isSymbolicLink()) {
+      throw Object.assign(new Error("node_modules is a link; FELTUS will not install through it."), { code: "DEPENDENCY_PATH_UNSAFE", status: 409 });
+    }
+    const runner = installSandbox || sandbox;
+    if (typeof runner?.install !== "function") throw sandboxUnavailable("Dependency installation requires the isolated Docker sandbox, which is not available.");
+    const args = dependencies.lockfile
+      ? ["ci", "--ignore-scripts", "--no-audit", "--no-fund", `--registry=${NPM_REGISTRY}`]
+      : ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock", `--registry=${NPM_REGISTRY}`];
+    if (signal?.aborted) throw Object.assign(new Error("Dependency installation was cancelled."), { code: "REQUEST_CANCELLED" });
+    const result = await runner.install({ cwd: repoRoot, args, signal });
+    return {
+      command: `npm ${args.join(" ")}`,
+      code: result.code,
+      status: result.code === 0 ? "installed" : "failed",
+      stdout: redactSecrets(String(result.stdout || "")).slice(-20000),
+      stderr: redactSecrets(String(result.stderr || "")).slice(-20000),
+      sandbox: result.sandbox || "sandbox",
+      dependencies: inspectDependencies(repoRoot)
+    };
+  }
+
   // Validation snapshots exclude node_modules (size/file limits). Installed dependencies are
   // made available instead: mounted read-only into the sandbox, or linked for the local
   // isolated-process runner. Linking happens after staged changes are written, so a change
@@ -306,6 +424,7 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
     const reason = taskUnavailableReason(taskName, task);
     if (reason) throw Object.assign(new Error(reason), { code: "TASK_UNAVAILABLE", task: taskName, reason });
 
+    if (!isolatedValidationWorkspace) assertDependenciesReady(taskName);
     if (task.command === "git") await assertExactGitRoot(repoRoot);
     if (signal?.aborted) throw Object.assign(new Error("Task request was cancelled."), { code: "REQUEST_CANCELLED" });
     // Isolated validation of project-controlled code runs in the sandbox when one is configured;
@@ -381,6 +500,7 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
     }
     const reason = taskUnavailableReason(taskName, tasks[taskName]);
     if (reason) throw Object.assign(new Error(reason), { code: "TASK_UNAVAILABLE", task: taskName, reason });
+    assertDependenciesReady(taskName);
     if (signal?.aborted) throw Object.assign(new Error("Validation was cancelled."), { code: "REQUEST_CANCELLED" });
 
     const normalizedFiles = [];
@@ -433,6 +553,7 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
   async function runAgainstChangeSet(taskName, changeSet, { signal } = {}) {
     const reason = taskUnavailableReason(taskName, tasks[taskName]);
     if (reason) throw Object.assign(new Error(reason), { code: "TASK_UNAVAILABLE", task: taskName, reason });
+    assertDependenciesReady(taskName);
     if (signal?.aborted) throw Object.assign(new Error("Validation was cancelled."), { code: "REQUEST_CANCELLED" });
     const normalized = normalizeChangeSet(changeSet);
     await reviewChangeSet({ repoRoot, changeSet: normalized });
@@ -464,6 +585,7 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
     if (!task) throw Object.assign(new Error("Task is not allowlisted."), { code: "TASK_NOT_ALLOWED" });
     const reason = taskUnavailableReason(taskName, task);
     if (reason) throw Object.assign(new Error(reason), { code: "TASK_UNAVAILABLE", task: taskName, reason });
+    assertDependenciesReady(taskName);
     if (signal?.aborted) throw Object.assign(new Error("Validation was cancelled."), { code: "REQUEST_CANCELLED" });
     const snapshotRoot = await createValidationWorkspace(repoRoot, validationTempRoot);
     try {
@@ -475,7 +597,7 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
     }
   }
 
-  return { run, runAgainstProposed, runAgainstChangeSet, runIsolated, list, unavailable, defaultTask };
+  return { run, runAgainstProposed, runAgainstChangeSet, runIsolated, list, unavailable, defaultTask, dependencies: () => inspectDependencies(repoRoot), installDependencies };
 }
 
 // Synchronous metadata reads keep the existing task-listing endpoint fast.

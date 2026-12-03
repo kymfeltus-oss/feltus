@@ -34,6 +34,7 @@ import {
 } from "./feltus-day2-reconciliation.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const FUNCTION_NAME = /^[a-z][a-z0-9_-]{0,39}$/i;
 const ENVIRONMENTS = ["development", "preview", "staging", "production"];
 const MAX_EVENT_LIMIT = 100;
 const BUILD_WORKER_MAX_AGE_MS = 90_000;
@@ -1243,7 +1244,9 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
       return true;
     }
 
-    const backendConfigMatch = /^\/api\/apps\/([0-9a-f-]{36})\/(webhooks|functions)(?:\/([a-z][a-z0-9_-]{0,39})\/(test|invoke))?$/i.exec(url.pathname);
+    // Webhooks are addressed by their generated UUID (which may start with a digit); functions
+    // by their declared name. Each resource is checked against its own identifier form below.
+    const backendConfigMatch = /^\/api\/apps\/([0-9a-f-]{36})\/(webhooks|functions)(?:\/([a-z][a-z0-9_-]{0,39}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(test|invoke))?$/i.exec(url.pathname);
     if (backendConfigMatch) {
       const [, appId, resource, actionName, action] = backendConfigMatch;
       const method = String(req.method || "GET").toUpperCase();
@@ -1262,8 +1265,8 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
           throw fail(403, "Only the application owner can manage backend functions and webhooks.", "BACKEND_OWNER_REQUIRED");
         }
         const validPath = resource === "webhooks"
-          ? (!actionName || action === "test")
-          : (!actionName || action === "invoke");
+          ? (!actionName || (action === "test" && UUID.test(actionName)))
+          : (!actionName || (action === "invoke" && FUNCTION_NAME.test(actionName)));
         if (!validPath) throw fail(404, "Backend configuration route not found.", "BACKEND_ROUTE_NOT_FOUND");
         const body = method === "GET" ? {} : await readBody(req, 16384);
         const setup = app.setup_data && typeof app.setup_data === "object" && !Array.isArray(app.setup_data)

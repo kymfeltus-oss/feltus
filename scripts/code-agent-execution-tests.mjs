@@ -13,7 +13,7 @@ import { createFeltusCodeAIGateway } from "../src/feltus-code/server/ai-gateway.
 import { applyChangeSet, findAppliedChangeSet, reviewChangeSet, undoChangeSet } from "../src/feltus-code/server/change-set.mjs";
 import { createExecutionStore, withProjectMutationLock } from "../src/feltus-code/server/execution-store.mjs";
 import { createFeltusCodeHandlers } from "../src/feltus-code/server/routes.mjs";
-import { compactJson, resolveAgentBudget, runCodexAgentLoop } from "../src/feltus-code/server/studio-workflow.mjs";
+import { compactJson, noChangeTargetCandidates, normalizeApprovedStudioPlan, resolveAgentBudget, runCodexAgentLoop } from "../src/feltus-code/server/studio-workflow.mjs";
 import { createDockerValidationSandbox, createTaskRunner } from "../src/feltus-code/server/task-runner.mjs";
 
 const results = [];
@@ -98,6 +98,7 @@ async function run(root, replies, options = {}) {
   const checkpoints = [];
   const result = await runCodexAgentLoop({
     prompt: options.prompt || "Fix the add function so the check passes",
+    approvedPlan: options.approvedPlan,
     context: {},
     aiGateway: options.gateway || scripted(replies),
     tools: h.tools,
@@ -119,6 +120,41 @@ async function run(root, replies, options = {}) {
 }
 
 try {
+  await test("a reviewed plan stays bound to the original request on resume and stages edits for review", async () => {
+    const root = await workspace();
+    const executionStore = createExecutionStore({ repoRoot: root });
+    const prompt = "Fix the add function and leave the check script alone.";
+    const approvedPlan = normalizeApprovedStudioPlan({
+      title: "Repair arithmetic",
+      steps: [{ title: "Inspect the add function", details: "Keep the validation script unchanged." }],
+      files: [{ path: "app.js", operation: "update" }]
+    });
+    const actorId = crypto.randomUUID();
+    const appId = crypto.randomUUID();
+    const created = await executionStore.create({ appId, actorId, ownerId: actorId, prompt, approvalMode: "suggest", approvedPlan });
+    await executionStore.checkpoint(created.execution_id, { status: "interrupted" }, { lease: false });
+    const resumed = await executionStore.acquire(created.execution_id, { actorId, appId });
+    const gateway = scripted([
+      call("read_file", { path: "app.js" }),
+      call("edit_file", { path: "app.js", old_text: "return a - b;", new_text: "return a + b;" }),
+      finish("Proposed the arithmetic fix.")
+    ]);
+    const { result, h } = await run(root, [], {
+      gateway,
+      prompt: resumed.prompt,
+      approvedPlan: resumed.approved_plan,
+      mode: resumed.approval_mode,
+      resumeState: { state: null, snapshot: { staged: [] } }
+    });
+    const request = gateway.seen[0][1].content;
+    assert.ok(request.includes(prompt));
+    assert.ok(request.includes("Keep the validation script unchanged."));
+    assert.equal(result.status, "awaiting_approval");
+    assert.equal(result.pending_approval.change_set.operations[0].path, "app.js");
+    assert.equal(h.spy.applies, 0);
+    assert.match(await read(root, "app.js"), /return a - b;/);
+  });
+
   await test("configurable execution limits are bounded and enforced with resumable, preserved staged work", async () => {
     const defaults = resolveAgentBudget({ env: {} });
     assert.equal(defaults.maxTurns, 24);
@@ -360,6 +396,585 @@ try {
     assert.equal(analysis.result.status, "completed");
     const unjustified = await run(root, [finish("Done!", { no_changes_needed: true })], { prompt: "Add a subtract function" });
     assert.equal(unjustified.result.blocker_code, "NO_IMPLEMENTATION_EVIDENCE", "no_changes_needed without investigation is rejected");
+  });
+
+  await test("no_changes_needed requires reading the files the request names", async () => {
+    const root = await workspace({ add: "a + b", files: { "lib/util.js": "export const x = 1;\n" } });
+    const gateway = scripted([
+      call("search_code", { query: "add" }),
+      finish("add() already returns the sum.", { no_changes_needed: true }),
+      call("read_file", { path: "app.js" }),
+      finish("add() already returns the sum.", { no_changes_needed: true })
+    ]);
+    const corrected = await run(root, [], { prompt: "Fix the add function in app.js.", gateway });
+    assert.equal(corrected.result.status, "completed", "reading the named file lets the no-change conclusion stand");
+    assert.equal(corrected.result.no_changes, true);
+    const correction = gateway.seen[2].at(-1).content;
+    assert.match(correction, /without reading the files this request names\. Read app\.js with read_file/, "the corrective prompt names the unread file");
+
+    const neverRead = await run(root, [
+      call("search_code", { query: "add" }),
+      finish("Nothing to change.", { no_changes_needed: true })
+    ], { prompt: "Update `lib/util.js` and app.js" });
+    assert.equal(neverRead.result.status, "blocked");
+    assert.equal(neverRead.result.blocker_code, "NO_IMPLEMENTATION_EVIDENCE", "a no-change claim that never reads the named files is blocked");
+
+    const missingTarget = await run(root, [
+      call("read_file", { path: "app.js" }),
+      finish("add() already returns the sum.", { no_changes_needed: true })
+    ], { prompt: "Fix the add function; see notes.md and v1.2" });
+    assert.equal(missingTarget.result.status, "completed", "named paths that do not exist are not required reads");
+
+    const planned = await run(root, [
+      call("read_file", { path: "app.js" }),
+      finish("Nothing to change.", { no_changes_needed: true })
+    ], {
+      prompt: "Fix the add function",
+      approvedPlan: normalizeApprovedStudioPlan({ title: "Fix", steps: [{ title: "Edit util" }], files: [{ path: "lib/util.js", operation: "update" }, { path: "lib/new.js", operation: "create" }] })
+    });
+    assert.equal(planned.result.blocker_code, "NO_IMPLEMENTATION_EVIDENCE", "files an approved plan updates must be read before a no-change conclusion");
+  });
+
+  await test("general no-change claims need a successful read or a search that found something", async () => {
+    const root = await workspace({ add: "a + b" });
+    const prompt = "Fix the add function";
+    const emptySearch = await run(root, [call("search_code", { query: "zz_no_such_symbol_zz" }), finish("Nothing to change.", { no_changes_needed: true })], { prompt });
+    assert.equal(emptySearch.result.blocker_code, "NO_IMPLEMENTATION_EVIDENCE", "a search with no matches is not evidence");
+    const listingOnly = await run(root, [call("list_files", { dir: "." }), finish("Nothing to change.", { no_changes_needed: true })], { prompt });
+    assert.equal(listingOnly.result.blocker_code, "NO_IMPLEMENTATION_EVIDENCE", "a directory listing is not evidence");
+    const failedRead = await run(root, [call("read_file", { path: "missing.js" }), finish("Nothing to change.", { no_changes_needed: true })], { prompt });
+    assert.equal(failedRead.result.blocker_code, "NO_IMPLEMENTATION_EVIDENCE", "a failed read is not evidence");
+    const foundSearch = await run(root, [call("search_code", { query: "a + b" }), finish("add() already returns the sum.", { no_changes_needed: true })], { prompt });
+    assert.equal(foundSearch.result.status, "completed", "a search that found the code is evidence");
+    assert.equal(foundSearch.result.no_changes, true);
+  });
+
+  await test("an edit_file mismatch returns the file's numbered lines and the retry succeeds", async () => {
+    const root = await workspace();
+    let recovery = null;
+    const gateway = scripted([
+      call("edit_file", { path: "app.js", old_text: "return a-b;", new_text: "return a + b;" }),
+      messages => {
+        const toolResults = JSON.parse(messages.at(-1).content.split("\n")[1]);
+        recovery = toolResults[0].result.recovery;
+        const line = recovery.content.split("\n").find(entry => entry.includes("return"));
+        // Copy the line the way a small model does: with its "N| " prefix.
+        return call("edit_file", { path: "app.js", old_text: line, new_text: "  return a + b;" }, "retry");
+      },
+      finish("Fixed add().")
+    ]);
+    const { result } = await run(root, [], { gateway });
+    assert.equal(recovery.path, "app.js");
+    assert.equal(recovery.start_line, 1);
+    assert.equal(recovery.total_lines, 4);
+    assert.match(recovery.content, /^1\| export function add\(a, b\) \{\n2\|   return a - b;\n/, "recovery shows the current file with line numbers");
+    assert.match(recovery.instruction, /retry edit_file/);
+    assert.equal(result.status, "completed");
+    assert.match(await fs.readFile(path.join(root, "app.js"), "utf8"), /return a \+ b;/, "the retried edit was applied");
+  });
+
+  await test("edit recovery on a large file shows a window around the intended lines", async () => {
+    const { editRecoveryView } = await import("../src/feltus-code/server/agent.mjs");
+    const content = Array.from({ length: 1000 }, (_, index) => `const line${index + 1} = ${index + 1};`).join("\n");
+    const view = editRecoveryView(content, "const line700 = 7000;\nconst line701 = 701;");
+    assert.equal(view.total_lines, 1000);
+    assert.ok(view.start_line <= 701 && view.end_line >= 701 && view.end_line - view.start_line <= 120, `window ${view.start_line}-${view.end_line}`);
+    assert.match(view.content, /^701\| const line701 = 701;$/m);
+  });
+
+  await test("write_file replaces only small files and never silently drops existing code", async () => {
+    const lines = Array.from({ length: 300 }, (_, index) => `export const v${index} = ${index};`).join("\n");
+    const root = await workspace({ files: { "big.js": `${lines}\n`, "math.js": "export function add(a, b) {\n  return a + b;\n}\n\nexport function sub(a, b) {\n  return a - b;\n}\n" } });
+    const { tools } = harness(root);
+    await assert.rejects(tools.execute("write_file", { path: "big.js", content: "export const v0 = 1;\n" }), { code: "WRITE_FILE_TOO_LARGE" });
+    await assert.rejects(
+      tools.execute("write_file", { path: "math.js", content: "export function add(a, b) {\n  return a + b + 0;\n}\n" }),
+      error => error.code === "WRITE_FILE_DROPS_CODE" && /\bsub\b/.test(error.message),
+      "dropping an existing function is refused"
+    );
+    await assert.rejects(
+      tools.execute("write_file", { path: "math.js", content: "export function add(a, b) {\n  return a + b + 0;\n}\n\nexport function sub(a, b) {\n  return a - b;\n}\n// ... rest of the file unchanged\n" }),
+      { code: "WRITE_FILE_DROPS_CODE" },
+      "a placeholder comment standing in for code is refused"
+    );
+    const acknowledged = await tools.execute("write_file", { path: "math.js", content: "export function add(a, b) {\n  return a + b;\n}\n", removed_symbols: ["sub"] });
+    assert.equal(acknowledged.type, "update", "an acknowledged removal is staged");
+    const rewritten = await tools.execute("write_file", { path: "app.js", content: "export function add(a, b) {\n  return a + b;\n}\n" });
+    assert.equal(rewritten.type, "update", "a small complete rewrite is staged");
+    const created = await tools.execute("write_file", { path: "lib/new.js", content: "export const created = true;\n" });
+    assert.equal(created.type, "create", "new files are unaffected");
+  });
+
+  const dependencyManifest = (scripts = { check: "node check.mjs" }) =>
+    JSON.stringify({ name: "needs-deps", private: true, type: "module", scripts, dependencies: { react: "^18.3.1" }, devDependencies: { vite: "^5.4.0" } });
+  const npmCheck = { "npm-check": { command: "npm", args: ["run", "check"] } };
+
+  await test("missing dependencies are detected deterministically and block npm validation cleanly", async () => {
+    const { inspectDependencies } = await import("../src/feltus-code/server/task-runner.mjs");
+    const root = await workspace({ files: { "package.json": dependencyManifest() } });
+    const missing = inspectDependencies(root);
+    assert.deepEqual({ declared: missing.declared, required: missing.required, installed: missing.installed, missing: missing.missing, manager: missing.manager, lockfile: missing.lockfile },
+      { declared: 2, required: true, installed: false, missing: true, manager: "npm", lockfile: null });
+    assert.equal(inspectDependencies(await workspace()).required, false, "a package.json without dependencies needs no install");
+
+    const runner = createTaskRunner({ repoRoot: root, tasks: npmCheck, validationTempRoot });
+    assert.deepEqual(runner.list(), ["npm-check"], "the task stays listed; it is the environment that is not ready");
+    for (const attempt of [() => runner.runIsolated("npm-check"), () => runner.run("npm-check")]) {
+      await assert.rejects(attempt(), error => error.code === "DEPENDENCIES_NOT_INSTALLED" && error.dependencies?.declared === 2 && /node_modules is missing/.test(error.message));
+    }
+
+    const h = harness(root, { tasks: npmCheck, defaultTask: "npm-check" });
+    const agentResult = await h.tools.execute("run_command", { task_or_cmd: "npm-check" });
+    assert.equal(agentResult.status, "dependencies_not_installed");
+    assert.equal(agentResult.error_code, "DEPENDENCIES_NOT_INSTALLED");
+    assert.equal(agentResult.skipped, true);
+    assert.equal(h.spy.runs.length, 1, "the check runs before any snapshot or process is started");
+
+    await fs.mkdir(path.join(root, "node_modules"));
+    assert.equal(inspectDependencies(root).missing, false, "an installed node_modules clears the state");
+  });
+
+  await test("full-auto with missing dependencies waits for review instead of failing or applying unvalidated", async () => {
+    const root = await workspace({ files: { "package.json": dependencyManifest() } });
+    const { result, h } = await run(root, [
+      call("edit_file", { path: "app.js", old_text: "return a - b;", new_text: "return a + b;" }),
+      finish("Fixed add().")
+    ], { harnessOptions: { tasks: npmCheck, defaultTask: "npm-check" } });
+    assert.equal(result.status, "awaiting_approval");
+    assert.equal(result.blocker_code, "DEPENDENCIES_NOT_INSTALLED");
+    assert.equal(result.validation_status, "dependencies_not_installed");
+    assert.equal(h.spy.applies, 0, "nothing is applied without validation");
+    assert.match(await read(root, "app.js"), /return a - b;/, "the workspace is unchanged");
+    assert.ok(result.pending_approval?.change_set?.operations?.length, "the staged change is kept for review");
+
+    const handlers = createFeltusCodeHandlers({ repoRoot: root, approvedTasks: npmCheck, validationTempRoot });
+    const validation = await handlers.validateChangeSet({ task: "npm-check", changeSet: result.pending_approval.change_set });
+    assert.equal(validation.result.status, "dependencies_not_installed", "manual validation reports the same clean status");
+    assert.equal(validation.result.code, null, "it is never reported as a pass");
+  });
+
+  await test("Preview reports dependencies_not_installed without launching, then starts once installed", async () => {
+    const { createPreviewManager } = await import("../src/feltus-code/server/preview-manager.mjs");
+    const root = await workspace({ files: { "package.json": dependencyManifest({ dev: "vite" }) } });
+    const launches = [];
+    const manager = createPreviewManager({
+      repoRoot: root,
+      allocate: async () => 4175,
+      fetchImpl: async () => ({ status: 200 }),
+      launchIsolatedPreview: async options => {
+        launches.push(options);
+        const child = new EventEmitter();
+        child.kill = () => { queueMicrotask(() => child.emit("close", 0)); return true; };
+        return { child, port: options.port, isolated: true };
+      }
+    });
+    const blocked = await manager.start();
+    assert.equal(blocked.status, "dependencies_not_installed");
+    assert.equal(blocked.code, "DEPENDENCIES_NOT_INSTALLED");
+    assert.equal(blocked.dependencies.declared, 2);
+    assert.match(blocked.reason, /Install this project's dependencies/);
+    assert.equal(launches.length, 0, "no container is launched");
+    assert.equal(manager.status().status, "dependencies_not_installed", "the status endpoint reports the same state");
+
+    await fs.mkdir(path.join(root, "node_modules"));
+    const running = await manager.start();
+    assert.equal(running.status, "running");
+    assert.equal(launches.length, 1);
+    await manager.stop();
+  });
+
+  await test("the Docker preview runner refuses a dependency-less runtime before creating any Docker resource", async () => {
+    const { createDockerPreviewLauncher } = await import("../src/feltus-code/server/docker-preview-runner.mjs");
+    const workspaceRootDir = path.join(tempRoot, "dependency-preview-workspaces");
+    const appId = "11111111-2222-4333-8444-999999999999";
+    const repoRoot = path.join(workspaceRootDir, appId);
+    await fs.mkdir(repoRoot, { recursive: true });
+    await fs.writeFile(path.join(repoRoot, "package.json"), dependencyManifest({ dev: "vite" }));
+    const dockerCalls = [];
+    const fakeDocker = (command, args) => {
+      dockerCalls.push(args);
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      queueMicrotask(() => child.emit("close", 0));
+      return child;
+    };
+    const launcher = createDockerPreviewLauncher({ workspaceRoot: workspaceRootDir, appId, spawnImpl: fakeDocker });
+    await assert.rejects(
+      launcher({ repoRoot, command: "npm", args: ["run", "dev", "--ignore-scripts", "--", "--host", "0.0.0.0", "--port", "4176", "--strictPort"], script: "dev", port: 4176 }),
+      error => error.code === "DEPENDENCIES_NOT_INSTALLED" && error.status === 409
+    );
+    assert.equal(dockerCalls.length, 0, "no image, network, or container is touched");
+  });
+
+  await test("Preview mounts a large node_modules read-only instead of copying it past the snapshot limit", async () => {
+    const { createDockerPreviewLauncher } = await import("../src/feltus-code/server/docker-preview-runner.mjs");
+    const workspaceRootDir = path.join(tempRoot, "mounted-modules-workspaces");
+    const scratch = path.join(workspaceRootDir, ".preview-sandboxes");
+    const appId = "11111111-2222-4333-8444-aaaaaaaaaaaa";
+    const repoRoot = path.join(workspaceRootDir, appId);
+    const packageDir = path.join(repoRoot, "node_modules", "big-package");
+    await fs.mkdir(packageDir, { recursive: true });
+    await fs.writeFile(path.join(repoRoot, "package.json"), dependencyManifest({ dev: "vite" }));
+    await fs.writeFile(path.join(repoRoot, "index.html"), "<h1>Mounted modules</h1>\n");
+    // More files than the 15,000-file snapshot limit, all inside node_modules.
+    for (let start = 0; start < 15100; start += 500) {
+      await Promise.all(Array.from({ length: 500 }, (_, offset) => fs.writeFile(path.join(packageDir, `f${start + offset}.js`), "")));
+    }
+    const runs = [];
+    let waitMonitor = null;
+    const fakeDocker = (command, args) => {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => { queueMicrotask(() => child.emit("close", 0)); return true; };
+      if (args[0] === "run") { runs.push([...args]); queueMicrotask(() => child.emit("close", 0)); }
+      else if (args[0] === "logs") {}
+      else if (args[0] === "wait") waitMonitor = child;
+      else if (args[0] === "stop") queueMicrotask(() => { child.emit("close", 0); waitMonitor?.stdout.write("0\n"); waitMonitor?.emit("close", 0); });
+      else queueMicrotask(() => child.emit("close", 0));
+      return child;
+    };
+    const launcher = createDockerPreviewLauncher({ workspaceRoot: workspaceRootDir, scratchRoot: scratch, appId, spawnImpl: fakeDocker });
+    const launch = await launcher({ repoRoot, command: "npm", args: ["run", "dev", "--ignore-scripts", "--", "--host", "0.0.0.0", "--port", "4177", "--strictPort"], script: "dev", port: 4177 });
+    assert.equal(launch.isolated, true, "a project whose node_modules exceeds the copy limit still launches (no PREVIEW_WORKSPACE_TOO_LARGE)");
+    const appRun = runs.find(args => args.includes("com.feltus.preview.role=app"));
+    const mounts = appRun.flatMap((arg, index) => appRun[index - 1] === "--mount" ? [arg] : []);
+    assert.match(mounts[0], /source=.*preview-[a-f0-9]+,target=\/workspace$/, "the scratch snapshot is still the workspace mount");
+    const realModules = await fs.realpath(path.join(repoRoot, "node_modules"));
+    assert.ok(mounts.includes(`type=bind,source=${realModules},target=/workspace/node_modules,readonly`), "node_modules is bind-mounted read-only");
+    assert.ok(mounts.includes("type=tmpfs,destination=/workspace/node_modules/.vite,tmpfs-size=268435456"), "Vite's cache gets a private tmpfs");
+    assert.equal(mounts.length, 3, "nothing else from the project is mounted");
+    const snapshot = mounts[0].match(/source=(.*),target=\/workspace$/)[1];
+    assert.deepEqual(await fs.readdir(path.join(snapshot, "node_modules")), [], "packages are not copied into the snapshot");
+    assert.equal(await fs.readFile(path.join(snapshot, "index.html"), "utf8"), "<h1>Mounted modules</h1>\n");
+    launch.child.kill("SIGTERM");
+
+    const staticRoot = path.join(workspaceRootDir, "11111111-2222-4333-8444-bbbbbbbbbbbb");
+    await fs.mkdir(path.join(staticRoot, "node_modules"), { recursive: true });
+    await fs.writeFile(path.join(staticRoot, "index.html"), "<h1>Static</h1>\n");
+    runs.length = 0;
+    const staticLaunch = await createDockerPreviewLauncher({ workspaceRoot: workspaceRootDir, scratchRoot: scratch, appId: "11111111-2222-4333-8444-bbbbbbbbbbbb", spawnImpl: fakeDocker })({ repoRoot: staticRoot, command: "feltus-static", args: [], script: "static", staticRoot: ".", port: 4178 });
+    const staticRun = runs.find(args => args.includes("com.feltus.preview.role=app"));
+    assert.ok(!staticRun.some(arg => String(arg).includes("/workspace/node_modules")), "static previews mount no packages");
+    staticLaunch.child.kill("SIGTERM");
+  });
+
+  await test("Vite and Next.js preview scripts may carry safe CLI flags but never shell syntax", async () => {
+    const { matchFrameworkPreviewScript } = await import("../src/feltus-code/server/preview-scripts.mjs");
+    const accepted = [
+      ["dev", "next dev --turbopack", "next dev"],
+      ["dev", "next dev --turbopack -p 3001", "next dev"],
+      ["dev", "next dev --port=3001 --hostname localhost", "next dev"],
+      ["start", "next start -p 8080", "next start"],
+      ["dev", "vite --port 3000 --open", "vite"],
+      ["dev", "vite   --mode   staging", "vite"],
+      ["dev", "vite --config vite.config.ts --strictPort", "vite"],
+      ["preview", "vite preview --port 4173 --host", "vite preview"]
+    ];
+    for (const [script, value, base] of accepted) {
+      assert.equal(matchFrameworkPreviewScript(script, value)?.base, base, `${script}: ${value} is accepted`);
+    }
+    const rejected = [
+      ["dev", "next dev && curl evil.example"],
+      ["dev", "next dev --turbopack; rm -rf ."],
+      ["dev", "next dev | tee log"],
+      ["dev", "vite --port $PORT"],
+      ["dev", "vite --port `id`"],
+      ["dev", "vite --port $(id)"],
+      ["dev", "vite > out.txt"],
+      ["dev", "vite --config ../outside.config.ts"],
+      ["dev", "vite --config /etc/passwd"],
+      ["dev", "vite --mode \"prod\""],
+      ["dev", "vite build"],
+      ["dev", "vite ../other-root"],
+      ["dev", "vite -- --port 1"],
+      ["dev", "next build"],
+      ["start", "next dev --turbopack"],
+      ["preview", "vite --port 3000"],
+      ["dev", "vite --port 3000 --port 3001 --a --b --c --d --e --f --g --h --i --j --k --l --m --n"],
+      ["dev", "vitest --watch"],
+      ["dev", "nextdev"]
+    ];
+    for (const [script, value] of rejected) {
+      assert.equal(matchFrameworkPreviewScript(script, value), null, `${script}: ${value} is rejected`);
+    }
+  });
+
+  await test("Preview launches Next.js and Vite scripts with safe flags and keeps FELTUS's host/port last", async () => {
+    const { createPreviewManager } = await import("../src/feltus-code/server/preview-manager.mjs");
+    const startWith = async (scripts, extraFiles = {}) => {
+      const root = await workspace({ files: { "package.json": dependencyManifest(scripts), ...extraFiles } });
+      await fs.mkdir(path.join(root, "node_modules"), { recursive: true });
+      const launches = [];
+      const manager = createPreviewManager({
+        repoRoot: root,
+        allocate: async () => 4180,
+        fetchImpl: async () => ({ status: 200 }),
+        launchIsolatedPreview: async options => {
+          launches.push(options);
+          const child = new EventEmitter();
+          child.kill = () => { queueMicrotask(() => child.emit("close", 0)); return true; };
+          return { child, port: options.port, isolated: true };
+        }
+      });
+      const result = await manager.start().catch(error => error);
+      if (launches.length) await manager.stop();
+      return { result, launches, root };
+    };
+
+    const next = await startWith({ dev: "next dev --turbopack -p 3001" });
+    assert.equal(next.result.status, "running");
+    assert.deepEqual(next.launches[0].args, ["run", "dev", "--ignore-scripts", "--", "--hostname", "0.0.0.0", "--port", "4180"]);
+
+    const nextStart = await startWith({ start: "next start --port=8080" });
+    assert.deepEqual(nextStart.launches[0].args, ["run", "start", "--ignore-scripts", "--", "--hostname", "0.0.0.0", "--port", "4180"]);
+
+    const vite = await startWith({ dev: "vite --port 3000 --mode staging" });
+    assert.deepEqual(vite.launches[0].args, ["run", "dev", "--ignore-scripts", "--", "--host", "0.0.0.0", "--port", "4180", "--strictPort"]);
+
+    const unsafe = await startWith({ dev: "next dev --turbopack && curl evil.example" });
+    assert.equal(unsafe.launches.length, 0, "a script with shell operators is never launched");
+    assert.equal(unsafe.result.code, "PREVIEW_COMMAND_UNSUPPORTED");
+
+    const publicStatic = await startWith({ dev: "vite build && serve" }, { "public/index.html": "<h1>Public</h1>\n" });
+    assert.equal(publicStatic.launches.length, 1, "an unsupported script falls back to public/index.html");
+    assert.equal(publicStatic.launches[0].command, "feltus-static");
+    assert.equal(publicStatic.launches[0].staticRoot, "public");
+  });
+
+  await test("the Docker preview runner accepts safe-flag framework scripts, public/ static roots, and rechecks the snapshot", async () => {
+    const { createDockerPreviewLauncher } = await import("../src/feltus-code/server/docker-preview-runner.mjs");
+    const workspaceRootDir = path.join(tempRoot, "safe-flag-preview-workspaces");
+    const scratch = path.join(workspaceRootDir, ".preview-sandboxes");
+    const runs = [];
+    let waitMonitor = null;
+    const fakeDocker = (command, args) => {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => { queueMicrotask(() => child.emit("close", 0)); return true; };
+      if (args[0] === "run") { runs.push([...args]); queueMicrotask(() => child.emit("close", 0)); }
+      else if (args[0] === "logs") {}
+      else if (args[0] === "wait") waitMonitor = child;
+      else if (args[0] === "stop") queueMicrotask(() => { child.emit("close", 0); waitMonitor?.stdout.write("0\n"); waitMonitor?.emit("close", 0); });
+      else queueMicrotask(() => child.emit("close", 0));
+      return child;
+    };
+    const project = async (appId, files) => {
+      const repoRoot = path.join(workspaceRootDir, appId);
+      await fs.mkdir(path.join(repoRoot, "node_modules"), { recursive: true });
+      for (const [name, content] of Object.entries(files)) {
+        await fs.mkdir(path.dirname(path.join(repoRoot, name)), { recursive: true });
+        await fs.writeFile(path.join(repoRoot, name), content);
+      }
+      return { repoRoot, launcher: createDockerPreviewLauncher({ workspaceRoot: workspaceRootDir, scratchRoot: scratch, appId, spawnImpl: fakeDocker }) };
+    };
+    const nextArgs = ["run", "dev", "--ignore-scripts", "--", "--hostname", "0.0.0.0", "--port", "4181"];
+
+    const next = await project("11111111-2222-4333-8444-cccccccccccc", { "package.json": dependencyManifest({ dev: "next dev --turbopack -p 3001" }) });
+    const nextLaunch = await next.launcher({ repoRoot: next.repoRoot, command: "npm", args: nextArgs, script: "dev", port: 4181 });
+    assert.equal(nextLaunch.isolated, true, "next dev with safe flags launches in the sandbox");
+    const appRun = runs.find(args => args.includes("com.feltus.preview.role=app"));
+    assert.deepEqual(appRun.slice(-nextArgs.length), nextArgs, "the container runs exactly the approved npm arguments");
+    assert.ok(appRun.includes("NPM_CONFIG_USERCONFIG=/tmp/.feltus-user-npmrc"), "the preview container uses a private user npmrc");
+    assert.ok(appRun.includes("NPM_CONFIG_GLOBALCONFIG=/tmp/.feltus-global-npmrc"), "the preview container uses a distinct global npmrc");
+    nextLaunch.child.kill("SIGTERM");
+
+    const tampered = await project("11111111-2222-4333-8444-dddddddddddd", { "package.json": dependencyManifest({ dev: "next dev --turbopack; curl evil.example" }) });
+    await assert.rejects(
+      tampered.launcher({ repoRoot: tampered.repoRoot, command: "npm", args: nextArgs, script: "dev", port: 4181 }),
+      error => error.code === "PREVIEW_COMMAND_UNSUPPORTED",
+      "a snapshot script with shell syntax is refused even when the launcher arguments look valid"
+    );
+    const mismatched = await project("11111111-2222-4333-8444-eeeeeeeeeeee", { "package.json": dependencyManifest({ dev: "vite --port 3000" }) });
+    await assert.rejects(
+      mismatched.launcher({ repoRoot: mismatched.repoRoot, command: "npm", args: nextArgs, script: "dev", port: 4181 }),
+      error => error.code === "PREVIEW_COMMAND_UNSUPPORTED",
+      "Next.js arguments cannot launch a Vite script"
+    );
+    await assert.rejects(
+      next.launcher({ repoRoot: next.repoRoot, command: "npm", args: [...nextArgs, "--turbopack"], script: "dev", port: 4181 }),
+      error => error.code === "PREVIEW_COMMAND_UNSUPPORTED",
+      "the launcher never accepts extra arguments beyond what FELTUS appends"
+    );
+
+    runs.length = 0;
+    const publicSite = await project("11111111-2222-4333-8444-ffffffffffff", { "public/index.html": "<h1>Public</h1>\n" });
+    const staticLaunch = await publicSite.launcher({ repoRoot: publicSite.repoRoot, command: "feltus-static", args: [], script: "static", staticRoot: "public", port: 4182 });
+    assert.equal(staticLaunch.isolated, true, "a public/index.html site launches as a static preview");
+    const staticRun = runs.find(args => args.includes("com.feltus.preview.role=app"));
+    assert.ok(staticRun.includes("FELTUS_STATIC_ROOT=public"), "the static server is rooted at public/");
+    staticLaunch.child.kill("SIGTERM");
+    await assert.rejects(
+      publicSite.launcher({ repoRoot: publicSite.repoRoot, command: "feltus-static", args: [], script: "static", staticRoot: "../public", port: 4182 }),
+      error => error.code === "PREVIEW_COMMAND_UNSAFE"
+    );
+  });
+
+  await test("dependency installation needs explicit approval and always runs npm with --ignore-scripts in the sandbox", async () => {
+    const root = await workspace({ files: { "package.json": dependencyManifest() } });
+    const installs = [];
+    const fakeSandbox = {
+      async install({ cwd, args }) {
+        installs.push({ cwd, args });
+        await fs.mkdir(path.join(cwd, "node_modules"), { recursive: true });
+        return { code: 0, stdout: "added 2 packages", stderr: "", sandbox: "fake-docker" };
+      }
+    };
+    const handlers = createFeltusCodeHandlers({ repoRoot: root, validationTempRoot, dependencySandbox: fakeSandbox });
+    await assert.rejects(handlers.installDependencies({}), { code: "DEPENDENCY_INSTALL_CONFIRMATION_REQUIRED" });
+    await assert.rejects(handlers.installDependencies({ confirm: "yes" }), { code: "DEPENDENCY_INSTALL_CONFIRMATION_REQUIRED" }, "only a literal true confirms");
+    assert.equal(installs.length, 0, "nothing runs without approval");
+
+    const installed = await handlers.installDependencies({ confirm: true });
+    assert.equal(installed.result.status, "installed");
+    assert.equal(installed.result.dependencies.installed, true);
+    assert.equal(installs[0].cwd, root);
+    assert.deepEqual(installs[0].args, ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock", "--registry=https://registry.npmjs.org/"]);
+    assert.equal(await read(root, "package-lock.json"), null, "no lockfile is added to the project");
+
+    await fs.rm(path.join(root, "node_modules"), { recursive: true });
+    await fs.writeFile(path.join(root, "package-lock.json"), "{}\n");
+    await handlers.installDependencies({ confirm: true });
+    assert.equal(installs[1].args[0], "ci", "an npm lockfile installs exactly with npm ci");
+    assert.ok(installs[1].args.includes("--ignore-scripts"));
+
+    const yarnRoot = await workspace({ files: { "package.json": dependencyManifest(), "yarn.lock": "# yarn\n" } });
+    await assert.rejects(createFeltusCodeHandlers({ repoRoot: yarnRoot, validationTempRoot, dependencySandbox: fakeSandbox }).installDependencies({ confirm: true }), { code: "DEPENDENCY_MANAGER_UNSUPPORTED" });
+    await assert.rejects(createFeltusCodeHandlers({ repoRoot: root, validationTempRoot }).installDependencies({ confirm: true }), { code: "TASK_SANDBOX_UNAVAILABLE" }, "there is no unsandboxed fallback");
+  });
+
+  await test("the Docker install container is hardened and refuses to run package scripts", async () => {
+    const calls = [];
+    const fakeSpawn = (command, args) => {
+      calls.push(args);
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      queueMicrotask(() => { child.stdout.end("added 2 packages\n"); child.emit("close", 0); });
+      return child;
+    };
+    const sandbox = createDockerValidationSandbox({ spawnImpl: fakeSpawn });
+    await assert.rejects(sandbox.install({ cwd: "/project", args: ["install"] }), TypeError, "an install without --ignore-scripts is refused");
+    const output = await sandbox.install({ cwd: "/project", args: ["ci", "--ignore-scripts"] });
+    assert.equal(output.code, 0);
+    const runArgs = calls.find(args => args[0] === "run");
+    const joined = runArgs.join(" ");
+    for (const flag of ["--cap-drop ALL", "--user 1000:1000", "--security-opt no-new-privileges:true", "--network bridge", "type=bind,source=/project,target=/workspace"]) {
+      assert.ok(joined.includes(flag), `install container uses ${flag}`);
+    }
+    // npm aborts with "double-loading config" when the user and global config are the same file,
+    // so each must be its own empty path on the container's private /tmp.
+    const npmConfigEnv = (args, key) => {
+      const values = args.flatMap((arg, index) => args[index - 1] === "--env" && arg.startsWith(`${key}=`) ? [arg.slice(key.length + 1)] : []);
+      assert.equal(values.length, 1, `${key} is set exactly once`);
+      return values[0];
+    };
+    const checkNpmConfig = (args, label) => {
+      const userConfig = npmConfigEnv(args, "NPM_CONFIG_USERCONFIG");
+      const globalConfig = npmConfigEnv(args, "NPM_CONFIG_GLOBALCONFIG");
+      assert.equal(userConfig, "/tmp/.feltus-user-npmrc", `${label} uses a private user npmrc`);
+      assert.equal(globalConfig, "/tmp/.feltus-global-npmrc", `${label} uses a private global npmrc`);
+      assert.notEqual(userConfig, globalConfig, `${label} never loads one file as both user and global config`);
+      assert.ok(!args.some(arg => /NPM_CONFIG_(?:USER|GLOBAL)CONFIG=\/dev\/null/.test(arg)), `${label} no longer points npm config at /dev/null`);
+    };
+    checkNpmConfig(runArgs, "the install container");
+    await sandbox.run({ cwd: "/project", command: "npm", args: ["test"] });
+    checkNpmConfig(calls.filter(args => args[0] === "run").at(-1), "the validation container");
+    assert.ok(runArgs.includes("--read-only") && runArgs.includes("--rm"));
+    assert.deepEqual(runArgs.slice(-3), ["npm", "ci", "--ignore-scripts"], "npm runs with the approved arguments only");
+    assert.ok(!runArgs.some(arg => /SERVICE_ROLE|SECRET|TOKEN=/.test(arg)), "no server credentials are forwarded");
+  });
+
+  await test("workspace bootstrap aggregates sections, isolates failures, and limits setup to what applies", async () => {
+    const { aggregateCodeBootstrap, CODE_BOOTSTRAP_SECTIONS } = await import("../src/feltus-code/server/routes.mjs");
+    const order = [];
+    const ready = await aggregateCodeBootstrap(async (route, name) => {
+      order.push(name);
+      if (name === "workspace") return { status: 200, body: { ok: true, initialized: true } };
+      if (name === "productionization") return { status: 409, body: { code: "SOURCE_UNAVAILABLE", error: "Source is unavailable." } };
+      if (name === "release_readiness") throw Object.assign(new Error("internal detail /srv/secret"), { code: "BOOM" });
+      return { status: 200, body: { ok: true, route } };
+    });
+    assert.equal(order[0], "workspace", "the workspace section decides what else runs");
+    assert.deepEqual(Object.keys(ready.sections).sort(), Object.keys(CODE_BOOTSTRAP_SECTIONS).sort());
+    assert.equal(ready.initialized, true);
+    assert.deepEqual(ready.sections.tree, { ok: true, status: 200, data: { ok: true, route: "/api/code/tree" } });
+    assert.deepEqual(ready.sections.productionization, { ok: false, status: 409, error: { code: "SOURCE_UNAVAILABLE", message: "Source is unavailable." } });
+    assert.equal(ready.sections.release_readiness.ok, false);
+    assert.equal(ready.sections.release_readiness.error.code, "BOOM");
+    assert.doesNotMatch(JSON.stringify(ready.sections.release_readiness), /secret/, "internal error text is not exposed");
+
+    const setup = await aggregateCodeBootstrap(async (route, name) => ({ status: 200, body: name === "workspace" ? { ok: true, initialized: false } : { ok: true } }));
+    assert.equal(setup.initialized, false);
+    assert.deepEqual(Object.keys(setup.sections).sort(), ["capabilities", "workspace"], "an uninitialized workspace loads only the setup sections");
+  });
+
+  await test("workspace bootstrap returns the same data as the individual routes (integration with real handlers)", async () => {
+    const { aggregateCodeBootstrap } = await import("../src/feltus-code/server/routes.mjs");
+    const root = await workspace({ files: { "src/main.js": "export const main = 1;\n" } });
+    const handlers = createFeltusCodeHandlers({ repoRoot: root, approvedTasks: nodeCheck, validationTempRoot });
+    await handlers.gitInitialize();
+    // The same handler calls the server's /api/code/{tree,git/status,tasks} routes make.
+    const routes = {
+      "/api/code/workspace": async () => ({ ok: true, initialized: true }),
+      "/api/code/tree": () => handlers.listTree({ path: "." }),
+      "/api/code/git/status": () => handlers.gitStatus(),
+      "/api/code/tasks": () => handlers.listTasks()
+    };
+    let calls = 0;
+    const bootstrap = await aggregateCodeBootstrap(async route => {
+      calls += 1;
+      return routes[route] ? { status: 200, body: await routes[route]() } : { status: 404, body: { code: "ROUTE_NOT_IN_FIXTURE", error: "Not part of this fixture." } };
+    });
+    assert.equal(calls, 10, "one bootstrap covers all ten startup sections");
+    assert.deepEqual(bootstrap.sections.tree.data, await handlers.listTree({ path: "." }));
+    assert.deepEqual(bootstrap.sections.git_status.data, await handlers.gitStatus());
+    assert.deepEqual(bootstrap.sections.tasks.data, await handlers.listTasks());
+    assert.ok(bootstrap.sections.tree.data.items.some(item => item.path === "src"), "the tree section carries real project entries");
+    assert.equal(bootstrap.sections.session.ok, false, "sections outside the fixture fail on their own without failing the bootstrap");
+  });
+
+  await test("server bootstrap wiring: captured internal dispatch, one rate-limit charge, routes kept, UI falls back", async () => {
+    const serverSource = await fs.readFile(path.join(process.cwd(), "src", "server.js"), "utf8");
+    const captureSource = serverSource.match(/function createCapturedCodeResponse\(\) \{[\s\S]*?\n\}/)?.[0];
+    assert.ok(captureSource, "the server defines a captured response for bootstrap sections");
+    const createCapturedCodeResponse = new Function(`${captureSource}; return createCapturedCodeResponse;`)();
+    const captured = createCapturedCodeResponse();
+    captured.writeHead(409, { "Content-Type": "application/json; charset=utf-8" });
+    captured.end(JSON.stringify({ code: "X", error: "y" }));
+    assert.deepEqual(captured.result(), { status: 409, body: { code: "X", error: "y" } });
+    assert.equal(captured.headersSent, true);
+
+    assert.match(serverSource, /async function handleFeltusCodeRequest\(req, res, url, \{ internal = false \} = \{\}\)/);
+    assert.match(serverSource, /const limit = internal\s*\? \{ allowed: true \}/, "only internal section dispatches skip the per-request charge");
+    assert.match(serverSource, /route === "\/api\/code\/bootstrap" && method === "GET" && !internal[\s\S]*?aggregateCodeBootstrap\([\s\S]*?handleFeltusCodeRequest\(req, captured, sectionUrl, \{ internal: true \}\)/, "sections run through the real route handler, never recursively");
+    const bootstrapIndex = serverSource.indexOf('route === "/api/code/bootstrap"');
+    assert.ok(serverSource.lastIndexOf("const app = await authorizedCodeProject(appId, permission);", bootstrapIndex) > -1, "the bootstrap itself is authorized before it dispatches");
+    for (const route of ["/api/code/workspace", "/api/code/capabilities", "/api/code/tasks", "/api/code/context", "/api/code/tree", "/api/code/git/status", "/api/code/preview/status", "/api/code/productionization", "/api/code/release-readiness"]) {
+      assert.ok(serverSource.includes(`"${route}"`), `${route} stays available for manual refreshes`);
+    }
+
+    const webSource = await fs.readFile(path.join(process.cwd(), "src", "feltus-code", "web", "feltus-code.js"), "utf8");
+    const loaderSource = webSource.match(/async function loadCodeBootstrap\(\) \{[\s\S]*?\n\}/)?.[0];
+    const loadCodeBootstrap = api => new Function("api", "projectQuery", `${loaderSource}; return loadCodeBootstrap;`)(api, value => value)();
+    assert.deepEqual(await loadCodeBootstrap(async () => ({ ok: true, sections: { tree: { ok: true, data: { items: [] } } } })), { tree: { ok: true, data: { items: [] } } });
+    assert.deepEqual(await loadCodeBootstrap(async () => { throw Object.assign(new Error("Route not found."), { status: 404 }); }), {}, "an older server without the route falls back to individual routes");
+    const workspaceSource = webSource.match(/async function loadWorkspace\(\) \{[\s\S]*?\n\}/)?.[0] || "";
+    assert.match(workspaceSource, /const section = \(name, route\) => prefetched\(name\) \|\| api\(projectQuery\(route\)\)/, "a missing or failed section uses its own route");
+    assert.doesNotMatch(workspaceSource, /api\(projectQuery\("\/api\/code\/(?:session|capabilities|tasks|context|tree|git\/status)"\)\)/, "startup no longer fires the individual /api/code calls directly");
+  });
+
+  await test("no-change targets come only from explicit, safe, repository-relative paths", async () => {
+    const targets = noChangeTargetCandidates({
+      prompt: "Fix app/stream/page.tsx. Also check ./src/a.ts, .env, https://example.com/x.js and ../outside.js",
+      context: { editor: { context_references: [{ type: "file", path: "lib/ref.js" }, { type: "codebase" }] } },
+      approvedPlan: { files: [{ path: "lib/plan.js", operation: "update" }, { path: "lib/created.js", operation: "create" }] }
+    });
+    assert.deepEqual(targets, ["app/stream/page.tsx", "src/a.ts", "lib/ref.js", "lib/plan.js"]);
   });
 
   const store = (root, options) => createExecutionStore({ repoRoot: root, ...options });
@@ -682,6 +1297,27 @@ try {
     assert.ok(Date.now() - started < 3000, `500 KB line redacted in ${Date.now() - started} ms`);
     assert.equal(redactSecrets("my.service.api_key: \"s3cr3t\""), "my.service.api_key: [REDACTED]", "multi-segment key names are still redacted");
     assert.equal(redactSecrets("STRIPE_SECRET_KEY=sk_value"), "STRIPE_SECRET_KEY=[REDACTED]");
+  });
+
+  await test("secret redaction ignores source-code references but still redacts literal secrets", async () => {
+    const { redactSecrets } = await import("../src/feltus-code/server/security.mjs");
+    const unchanged = [
+      "<Player auth={session} token={tok} key={id} />",
+      "const client = createClient({ auth: useAuth(), token: session.access_token, secret: process.env.API_SECRET });",
+      "interface Credentials { email: string; password: string; token: string | null }",
+      "const [form, setForm] = useState({ email: \"\", password: '' });",
+      "if (token === expected) return auth?.user;",
+      "const schema = z.object({ password: z.string().min(8) });",
+      "const key = import.meta.env.VITE_API_KEY;"
+    ];
+    for (const source of unchanged) {
+      assert.equal(redactSecrets(source), source, `code reference must not be redacted: ${source}`);
+    }
+    assert.equal(redactSecrets("const password = \"hunter2\";"), "const password = [REDACTED];");
+    assert.equal(redactSecrets("{ apiKey: 'abc123', auth: `Bearer xyz` }"), "{ apiKey: [REDACTED], auth: [REDACTED] }");
+    assert.equal(redactSecrets("DB_PASSWORD=plain-value"), "DB_PASSWORD=[REDACTED]");
+    assert.equal(redactSecrets("token: accessTokenValue123"), "token: [REDACTED]", "bare values without code structure stay redacted");
+    assert.equal(redactSecrets("auth={\"sk-live_abcdefghijklmnopqrstuvwx\"}"), "auth={\"[REDACTED TOKEN]\"}", "known key prefixes are redacted inside JSX");
   });
 
   await test("safeProjectEnvironment really creates the empty npm config files", async () => {

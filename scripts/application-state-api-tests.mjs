@@ -1644,6 +1644,20 @@ const webhookTest = await invokeBackendConfig(
 );
 assert.equal(webhookTest.status, 200);
 assert.equal(webhookTestChange.test, true);
+// Generated webhook IDs are UUIDs, and most start with a digit: the test route must match them
+// deterministically, not only the ones that happen to start with a letter.
+const digitWebhook = { ...configuredWebhook.body.webhook, id: `0${configuredWebhook.body.webhook.id.slice(1)}` };
+backendApp.setup_data.backend_webhooks.push(digitWebhook);
+const digitWebhookTest = await invokeBackendConfig(`/api/apps/${APP_ID}/webhooks/${digitWebhook.id}/test`, "POST", {});
+assert.equal(digitWebhookTest.status, 200, "a webhook whose UUID starts with a digit can be tested");
+assert.equal(digitWebhookTest.body.delivered, true);
+backendApp.setup_data.backend_webhooks.pop();
+const namedWebhookTest = await invokeBackendConfig(`/api/apps/${APP_ID}/webhooks/not-a-uuid/test`, "POST", {});
+assert.equal(namedWebhookTest.status, 404, "webhooks are addressed only by UUID");
+assert.equal(namedWebhookTest.body.error_code, "BACKEND_ROUTE_NOT_FOUND");
+const uuidFunctionInvoke = await invokeBackendConfig(`/api/apps/${APP_ID}/functions/${digitWebhook.id}/invoke`, "POST", {});
+assert.equal(uuidFunctionInvoke.status, 404, "functions are addressed only by their declared name");
+assert.equal(uuidFunctionInvoke.body.error_code, "BACKEND_ROUTE_NOT_FOUND");
 assert.equal(webhookTestChange.app_id, APP_ID);
 let capturedWebhookRequest = null;
 const webhookSecret = "synthetic-webhook-secret-123";

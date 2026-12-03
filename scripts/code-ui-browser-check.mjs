@@ -300,6 +300,24 @@ async function run() {
       page.on("pageerror", error => pageErrors.push(error.message));
       let agentMode = "turn-error";
       let agentRequests = 0;
+      const plan = {
+        title: "Update the welcome heading",
+        summary: "Revise the heading on the home page.",
+        steps: [{ title: "Find the heading", details: "Leave the navigation unchanged." }]
+      };
+      const proposedChange = {
+        id: UI_EXECUTION_ID,
+        summary: "Updated the welcome heading.",
+        operations: [{ id: "heading", type: "update", path: "index.html", content: "<h1>Welcome</h1>" }]
+      };
+      let continuedRequest = null;
+      let legacyChangeSetRequests = 0;
+      await context.route("**/api/code/ai/architect**", route => route.fulfill({ json: { ok: true, result: plan } }));
+      await context.route("**/api/code/ai/change-set**", route => {
+        legacyChangeSetRequests += 1;
+        return route.abort("failed");
+      });
+      await context.route("**/api/code/change-set/review**", route => route.fulfill({ json: { ok: true, result: proposedChange } }));
       await context.route("**/api/code/ai/studio-agent**", async route => {
         agentRequests += 1;
         if (agentMode === "turn-error") {
@@ -321,6 +339,18 @@ async function run() {
               ["tool.call", { execution_id: UI_EXECUTION_ID, call_id: "1-w", tool: "write_file", path: "hours.txt" }],
               ["file.diff", { execution_id: UI_EXECUTION_ID, call_id: "1-w-diff", tool: "write_file", path: "hours.txt", operation: "create", added: 1, removed: 0, diff: "+++ b/hours.txt\n+Open 7am" }],
               ["turn.completed", { execution_id: UI_EXECUTION_ID, status: "interrupted", result: { execution_id: UI_EXECUTION_ID, status: "interrupted", resumable: true, blocker_code: "PROVIDER_TIMEOUT", blocker: "UI check: the AI provider did not respond within the turn time budget.", summary: "UI check: interrupted.", counts: { proposed: 1, staged: 1, validated: 0, applied: 0, pending_approval: 1 } } }]
+            ])
+          });
+        } else if (agentMode === "continue-plan") {
+          continuedRequest = route.request().postDataJSON();
+          await route.fulfill({
+            headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+            body: sseBody([
+              ["thread.started", { execution_id: UI_EXECUTION_ID, approval_mode: "suggest" }],
+              ["turn.completed", { execution_id: UI_EXECUTION_ID, status: "awaiting_approval", result: {
+                execution_id: UI_EXECUTION_ID, status: "awaiting_approval", summary: proposedChange.summary,
+                pending_approval: { change_set: proposedChange }, counts: { pending_approval: 1 }
+              } }]
             ])
           });
         } else if (agentMode === "http-error") {
@@ -410,6 +440,23 @@ async function run() {
         check(resumeRequests === 1, `Resume calls the resume endpoint for the saved execution (${resumeRequests})`);
         check(await frame.locator(".chat-message.user", { hasText: "(interrupted)" }).count() === 1, "Resume does not duplicate the user message");
         check(await frame.locator("#agent-execution-list", { hasText: "stale-from-old-execution.js" }).count() === 0, "events from a different execution are ignored");
+
+        const planPrompt = "Update the welcome heading and keep every navigation link.";
+        const draft = "Unsent follow-up";
+        agentMode = "continue-plan";
+        await frame.locator('.composer-modes button[data-ai-mode="Plan"]').click();
+        await frame.locator("#prompt").fill(planPrompt);
+        await frame.locator("#send-ai").click();
+        await frame.locator("#start-build").waitFor({ state: "visible" });
+        await frame.locator("#prompt").fill(draft);
+        await frame.locator("#start-build").click();
+        await frame.locator("#changes-review").waitFor({ state: "visible", timeout: 15000 });
+        check(continuedRequest?.prompt === planPrompt && continuedRequest?.approved_plan?.steps?.[0]?.title === plan.steps[0].title, "Continue sends the original request and reviewed plan to the streaming agent");
+        check(legacyChangeSetRequests === 0, "Continue never invokes the legacy proposal endpoint");
+        check(continuedRequest?.approval_mode === "suggest" && continuedRequest?.auto_apply === false, "Continue stages changes for explicit approval");
+        check(await frame.locator("#prompt").inputValue() === draft, "Continue preserves an unsent composer draft");
+        check(await frame.locator(".chat-message.user", { hasText: planPrompt }).count() === 1, "Continue does not duplicate the original message");
+        check(!(await frame.locator("#start-build").isVisible()), "Continue clears the consumed plan after the agent returns changes");
 
         const previewVisible = await frame.locator("#chat-start-preview").isVisible();
         if (previewVisible) await checkContrast(frame, "#chat-start-preview", "Visible \"Preview my app\" after messages");

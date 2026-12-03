@@ -1,6 +1,6 @@
-import { extractAgentDecision } from "./agent.mjs";
+import { extractAgentDecision, WRITE_FILE_REPLACE_MAX_LINES } from "./agent.mjs";
 import { normalizeApprovalMode, partitionTurnChangeSet } from "./change-set.mjs";
-import { redactSecrets } from "./security.mjs";
+import { isSensitivePath, normalizeRelativePath, redactSecrets } from "./security.mjs";
 import { serializeAgentContext, serializeAgentThread } from "./studio-context.mjs";
 
 export const DEFAULT_REPAIR_LIMIT = 2;
@@ -31,7 +31,8 @@ export function agentProtocol({ approvalMode, tasks, canRunCommands }) {
     'search_code {"query":"text","path":".","regex":false}',
     `read_file {"path":"a.js","start_line":1,"end_line":${READ_FILE_DEFAULT_LINES}}`,
     'edit_file {"path":"a.js","old_text":"exact unique text from read_file","new_text":"replacement"}',
-    'write_file {"path":"a.js","content":"complete file"}',
+    `write_file {"path":"a.js","content":"complete file","removed_symbols":[]} for new files, or to replace a whole file of at most ${WRITE_FILE_REPLACE_MAX_LINES} lines; list in removed_symbols any function or class the request removes`,
+    "If edit_file fails, its result has recovery.content with the file's current numbered lines: copy old_text from there and retry.",
     'delete_file {"path":"a.js"} (always needs user confirmation)',
     `run_command {"task_or_cmd":"task"} tasks: ${JSON.stringify(tasks)}`,
     commandRule,
@@ -52,7 +53,11 @@ const MAX_TOOL_CALLS_PER_TURN = 6;
 const READ_FILE_DEFAULT_LINES = 150;
 const MAX_RECORDED_EVENTS = 300;
 const MUTATING_TOOLS = new Set(["edit_file", "write_file", "delete_file"]);
-const EVIDENCE_TOOLS = new Set(["read_file", "search_code", "list_files"]);
+// Investigation that can justify a no-change conclusion: a file that was actually read, or a
+// search that found something. Directory listings and empty searches show nothing about the code.
+const isInvestigationEvidence = (name, result) =>
+  (name === "read_file" && Boolean(result?.path)) ||
+  (name === "search_code" && Array.isArray(result?.matches) && result.matches.length > 0);
 const NON_VALIDATION_TASKS = new Set(["git-status", "git-diff"]);
 
 export const EXECUTION_STATUSES = Object.freeze(["running", "completed", "awaiting_approval", "blocked", "interrupted", "cancelled", "failed"]);
@@ -70,6 +75,7 @@ export const BLOCKER_CODES = Object.freeze({
   VALIDATION_UNAVAILABLE: "The required validation task did not run to completion, so the changes were not applied automatically.",
   VALIDATION_UNAUTHORIZED: "Your role cannot run validation, so Full Auto cannot verify and apply these changes.",
   ENVIRONMENT_BLOCKER: "Validation failed because of the environment (missing dependency, tool, or network), not the code.",
+  DEPENDENCIES_NOT_INSTALLED: "The project's dependencies are not installed, so validation could not run. The changes are ready for your review; install dependencies to validate them.",
   NO_IMPLEMENTATION_EVIDENCE: "The model reported completion of a change request without making or justifying any change.",
   WORKSPACE_CONFLICT: "Files changed outside this execution since it staged its work.",
   CANCELLED: "The execution was cancelled.",
@@ -119,6 +125,37 @@ export function classifyRequestIntent(prompt) {
   return CHANGE_VERBS.test(text) ? "change" : "analysis";
 }
 
+const MAX_NO_CHANGE_TARGETS = 8;
+const PROMPT_FILE_PATH = /(?:^|[\s`'"(\[])((?:\.\/)?(?:[\w@.\-\[\]]+\/)*[\w@\-\[\]]+\.[A-Za-z0-9]{1,8})(?=$|[\s`'")\],:;!?]|\.(?:\s|$))/g;
+const CREATE_OPERATIONS = /^(?:create|add|new)$/i;
+
+function targetPath(value) {
+  try {
+    const relativePath = normalizeRelativePath(String(value || "").trim().replace(/^\.\//, ""));
+    return relativePath && relativePath !== "." && !isSensitivePath(relativePath) ? relativePath : null;
+  } catch {
+    return null;
+  }
+}
+
+// Files the request deterministically names as its subject: paths written in the prompt,
+// explicit @file references, and existing files an approved plan says it will change. A change
+// request may only conclude "no changes needed" after each of these that exists was read.
+export function noChangeTargetCandidates({ prompt = "", approvedPlan = null, context = null } = {}) {
+  const candidates = [];
+  const add = value => {
+    const relativePath = targetPath(value);
+    if (relativePath && !candidates.includes(relativePath) && candidates.length < MAX_NO_CHANGE_TARGETS) candidates.push(relativePath);
+  };
+  for (const match of String(prompt).matchAll(PROMPT_FILE_PATH)) add(match[1]);
+  const references = Array.isArray(context?.editor?.context_references) ? context.editor.context_references : [];
+  for (const reference of references) if (reference?.type === "file") add(reference.path);
+  for (const file of Array.isArray(approvedPlan?.files) ? approvedPlan.files : []) {
+    if (!CREATE_OPERATIONS.test(String(file?.operation || "").trim())) add(file?.path);
+  }
+  return candidates;
+}
+
 // Serializes a structured value into at most maxChars of valid JSON by shortening the longest
 // strings and then dropping array tails. Never cuts serialized JSON mid-object.
 export function compactJson(value, maxChars) {
@@ -147,6 +184,24 @@ export function compactJson(value, maxChars) {
     text = JSON.stringify(working);
   }
   return text;
+}
+
+export function normalizeApprovedStudioPlan(plan) {
+  const text = (value, limit) => typeof value === "string" ? redactSecrets(value.trim()).slice(0, limit) : "";
+  const steps = (Array.isArray(plan?.steps) ? plan.steps.slice(0, 30) : [])
+    .map(step => ({ title: text(step?.title, 240), details: text(step?.details, 1000) }))
+    .filter(step => step.title);
+  if (!steps.length) {
+    throw Object.assign(new Error("Choose an implementation plan with at least one step."), { code: "INVALID_APPROVED_PLAN", status: 400 });
+  }
+  const files = (Array.isArray(plan.files) ? plan.files.slice(0, 100) : [])
+    .map(file => ({
+      path: text(typeof file === "string" ? file : file?.path || file?.name, 500),
+      description: text(file?.description, 300),
+      operation: text(file?.operation, 30)
+    }))
+    .filter(file => file.path);
+  return { title: text(plan.title, 240), summary: text(plan.summary, 2000), steps, files };
 }
 
 function compactMessages(messages, maxChars) {
@@ -198,6 +253,7 @@ function turnSignal(signal, timeoutMs) {
 // disconnection, and server restart, and can be resumed from resumeState.
 export async function runCodexAgentLoop({
   prompt,
+  approvedPlan = null,
   context,
   aiGateway,
   tools,
@@ -238,6 +294,21 @@ export async function runCodexAgentLoop({
     ? JSON.parse(JSON.stringify(resumeState.state))
     : { turns_total: 0, tool_calls_total: 0, invalid_total: 0, messages: [], call_signatures: {}, validations: [], attempts: [], pending_commands: [], steps: [], repair: {}, failed_validations: 0, evidence_calls: 0, no_change_rejections: 0, resume_count: 0, usage: { input_tokens: 0, output_tokens: 0 } };
   state.usage ||= { input_tokens: 0, output_tokens: 0 };
+  state.read_paths ||= [];
+  // Resolved once, at the first no-change claim: candidates that exist in the workspace.
+  const noChangeTargets = async () => {
+    if (Array.isArray(state.no_change_targets)) return state.no_change_targets;
+    const existing = [];
+    for (const candidate of noChangeTargetCandidates({ prompt, approvedPlan, context })) {
+      if (state.read_paths.includes(candidate)) { existing.push(candidate); continue; }
+      try {
+        const probe = await tools.execute("read_file", { path: candidate, start_line: 1, end_line: 1 });
+        if (probe?.path && !probe.error) existing.push(probe.path);
+      } catch {}
+    }
+    state.no_change_targets = existing;
+    return existing;
+  };
 
   const { catalog } = await tools.resolveTask("");
   const availableTasks = Array.isArray(catalog?.tasks) ? catalog.tasks : [];
@@ -270,6 +341,7 @@ export async function runCodexAgentLoop({
       content:
         `Project context (JSON data; use the tools for full file contents):\n${serializeAgentContext(redactDeep({ ...(context || {}), conversation: undefined }), { maxBytes: Math.floor(budget.historyChars * 0.3) })}\n\n` +
         `Prior turns in this thread (JSON data, oldest first; use them for follow-ups like "that" or "the test"):\n${serializeAgentThread(redactDeep(Array.isArray(context?.conversation) ? context.conversation : []), { maxBytes: Math.floor(budget.historyChars * 0.12) })}\n\n` +
+        (approvedPlan ? `Reviewed implementation plan (JSON data for the request below):\n${compactJson(approvedPlan, Math.floor(budget.historyChars * 0.15))}\n\n` : "") +
         `User request:\n${prompt}\n\n${FORMAT_REMINDER}`
     },
     ...(Array.isArray(state.messages) ? state.messages : [])
@@ -396,14 +468,25 @@ export async function runCodexAgentLoop({
         break;
       }
       const stagedPaths = tools.stagedPaths();
-      if (!stagedPaths.length && requestIntent === "change" && !(decision.final.no_changes_needed === true && state.evidence_calls > 0)) {
+      const claimsNoChange = !stagedPaths.length && requestIntent === "change" && decision.final.no_changes_needed === true;
+      const unreadTargets = claimsNoChange
+        ? (await noChangeTargets()).filter(target => !state.read_paths.includes(target))
+        : [];
+      if (!stagedPaths.length && requestIntent === "change" && !(claimsNoChange && state.evidence_calls > 0 && !unreadTargets.length)) {
         state.no_change_rejections += 1;
         if (state.no_change_rejections <= budget.maxNoChangeRejections && turns < budget.maxTurns) {
-          messages.push({ role: "user", content: `No files were changed, but the request asks for a change. Make the change with the tools, or, if after reading the relevant files nothing needs to change, return {"final":{"summary":"why","no_changes_needed":true}}.\n${FORMAT_REMINDER}` });
+          const content = unreadTargets.length
+            ? `You concluded no change is needed without reading the files this request names. Read ${unreadTargets.join(", ")} with read_file, then make the change or, if nothing needs to change, return {"final":{"summary":"why, citing what you read","no_changes_needed":true}}.\n${FORMAT_REMINDER}`
+            : `No files were changed, but the request asks for a change. Make the change with the tools, or, if after reading the relevant files nothing needs to change, return {"final":{"summary":"why","no_changes_needed":true}}.\n${FORMAT_REMINDER}`;
+          messages.push({ role: "user", content });
           await checkpoint("running");
           continue;
         }
-        stop = { status: "blocked", code: "NO_IMPLEMENTATION_EVIDENCE" };
+        stop = {
+          status: "blocked",
+          code: "NO_IMPLEMENTATION_EVIDENCE",
+          ...(unreadTargets.length ? { message: `${BLOCKER_CODES.NO_IMPLEMENTATION_EVIDENCE} Named files never read: ${unreadTargets.join(", ")}.` } : {})
+        };
         break;
       }
       const revision = tools.revision();
@@ -461,7 +544,11 @@ export async function runCodexAgentLoop({
           }
         } catch (error) {
           if (error?.code === "REQUEST_CANCELLED" && signal?.aborted) break;
-          result = { error: String(error?.code || "TOOL_FAILED").slice(0, 80), message: redactSecrets(String(error?.message || "Tool failed.")).slice(0, 1000) };
+          result = {
+            error: String(error?.code || "TOOL_FAILED").slice(0, 80),
+            message: redactSecrets(String(error?.message || "Tool failed.")).slice(0, 1000),
+            ...(error?.toolError && error.recovery ? { recovery: error.recovery } : {})
+          };
         }
         const keys = Object.keys(state.call_signatures);
         if (keys.length >= 600) delete state.call_signatures[keys[0]];
@@ -469,10 +556,13 @@ export async function runCodexAgentLoop({
       }
       if (!duplicate && !result?.error) {
         progressed = true;
-        if (EVIDENCE_TOOLS.has(call.name)) state.evidence_calls += 1;
+        if (isInvestigationEvidence(call.name, result)) state.evidence_calls += 1;
+        if (call.name === "read_file" && result?.path && !state.read_paths.includes(result.path)) {
+          state.read_paths = [...state.read_paths, result.path].slice(-200);
+        }
       }
       let validationEntry = null;
-      if (call.name === "run_command" && result?.task && ["passed", "failed", "skipped", "unavailable", "interrupted"].includes(result?.status)) {
+      if (call.name === "run_command" && result?.task && ["passed", "failed", "skipped", "unavailable", "interrupted", "dependencies_not_installed"].includes(result?.status)) {
         validationEntry = recordValidation(result, false);
       }
       results.push({ id: call.id, name: call.name, result });
@@ -553,6 +643,9 @@ export async function runCodexAgentLoop({
     if (!stop && status === "completed") {
       if (mode === "full_auto" && finalValidationTask) {
         if (!validationAuthorized) { status = "awaiting_approval"; blockerCode = "VALIDATION_UNAUTHORIZED"; }
+        // Missing dependencies are an environment state, not a failure: the staged changes wait
+        // for review instead of being applied unvalidated.
+        else if (lastValidation?.status === "dependencies_not_installed") { status = "awaiting_approval"; blockerCode = "DEPENDENCIES_NOT_INSTALLED"; }
         else if (lastValidation?.status !== "passed") {
           status = "blocked";
           blockerCode = lastValidation?.status === "failed" ? (lastValidation.failure_kind === "environment" ? "ENVIRONMENT_BLOCKER" : "VALIDATION_FAILED") : "VALIDATION_UNAVAILABLE";

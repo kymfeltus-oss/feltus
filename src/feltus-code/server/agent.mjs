@@ -88,7 +88,7 @@ const TOOL_ARGUMENT_ALIASES = Object.freeze({
   search_code: { query: ["query", "pattern", "q", "text", "search", "term", "keyword"], path: ["path", "dir", "directory", "folder"], regex: ["regex", "is_regex"] },
   read_file: { path: PATH_ALIASES, start_line: ["start_line", "start", "from", "line_start", "startline"], end_line: ["end_line", "end", "to", "line_end", "endline"] },
   edit_file: { path: PATH_ALIASES, old_text: ["old_text", "old", "old_str", "old_string", "search", "find", "original", "before"], new_text: ["new_text", "new", "new_str", "new_string", "replace", "replacement", "updated", "after"] },
-  write_file: { path: PATH_ALIASES, content: ["content", "contents", "text", "code", "body", "data", "file_content"] },
+  write_file: { path: PATH_ALIASES, content: ["content", "contents", "text", "code", "body", "data", "file_content"], removed_symbols: ["removed_symbols", "removes", "removed"] },
   delete_file: { path: PATH_ALIASES },
   run_command: { task_or_cmd: ["task_or_cmd", "task", "cmd", "command", "script", "name"] }
 });
@@ -278,8 +278,61 @@ export function extractAgentDecision(completion, { maxCalls = 6 } = {}) {
   return null;
 }
 
-function toolError(message, code) {
-  return Object.assign(new Error(message), { code, toolError: true });
+function toolError(message, code, extra = {}) {
+  return Object.assign(new Error(message), { code, toolError: true, ...extra });
+}
+
+// Full-file write_file replacement of an existing file is reserved for small files; larger
+// files change through edit_file so untouched code is never regenerated (and lost) by a model.
+export const WRITE_FILE_REPLACE_MAX_LINES = 250;
+const EDIT_RECOVERY_CONTEXT_LINES = 60;
+const LINE_NUMBER_PREFIX = /^\s*\d+\| ?/;
+// Comments a model writes in place of code it left out ("// ... rest of the file unchanged").
+const ELISION_MARKER = /(?:\/\/|\/\*|#|<!--|\{\/\*)[ \t]*(?:(?:\.\.\.|…)[ \t]*(?:rest|remaining|existing|other|previous|unchanged|same)\b|[^\n]*\b(?:rest of (?:the )?(?:file|code|component|function|class|module)|existing code|remaining code)\b[^\n]*\b(?:unchanged|same|omitted|here|as before)\b)/i;
+const DECLARATION_PATTERNS = [
+  /^[ \t]*(?:export[ \t]+)?(?:default[ \t]+)?(?:async[ \t]+)?function\*?[ \t]+([A-Za-z_$][\w$]*)/gm,
+  /^[ \t]*(?:export[ \t]+)?(?:default[ \t]+)?(?:abstract[ \t]+)?class[ \t]+([A-Za-z_$][\w$]*)/gm,
+  /^(?:export[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][\w$]*)[ \t]*=/gm,
+  /^(?:export[ \t]+)?(?:declare[ \t]+)?(?:interface|type|enum)[ \t]+([A-Za-z_$][\w$]*)/gm,
+  /^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_]\w*)/gm,
+  /^class[ \t]+([A-Za-z_]\w*)/gm
+];
+
+export function declaredSymbols(content) {
+  const names = new Set();
+  for (const pattern of DECLARATION_PATTERNS) {
+    for (const match of String(content ?? "").matchAll(pattern)) names.add(match[1]);
+  }
+  return names;
+}
+
+// The lines a failed edit_file most likely meant: the whole file when it fits the read limits,
+// otherwise a window around the first line of old_text that still exists in the file.
+export function editRecoveryView(content, oldText) {
+  const lines = String(content ?? "").split(/\r?\n/);
+  let start = 1;
+  let end = lines.length;
+  if (lines.length > WORKSPACE_TOOL_LIMITS.readLines || Buffer.byteLength(String(content ?? "")) > WORKSPACE_TOOL_LIMITS.readBytes) {
+    const wanted = String(oldText ?? "").split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    let anchor = -1;
+    for (const line of wanted) {
+      anchor = lines.findIndex(candidate => candidate.trim() === line);
+      if (anchor < 0) anchor = lines.findIndex(candidate => line.length >= 8 && candidate.includes(line));
+      if (anchor >= 0) break;
+    }
+    start = Math.max(1, (anchor < 0 ? 0 : anchor) + 1 - EDIT_RECOVERY_CONTEXT_LINES);
+    end = Math.min(lines.length, start + EDIT_RECOVERY_CONTEXT_LINES * 2);
+  }
+  const width = String(end).length;
+  let numbered = "";
+  let shownEnd = start - 1;
+  for (let line = start; line <= end; line += 1) {
+    const next = `${String(line).padStart(width, " ")}| ${lines[line - 1]}\n`;
+    if (Buffer.byteLength(numbered + next) > WORKSPACE_TOOL_LIMITS.readBytes) break;
+    numbered += next;
+    shownEnd = line;
+  }
+  return { start_line: start, end_line: shownEnd, total_lines: lines.length, content: numbered };
 }
 
 function sha256Text(value) {
@@ -547,12 +600,43 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
         return stage(relativePath, `${file.content.slice(0, index)}${newCandidate}${file.content.slice(index + oldCandidate.length)}`);
       }
     }
-    throw toolError(`old_text was not found in ${relativePath}. Read the file again and copy the exact text.`, "EDIT_TEXT_NOT_FOUND");
+    // Small models often copy the line-number prefixes of a recovery view into old_text.
+    const oldLines = old_text.split(/\r?\n/);
+    if (oldLines.every(line => !line.trim() || LINE_NUMBER_PREFIX.test(line)) && oldLines.some(line => LINE_NUMBER_PREFIX.test(line))) {
+      const unprefixed = oldLines.map(line => line.replace(LINE_NUMBER_PREFIX, "")).join("\n");
+      return edit_file({ path: relativePath, old_text: unprefixed, new_text });
+    }
+    const view = editRecoveryView(file.content, old_text);
+    const small = view.total_lines <= WRITE_FILE_REPLACE_MAX_LINES;
+    throw toolError(`old_text was not found in ${relativePath}. Its current lines ${view.start_line}-${view.end_line} of ${view.total_lines} are in recovery.content.`, "EDIT_TEXT_NOT_FOUND", {
+      recovery: {
+        path: relativePath,
+        ...view,
+        instruction: `Copy old_text exactly from recovery.content without the "N| " line-number prefixes, then retry edit_file.${small ? " If edit_file keeps failing, this file is small enough to replace with write_file and its complete content." : ` Keep using edit_file: files over ${WRITE_FILE_REPLACE_MAX_LINES} lines cannot be replaced with write_file.`}`
+      }
+    });
   }
 
-  async function write_file({ path: filePath, content } = {}) {
+  async function write_file({ path: filePath, content, removed_symbols } = {}) {
     const relativePath = workspacePath(filePath);
     if (typeof content !== "string") throw toolError("write_file requires string content.", "INVALID_EDIT");
+    let previous = null;
+    try { previous = (await currentFile(relativePath)).content; } catch (error) { if (error?.code !== "ENOENT") throw error; }
+    if (previous !== null) {
+      const previousLines = previous.split(/\r?\n/).length;
+      if (previousLines > WRITE_FILE_REPLACE_MAX_LINES) {
+        throw toolError(`${relativePath} has ${previousLines} lines; write_file may only replace files of ${WRITE_FILE_REPLACE_MAX_LINES} lines or fewer. Use edit_file on the lines that change.`, "WRITE_FILE_TOO_LARGE");
+      }
+      if (ELISION_MARKER.test(content) && !ELISION_MARKER.test(previous)) {
+        throw toolError(`write_file content for ${relativePath} leaves out existing code behind a placeholder comment. Write the complete file, or use edit_file.`, "WRITE_FILE_DROPS_CODE");
+      }
+      const acknowledged = new Set((Array.isArray(removed_symbols) ? removed_symbols : []).map(name => String(name).trim()));
+      const kept = declaredSymbols(content);
+      const dropped = [...declaredSymbols(previous)].filter(name => !kept.has(name) && !acknowledged.has(name));
+      if (dropped.length) {
+        throw toolError(`write_file would remove ${dropped.slice(0, 20).join(", ")} from ${relativePath}. Keep them, or list them in removed_symbols if the request removes them.`, "WRITE_FILE_DROPS_CODE");
+      }
+    }
     return stage(relativePath, content);
   }
 
@@ -642,6 +726,8 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
         result = { task: resolved.task, code: null, stdout: "", stderr: "Validation was interrupted.", status: "interrupted" };
       } else if (["MISSING_LOCAL_ASSET", "AI_CHANGE_SET_PLACEHOLDER_RESPONSE", "EDIT_CONFLICT", "INVALID_CHANGE_SET"].includes(error?.code)) {
         result = { task: resolved.task, code: 1, stdout: "", stderr: error.message, error_code: error.code, status: "failed" };
+      } else if (error?.code === "DEPENDENCIES_NOT_INSTALLED") {
+        result = { task: resolved.task, code: null, stdout: "", stderr: error.message, skipped: true, status: "dependencies_not_installed", error_code: error.code };
       } else if (["TASK_UNAVAILABLE", "TASK_SANDBOX_UNAVAILABLE"].includes(error?.code)) {
         result = { task: resolved.task, code: null, stdout: "", stderr: error.message, skipped: true, status: "unavailable", error_code: error.code };
       } else {
@@ -656,7 +742,7 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
       task: result.task || resolved.task,
       code,
       status,
-      skipped: result.skipped === true || status === "skipped" || status === "unavailable",
+      skipped: result.skipped === true || ["skipped", "unavailable", "dependencies_not_installed"].includes(status),
       stdout,
       stderr,
       revision: atRevision,

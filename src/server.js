@@ -14,7 +14,7 @@ import {
 } from "./lib/feltus-ai-prompt.js";
 import { createAIProvider, publicRuntimeMetadata } from "./lib/feltus-ai-providers.js";
 import { BUILT_IN_TOOLS, executeBuiltInTool, toolByKey } from "./lib/feltus-tools.js";
-import { createFeltusCodeHandlers } from "./feltus-code/server/routes.mjs";
+import { aggregateCodeBootstrap, createFeltusCodeHandlers } from "./feltus-code/server/routes.mjs";
 import { resolveChangeSetSelection } from "./feltus-code/server/change-set.mjs";
 import { productionizationChangeSetFingerprint } from "./feltus-code/server/repository-productionization.mjs";
 import {
@@ -29,7 +29,7 @@ import { createFeltusCodeAIGateway } from "./feltus-code/server/ai-gateway.mjs";
 import { runValidatedAgent } from "./feltus-code/server/agent-workflow.mjs";
 import { assertNoSymlinkTraversal, redactSecrets } from "./feltus-code/server/security.mjs";
 import { buildStudioContext } from "./feltus-code/server/studio-context.mjs";
-import { AGENT_STREAM_PING_MS, createAgentEventStream, runCodexAgentLoop } from "./feltus-code/server/studio-workflow.mjs";
+import { AGENT_STREAM_PING_MS, createAgentEventStream, normalizeApprovedStudioPlan, runCodexAgentLoop } from "./feltus-code/server/studio-workflow.mjs";
 import { createWorkspaceTools } from "./feltus-code/server/agent.mjs";
 import { assertExecutionId, createExecutionStore, withProjectMutationLock } from "./feltus-code/server/execution-store.mjs";
 import { createDockerValidationSandbox } from "./feltus-code/server/task-runner.mjs";
@@ -162,6 +162,14 @@ if (IS_PRODUCTION && /^tcp:\/\//i.test(String(process.env.DOCKER_HOST || "")) &&
   throw new Error("DOCKER_HOST over TCP requires DOCKER_TLS_VERIFY=1 with client certificates in production.");
 }
 let codeValidationSandbox = null;
+// User-approved npm installs always run in the Docker sandbox, whatever the validation policy.
+// Hosted deployments must opt in, because the install container needs registry network access.
+let codeDependencySandbox = null;
+const CODE_DEPENDENCY_INSTALL_ENABLED = !IS_PRODUCTION || process.env.FELTUS_CODE_DEPENDENCY_INSTALL_ENABLED === "1";
+function codeDependencySandboxInstance() {
+  codeDependencySandbox ||= createDockerValidationSandbox({ image: process.env.FELTUS_CODE_VALIDATION_IMAGE || "node:22-alpine" });
+  return codeDependencySandbox;
+}
 function codeValidationSandboxOptions() {
   const required = CODE_VALIDATION_SANDBOX_POLICY === "docker" || (CODE_VALIDATION_SANDBOX_POLICY === "auto" && IS_PRODUCTION);
   if (!required) return { validationSandbox: null, validationSandboxRequired: false };
@@ -2618,7 +2626,7 @@ function codePermissionForRequest(route, method) {
   if (route.startsWith("/api/code/release-readiness")) return "canRunAgent";
   if (route.startsWith("/api/code/productionization")) return "canRunAgent";
   if (route === "/api/code/preview/errors") return "canViewCode";
-  if (route === "/api/code/task" || route.startsWith("/api/code/preview/")) return "canUseTerminal";
+  if (route === "/api/code/task" || route.startsWith("/api/code/preview/") || route === "/api/code/dependencies/install") return "canUseTerminal";
   if (route === "/api/code/threads") return "canRunAgent";
   if (route.startsWith("/api/code/ai/") && !route.endsWith("/apply")) return "canRunAgent";
   if (route === "/api/code/change-set/apply" || route === "/api/code/change-set/undo" || route === "/api/code/change-set/reject" || route === "/api/code/ai/apply") return "canApplyAIChanges";
@@ -3141,7 +3149,32 @@ function currentProductionizationPlan(actions) {
   return actions.find(action => ["productionization.plan", "productionization.propose"].includes(action.action_type) && action.details?.plan_id) || null;
 }
 
-async function handleFeltusCodeRequest(req, res, url) {
+// Captures one internally dispatched /api/code route (workspace bootstrap) instead of writing it
+// to the socket, so each bootstrap section is produced by its real route handler.
+function createCapturedCodeResponse() {
+  const chunks = [];
+  const headers = {};
+  let status = 200;
+  return {
+    headersSent: false,
+    writableEnded: false,
+    setHeader(name, value) { headers[String(name).toLowerCase()] = value; },
+    getHeader(name) { return headers[String(name).toLowerCase()]; },
+    writeHead(code, values = {}) { status = code; for (const [name, value] of Object.entries(values)) headers[name.toLowerCase()] = value; this.headersSent = true; return this; },
+    write(chunk) { chunks.push(Buffer.from(chunk)); return true; },
+    end(chunk) { if (chunk !== undefined && chunk !== null) chunks.push(Buffer.from(chunk)); this.writableEnded = true; return this; },
+    on() { return this; },
+    once() { return this; },
+    removeListener() { return this; },
+    result() {
+      let body = null;
+      try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch {}
+      return { status, body };
+    }
+  };
+}
+
+async function handleFeltusCodeRequest(req, res, url, { internal = false } = {}) {
   if (url.pathname === "/api/code/ui" && req.method === "GET") {
     const html = await fs.promises.readFile(path.join(projectRoot, "src", "feltus-code", "web", "index.html"));
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
@@ -3168,11 +3201,15 @@ async function handleFeltusCodeRequest(req, res, url) {
   }
   const isPreviewProxy = /^\/api\/code\/preview\/proxy\/[0-9a-f-]{36}(\/.*)?$/i.test(url.pathname);
 
-  const limit = isPreviewProxy
+  // Bootstrap sections are dispatched internally and already counted once as the bootstrap
+  // request itself; each section still runs its own authorization below.
+  const limit = internal
+    ? { allowed: true }
+    : isPreviewProxy
 
     ? consumeOperationRateLimit(req, "feltus-code-preview-proxy", 1200, 60 * 60 * 1000)
 
-    : consumeOperationRateLimit(req, "feltus-code", 120, 60 * 60 * 1000);
+    : consumeOperationRateLimit(req, "feltus-code", 2000, 60 * 60 * 1000);
   if (!limit.allowed) { sendRateLimitResponse(res, limit); return true; }
 
   let codePlanStreamStarted = false;
@@ -3192,6 +3229,20 @@ async function handleFeltusCodeRequest(req, res, url) {
     const app = await authorizedCodeProject(appId, permission);
     if (!app) {
       send(res, 404, { code: "PROJECT_ACCESS_DENIED", error: "FELTUS project not found or access denied." });
+      return true;
+    }
+
+    // One request for the workspace startup burst. Only GET routes are dispatched, read-only,
+    // with the caller's own request (identity and permissions) and never recursively.
+    if (route === "/api/code/bootstrap" && method === "GET" && !internal) {
+      const bootstrap = await aggregateCodeBootstrap(async sectionPath => {
+        const sectionUrl = new URL(sectionPath, url);
+        sectionUrl.searchParams.set("app_id", app.id);
+        const captured = createCapturedCodeResponse();
+        await handleFeltusCodeRequest(req, captured, sectionUrl, { internal: true });
+        return captured.result();
+      });
+      send(res, 200, bootstrap);
       return true;
     }
 
@@ -3849,6 +3900,24 @@ async function handleFeltusCodeRequest(req, res, url) {
       send(res, 200, result); return true;
     }
 
+    if (route === "/api/code/dependencies" && method === "GET") {
+      send(res, 200, await code.dependencyStatus()); return true;
+    }
+    if (route === "/api/code/dependencies/install" && method === "POST") {
+      if (!CODE_DEPENDENCY_INSTALL_ENABLED) {
+        send(res, 403, { code: "DEPENDENCY_INSTALL_DISABLED", error: "Dependency installation is not enabled for this deployment." }); return true;
+      }
+      const installer = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencySandbox: codeDependencySandboxInstance() });
+      const result = await installer.installDependencies({ confirm: body.confirm === true });
+      await recordCodeAction(app, session, {
+        actionType: "dependencies.install",
+        summary: `${result.result.command} exited ${result.result.code}`,
+        resultStatus: result.result.code === 0 ? "complete" : "failed",
+        details: { command: result.result.command, code: result.result.code, sandbox: result.result.sandbox, dependencies: result.result.dependencies }
+      });
+      send(res, 200, result); return true;
+    }
+
     const preview = codePreviewManager(app.id);
     if (route === "/api/code/preview/status" && method === "GET") {
       send(res, 200, { ok: true, preview: preview.status() }); return true;
@@ -3858,12 +3927,12 @@ async function handleFeltusCodeRequest(req, res, url) {
     }
     if (route === "/api/code/preview/start" && method === "POST") {
       const result = await preview.start();
-      await recordCodeAction(app, session, { actionType: "preview.start", summary: `Started project preview with npm run ${result.script}` });
+      await recordCodeAction(app, session, { actionType: "preview.start", summary: result.status === "dependencies_not_installed" ? "Preview waiting for dependencies to be installed" : `Started project preview with npm run ${result.script}` });
       send(res, 200, { ok: true, preview: result, frame_url: `/api/code/preview/frame?app_id=${encodeURIComponent(app.id)}` }); return true;
     }
     if (route === "/api/code/preview/reload" && method === "POST") {
       const result = await preview.restart();
-      await recordCodeAction(app, session, { actionType: "preview.reload", summary: `Restarted project preview with npm run ${result.script}` });
+      await recordCodeAction(app, session, { actionType: "preview.reload", summary: result.status === "dependencies_not_installed" ? "Preview waiting for dependencies to be installed" : `Restarted project preview with npm run ${result.script}` });
       send(res, 200, { ok: true, preview: result, frame_url: `/api/code/preview/frame?app_id=${encodeURIComponent(app.id)}` }); return true;
     }
     if (route === "/api/code/preview/stop" && method === "POST") {
@@ -3940,6 +4009,7 @@ async function handleFeltusCodeRequest(req, res, url) {
           thread_id: record.thread_id || null,
           prompt: record.prompt,
           approval_mode: record.approval_mode,
+          ...(record.approved_plan ? { approved_plan: record.approved_plan } : {}),
           created_at: record.created_at,
           updated_at: record.updated_at,
           resumable: ["interrupted", "blocked"].includes(status) && record.result?.blocker_code !== "WORKSPACE_CONFLICT",
@@ -4330,6 +4400,9 @@ async function handleFeltusCodeRequest(req, res, url) {
       }
       const prompt = resumeRecord ? String(resumeRecord.prompt || "").trim() : String(body.prompt || "").trim();
       if (!prompt || prompt.length > 8000) { send(res, 400, { code: "INVALID_CODE_PROMPT", error: "Prompt must contain 1 to 8000 characters." }); return true; }
+      const approvedPlan = resumeRecord
+        ? resumeRecord.approved_plan || null
+        : route.endsWith("/studio-agent") && body.approved_plan != null ? normalizeApprovedStudioPlan(body.approved_plan) : null;
       const selectedPaths = body.paths === undefined ? [] : body.paths;
       const openPaths = body.open_paths === undefined ? [] : body.open_paths;
       if (![selectedPaths, openPaths].every(list => Array.isArray(list) && list.length <= 12 && list.every(filePath => typeof filePath === "string" && filePath.trim()))) {
@@ -4374,7 +4447,7 @@ async function handleFeltusCodeRequest(req, res, url) {
       let codeThread = null;
       let threadHistory = [];
       if (studioAgentRoute) {
-        approvalMode = normalizeApprovalMode(resumeRecord ? resumeRecord.approval_mode : body.approval_mode);
+        approvalMode = approvedPlan ? "suggest" : normalizeApprovalMode(resumeRecord ? resumeRecord.approval_mode : body.approval_mode);
         codeThread = await resolveCodeThread(app, session, resumeRecord ? resumeRecord.thread_id : body.thread_id, { prompt });
         threadHistory = await loadCodeThreadHistory(app, codeThread.id);
         if (String(req.headers.accept || "").toLowerCase().includes("text/event-stream")) {
@@ -4414,7 +4487,7 @@ async function handleFeltusCodeRequest(req, res, url) {
         const executionId = resumeRecord ? resumeRecord.execution_id : crypto.randomUUID();
         const executionRecord = resumeRecord
           ? await executionStore.acquire(executionId, { actorId, appId: app.id })
-          : await executionStore.create({ executionId, appId: app.id, ownerId: app.owner_id, actorId, threadId: codeThread.id, prompt, approvalMode, model: requestedModel });
+          : await executionStore.create({ executionId, appId: app.id, ownerId: app.owner_id, actorId, threadId: codeThread.id, prompt, approvalMode, approvedPlan, model: requestedModel });
         await executionStore.prune().catch(() => 0);
         // Cancel aborts with reason "cancelled"; a dropped connection aborts without it and
         // the execution is checkpointed as interrupted for Resume.
@@ -4444,6 +4517,7 @@ async function handleFeltusCodeRequest(req, res, url) {
         try {
           loopResult = await runCodexAgentLoop({
             prompt,
+            approvedPlan,
             context,
             aiGateway,
             tools,
@@ -9378,7 +9452,7 @@ async function handleHttpRequest(req, res) {
         }
 
 
-﻿
+
 
         if (
           url.pathname ===
@@ -11510,7 +11584,7 @@ res.write(
         }
 
 
-﻿﻿        if (
+        if (
           url.pathname ===
           "/api/model-columns"
         ) {

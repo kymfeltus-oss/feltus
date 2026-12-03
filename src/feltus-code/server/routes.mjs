@@ -23,6 +23,53 @@ import {
   simulateChangeSetFiles
 } from "./repository-productionization.mjs";
 
+// Sections of the one-request workspace bootstrap. Each maps to the existing GET route that
+// produces it, so the bootstrap returns exactly what that route returns (same handler, same
+// permission check); the individual routes stay available for manual refreshes.
+export const CODE_BOOTSTRAP_SECTIONS = Object.freeze({
+  workspace: "/api/code/workspace",
+  capabilities: "/api/code/capabilities",
+  session: "/api/code/session",
+  tasks: "/api/code/tasks",
+  context: "/api/code/context",
+  tree: "/api/code/tree",
+  git_status: "/api/code/git/status",
+  preview: "/api/code/preview/status",
+  productionization: "/api/code/productionization",
+  release_readiness: "/api/code/release-readiness"
+});
+// Before the workspace exists only these sections are meaningful (the setup screen).
+export const CODE_BOOTSTRAP_SETUP_SECTIONS = Object.freeze(["workspace", "capabilities"]);
+
+/**
+ * Builds the bootstrap from a section loader: load(routePath, name) resolves to
+ * { status, body } exactly as the route would answer. The workspace section runs first and
+ * decides which other sections apply; those run in parallel. One failing section never fails
+ * the bootstrap: it is reported as { ok: false, status, error } so the client can fall back
+ * to that section's own route.
+ */
+export async function aggregateCodeBootstrap(load, { sections = CODE_BOOTSTRAP_SECTIONS } = {}) {
+  if (typeof load !== "function") throw new TypeError("Bootstrap requires a section loader.");
+  const loadSection = async name => {
+    try {
+      const { status, body } = await load(sections[name], name);
+      if (status >= 200 && status < 300) return [name, { ok: true, status, data: body }];
+      return [name, {
+        ok: false,
+        status,
+        error: { code: typeof body?.code === "string" ? body.code : null, message: typeof body?.error === "string" ? body.error.slice(0, 500) : `Request failed (${status}).` }
+      }];
+    } catch (error) {
+      return [name, { ok: false, status: 500, error: { code: typeof error?.code === "string" ? error.code : "BOOTSTRAP_SECTION_FAILED", message: "This part of the workspace could not be loaded." } }];
+    }
+  };
+  const [, workspace] = await loadSection("workspace");
+  const initialized = workspace.ok && workspace.data?.initialized === true;
+  const names = Object.keys(sections).filter(name => name !== "workspace" && (initialized || CODE_BOOTSTRAP_SETUP_SECTIONS.includes(name)));
+  const loaded = await Promise.all(names.map(loadSection));
+  return { ok: true, initialized, sections: Object.fromEntries([["workspace", workspace], ...loaded]) };
+}
+
 /**
  * Framework-neutral FELTUS CODE handlers.
  *
@@ -31,7 +78,7 @@ import {
  * - resolve repoRoot server-side from an authorized project
  * - never accept an absolute repo path from the browser
  */
-export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, validationTempRoot, validationSandbox = null, validationSandboxRequired = false }) {
+export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, validationTempRoot, validationSandbox = null, validationSandboxRequired = false, dependencySandbox = null }) {
   const files = createFileTools({ repoRoot });
   const git = createGitTools({ repoRoot });
   const tasks = createTaskRunner({
@@ -39,7 +86,8 @@ export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, v
     ...(approvedTasks ? { tasks: approvedTasks } : {}),
     validationTempRoot,
     sandbox: validationSandbox,
-    sandboxRequired: validationSandboxRequired
+    sandboxRequired: validationSandboxRequired,
+    installSandbox: dependencySandbox
   });
   let agent = null;
   const getAgent = () => {
@@ -301,7 +349,15 @@ export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, v
     gitStage: async ({ paths }) => ({ ok: true, ...(await git.stage(paths)) }),
     gitUnstage: async ({ paths }) => ({ ok: true, ...(await git.unstage(paths)) }),
     checkpoint: async ({ message, confirm }) => ({ ok: true, ...(await git.checkpoint({ message, confirm })) }),
-    listTasks: async () => ({ ok: true, tasks: tasks.list(), unavailable: tasks.unavailable(), default_task: tasks.defaultTask() }),
+    listTasks: async () => ({ ok: true, tasks: tasks.list(), unavailable: tasks.unavailable(), default_task: tasks.defaultTask(), dependencies: tasks.dependencies() }),
+    dependencyStatus: async () => ({ ok: true, dependencies: tasks.dependencies() }),
+    // Installation runs only on an explicit confirmation from the user, never from the agent.
+    installDependencies: async ({ confirm } = {}, { signal } = {}) => {
+      if (confirm !== true) {
+        throw Object.assign(new Error("Confirm dependency installation before FELTUS downloads packages."), { code: "DEPENDENCY_INSTALL_CONFIRMATION_REQUIRED", status: 400 });
+      }
+      return { ok: true, result: await tasks.installDependencies({ signal }) };
+    },
     runTask: async ({ task }, { signal } = {}) => ({ ok: true, result: await tasks.run(task, { signal }) }),
     validateTask: async ({ task, files }, { signal } = {}) => ({ ok: true, result: await tasks.runAgainstProposed(task, files, { signal }) }),
     validateChangeSet: async ({ task, changeSet }, { signal } = {}) => {
@@ -310,6 +366,12 @@ export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, v
       try {
         return { ok: true, result: await tasks.runAgainstChangeSet(task, changeSet, { signal }) };
       } catch (error) {
+        if (error?.code === "DEPENDENCIES_NOT_INSTALLED") {
+          return {
+            ok: true,
+            result: { task, code: null, stdout: "", stderr: "", skipped: true, status: "dependencies_not_installed", error_code: error.code, reason: error.message, dependencies: error.dependencies }
+          };
+        }
         if (error?.code !== "TASK_UNAVAILABLE") throw error;
         return {
           ok: true,

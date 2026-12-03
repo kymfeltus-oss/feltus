@@ -5,6 +5,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { assertNoSymlinkTraversal, isSensitivePath, normalizeRelativePath, redactSecrets } from "./security.mjs";
+import { SANDBOX_NPM_GLOBALCONFIG, SANDBOX_NPM_USERCONFIG, dependenciesNotInstalledError, inspectDependencies } from "./task-runner.mjs";
+import { STATIC_PREVIEW_ROOTS, frameworkPreviewArgSets, matchFrameworkPreviewScript, normalizeScriptValue } from "./preview-scripts.mjs";
 
 const DEFAULT_IMAGE = "node:22-alpine";
 const IMAGE_PATTERN = /^node:22(?:\.[0-9]+)?-alpine[\w.-]*(?:@sha256:[a-f0-9]{64})?$/i;
@@ -247,7 +249,7 @@ function assertAllowedCommand(request) {
   const scriptName = request.scriptName || request.script;
   const expectedPort = String(port);
   if (command === "feltus-static" && scriptName === "static") {
-    const staticRoot = request.staticRoot === "src" ? "src" : request.staticRoot === "." ? "." : null;
+    const staticRoot = STATIC_PREVIEW_ROOTS.find(root => root === request.staticRoot) || null;
     if (!staticRoot) {
       throw runnerError("Static Preview root is invalid.", "PREVIEW_COMMAND_UNSAFE", 409);
     }
@@ -258,14 +260,11 @@ function assertAllowedCommand(request) {
     };
   }
 
-  const npmScripts = new Map([
-    ["dev", ["--host", "0.0.0.0", "--port", expectedPort, "--strictPort"]],
-    ["preview", ["--host", "0.0.0.0", "--port", expectedPort, "--strictPort"]],
-    ["start", ["--hostname", "0.0.0.0", "--port", expectedPort]],
-  ]);
-  if (command === "npm" && npmScripts.has(scriptName)) {
-    const expected = ["run", scriptName, "--ignore-scripts", "--", ...npmScripts.get(scriptName)];
-    if (JSON.stringify(args) === JSON.stringify(expected)) return { command, args: expected };
+  if (command === "npm") {
+    for (const previewArgs of frameworkPreviewArgSets(scriptName, expectedPort)) {
+      const expected = ["run", scriptName, "--ignore-scripts", "--", ...previewArgs];
+      if (JSON.stringify(args) === JSON.stringify(expected)) return { command, args: expected };
+    }
   }
   if (command === "node" && scriptName === "dev" && args.length === 1) {
     let entry;
@@ -310,20 +309,19 @@ async function assertSnapshotScript(snapshot, request, runSpec) {
     throw runnerError("Preview needs a valid package.json in this project.", "PREVIEW_PACKAGE_UNAVAILABLE", 409);
   }
   const scriptName = request.scriptName || request.script;
-  const scriptValue = String(manifest?.scripts?.[scriptName] || "").trim().replace(/\s+/g, " ");
+  const scriptValue = normalizeScriptValue(manifest?.scripts?.[scriptName]);
   const port = String(request.port);
-  const expectedNpmArgs = value => ["run", scriptName, "--ignore-scripts", "--", ...value];
   let valid = false;
   if (runSpec.command === "node") {
     valid = scriptValue === `node ${runSpec.args[0]}`;
-  } else if (scriptName === "dev" && scriptValue === "vite") {
-    valid = JSON.stringify(runSpec.args) === JSON.stringify(expectedNpmArgs(["--host", "0.0.0.0", "--port", port, "--strictPort"]));
-  } else if (scriptName === "preview" && scriptValue === "vite preview") {
-    valid = JSON.stringify(runSpec.args) === JSON.stringify(expectedNpmArgs(["--host", "0.0.0.0", "--port", port, "--strictPort"]));
-  } else if (scriptName === "dev" && scriptValue === "next dev") {
-    valid = JSON.stringify(runSpec.args) === JSON.stringify(expectedNpmArgs(["--hostname", "0.0.0.0", "--port", port]));
-  } else if (scriptName === "start" && scriptValue === "next start") {
-    valid = JSON.stringify(runSpec.args) === JSON.stringify(expectedNpmArgs(["--hostname", "0.0.0.0", "--port", port]));
+  } else {
+    // Re-check the script in the snapshot that will actually run: it must still be the framework
+    // command (plus only safe CLI flags) that produced exactly these launcher arguments.
+    const framework = matchFrameworkPreviewScript(scriptName, scriptValue);
+    if (framework) {
+      const expected = ["run", scriptName, "--ignore-scripts", "--", ...framework.previewArgs(port)];
+      valid = JSON.stringify(runSpec.args) === JSON.stringify(expected);
+    }
   }
   if (!valid) throw runnerError("This project's preview command is not on the safe list.", "PREVIEW_COMMAND_UNSUPPORTED", 409);
   if (runSpec.command === "node") {
@@ -389,6 +387,8 @@ async function createWorkspaceSnapshot({ repoRoot, workspaceRoot, scratchRoot, t
     for (const entry of entries) {
       const relative = relativeDir ? `${relativeDir}/${entry.name}` : entry.name;
       if (isSensitivePath(relative)) continue;
+      // Installed packages are mounted read-only instead of copied (see previewDependencyMount).
+      if (relative === "node_modules") continue;
       const source = path.join(sourceDir, entry.name);
       const target = path.join(targetDir, entry.name);
       const stat = await fs.lstat(source);
@@ -427,6 +427,31 @@ async function createWorkspaceSnapshot({ repoRoot, workspaceRoot, scratchRoot, t
     await fs.rm(snapshot, { recursive: true, force: true });
     throw error;
   }
+}
+
+// The project's own node_modules, bind-mounted read-only at /workspace/node_modules so large
+// installs never count against the snapshot limits and Preview can never modify them. Only a
+// real directory inside the project qualifies; a link is ignored. Vite writes its dependency
+// cache under node_modules/.vite, so that one path gets a container-private tmpfs.
+async function previewDependencyMount({ repoRoot, snapshot, runSpec }) {
+  if (runSpec.staticRoot) return [];
+  const source = path.join(repoRoot, "node_modules");
+  const stat = await fs.lstat(source).catch(() => null);
+  if (!stat?.isDirectory() || stat.isSymbolicLink()) return [];
+  const realSource = await fs.realpath(source).catch(() => null);
+  if (!realSource || comparable(realSource) !== comparable(source)) return [];
+  await fs.mkdir(path.join(snapshot, "node_modules"), { mode: 0o700 });
+  const args = ["--mount", `type=bind,source=${realSource},target=/workspace/node_modules,readonly`];
+  if (runSpec.command === "npm") {
+    const viteCache = path.join(realSource, ".vite");
+    const cacheStat = await fs.lstat(viteCache).catch(() => null);
+    if (cacheStat?.isSymbolicLink()) return args;
+    if (!cacheStat) await fs.mkdir(viteCache).catch(() => {});
+    if ((await fs.lstat(viteCache).catch(() => null))?.isDirectory()) {
+      args.push("--mount", "type=tmpfs,destination=/workspace/node_modules/.vite,tmpfs-size=268435456");
+    }
+  }
+  return args;
 }
 
 async function removeWorkspaceSnapshot(snapshot, scratchRoot) {
@@ -575,6 +600,12 @@ export function createDockerPreviewLauncher({
     if (!Number.isInteger(request.port) || request.port < 1024 || request.port > 65535) {
       throw runnerError("Preview port is invalid.", "PREVIEW_PORT_INVALID", 409);
     }
+    // Runtime previews resolve packages from node_modules; without them the container would
+    // only crash. Refuse before any Docker resource is created.
+    if (!runSpec.staticRoot) {
+      const dependencies = inspectDependencies(repoRoot);
+      if (dependencies.missing) throw dependenciesNotInstalledError("preview", dependencies);
+    }
     const entry = runSpec.command === "node" && !runSpec.staticRoot ? runSpec.args[0] : null;
     if (entry) {
       await assertNoSymlinkTraversal(repoRoot, entry);
@@ -588,8 +619,10 @@ export function createDockerPreviewLauncher({
     const networkName = `feltus-preview-net-${token}`;
     const proxyNetworkName = `feltus-preview-front-${token}`;
     const snapshot = await createWorkspaceSnapshot({ repoRoot, workspaceRoot, scratchRoot, token });
+    let dependencyMountArgs = [];
     try {
       await assertSnapshotScript(snapshot, request, runSpec);
+      dependencyMountArgs = await previewDependencyMount({ repoRoot, snapshot, runSpec });
     } catch (error) {
       await removeWorkspaceSnapshot(snapshot, scratchRoot);
       throw error;
@@ -607,8 +640,8 @@ export function createDockerPreviewLauncher({
       FELTUS_STATIC_ROOT: runSpec.staticRoot || "",
       TMPDIR: "/tmp",
       TEMP: "/tmp",
-      NPM_CONFIG_USERCONFIG: "/dev/null",
-      NPM_CONFIG_GLOBALCONFIG: "/dev/null",
+      NPM_CONFIG_USERCONFIG: SANDBOX_NPM_USERCONFIG,
+      NPM_CONFIG_GLOBALCONFIG: SANDBOX_NPM_GLOBALCONFIG,
       NPM_CONFIG_CACHE: "/tmp/npm-cache",
       NPM_CONFIG_AUDIT: "false",
       NPM_CONFIG_FUND: "false"
@@ -639,7 +672,8 @@ export function createDockerPreviewLauncher({
         "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=128m",
         "--user", "1000:1000",
         "--workdir", "/workspace",
-        "--mount", `type=bind,source=${snapshot},target=/workspace`
+        "--mount", `type=bind,source=${snapshot},target=/workspace`,
+        ...dependencyMountArgs
       ];
       for (const [key, value] of Object.entries(env)) appArgs.push("--env", `${key}=${value}`);
       appArgs.push(image, runSpec.command, ...runSpec.args);

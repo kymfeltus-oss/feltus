@@ -108,6 +108,28 @@ export async function assertNoSymlinkTraversal(root, requested = ".") {
   return target;
 }
 
+// A value after a secret-like name that is source code, not a literal: JSX expressions
+// (auth={session}), comparisons/arrows (token === x, token => ...), calls (auth: useAuth()),
+// member references (token: session.access_token), env references, TypeScript types
+// (password: string) and empty strings. Non-empty string literals and bare env-style
+// values (API_KEY=abc123) are never treated as references and stay redacted.
+const CODE_REFERENCE_KEYWORDS = new Set([
+  "string", "number", "boolean", "any", "unknown", "never", "void", "object",
+  "null", "undefined", "true", "false", "this", "new", "await", "typeof"
+]);
+const IDENTIFIER_CHAIN = String.raw`[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)`;
+const CODE_CALL = new RegExp(`^${IDENTIFIER_CHAIN}*[(<]`);
+const CODE_MEMBER = new RegExp(`^${IDENTIFIER_CHAIN}+$`);
+
+function isCodeReferenceValue(value) {
+  if (value === '""' || value === "''" || value === "``") return true;
+  if (/^["'`]/.test(value)) return false;
+  if (/^[{([=>!&|?]/.test(value)) return true;
+  if (/^(?:process\.env|import\.meta\.env)\./.test(value)) return true;
+  if (CODE_REFERENCE_KEYWORDS.has(value)) return true;
+  return CODE_CALL.test(value) || CODE_MEMBER.test(value);
+}
+
 export function redactSecrets(text = "") {
   return String(text)
     .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----/gi, "[REDACTED PRIVATE KEY]")
@@ -116,7 +138,8 @@ export function redactSecrets(text = "") {
     .replace(/(authorization:\s*bearer\s+)[^\s]+/gi, "$1[REDACTED]")
     // Prefix segments are bounded ({1,64}, at most 8): the former unbounded `[a-z0-9]+` inside a
     // repeated group backtracked quadratically on long alphanumeric runs (minified files).
-    .replace(/((["'`]?(?:[a-z0-9]{1,64}[._-]){0,8}?(?:api[_-]?key|key|secret|password|token|private[_-]?key|credentials?|auth|bearer)["'`]?)\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s"'`},;]+)/gi, "$1[REDACTED]")
+    .replace(/((["'`]?(?:[a-z0-9]{1,64}[._-]){0,8}?(?:api[_-]?key|key|secret|password|token|private[_-]?key|credentials?|auth|bearer)["'`]?)\s*[=:]\s*)("[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s"'`},;]+)/gi,
+      (match, prefix, _name, value) => isCodeReferenceValue(value) ? match : `${prefix}[REDACTED]`)
     .replace(/(postgres(?:ql)?:\/\/[^:\s/]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2");
 }
 
