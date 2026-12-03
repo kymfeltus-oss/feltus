@@ -30,6 +30,10 @@ const state = {
   selectedChangeIds: new Set(),
   contextReferences: [],
   approvalMode: "auto_edit",
+  activeExecutionId: null,
+  pendingResumeExecutionId: null,
+  executionStatus: null,
+  executionPollTimer: null,
   codeThreadId: null,
   codeThreads: [],
   executionSteps: new Map(),
@@ -390,6 +394,7 @@ async function saveFile() {
   renderEditor();
   await refreshGitStatus();
   setStatus(`Saved ${state.activePath}`);
+  for (const issue of await syncLocalFolderAfterChange()) setStatus(issue, true);
 }
 
 async function openFile(filePath) {
@@ -571,11 +576,14 @@ async function loadModels() {
   $("ai-runtime-status").className = `state-dot large ${health.status === "healthy" ? "running" : "failed"}`;
   $("ai-runtime-status").title = health.status === "healthy" ? `${health.provider} · ${health.model_count} models · ${health.latency_ms} ms` : "AI runtime unavailable";
   $("model").replaceChildren();
-  for (const model of modelsResult.value.models || []) {
+  const models = modelsResult.value.models || [];
+  // FELTUS CODE prefers an installed coding model (router capability CODE), then the default.
+  const preferred = models.find(model => (model.capabilities || []).includes("CODE")) || models.find(model => model.default) || null;
+  for (const model of models) {
     const option = document.createElement("option");
     option.value = model.id;
-    option.textContent = `${model.name} · ${model.provider || "FELTUS"}`;
-    if (model.default) option.selected = true;
+    option.textContent = `${model.name} · ${model.provider || "FELTUS"}${(model.capabilities || []).includes("CODE") ? " · coding" : ""}`;
+    if (model === preferred) option.selected = true;
     $("model").append(option);
   }
 }
@@ -975,15 +983,53 @@ function renderPendingCommands(tasks = []) {
   }
 }
 
+const EXECUTION_STATUS_LABELS = Object.freeze({
+  running: "Running",
+  completed: "Complete",
+  awaiting_approval: "Awaiting approval",
+  blocked: "Blocked",
+  interrupted: "Interrupted",
+  cancelled: "Cancelled",
+  failed: "Failed"
+});
+
+// Never shows "Complete" for blocked, cancelled, interrupted, failed, or pending work.
+function executionStatusLabel(status, counts = null) {
+  const label = EXECUTION_STATUS_LABELS[status] || "Needs attention";
+  if (!counts) return label;
+  const parts = [];
+  if (counts.applied) parts.push(`${counts.applied} applied`);
+  if (counts.pending_approval) parts.push(`${counts.pending_approval} pending`);
+  if (!counts.applied && !counts.pending_approval && counts.staged) parts.push(`${counts.staged} staged`);
+  return parts.length ? `${label} · ${parts.join(" · ")}` : label;
+}
+
+function setExecutionLabel(text) {
+  const label = $("agent-execution-state");
+  if (label) label.textContent = text;
+}
+
 function handleStudioAgentEvent(eventName, data = {}) {
   const type = data?.event || data?.type || eventName || "message";
+  const executionId = data?.execution_id || null;
+  if (type === "thread.started") {
+    state.activeExecutionId = executionId || state.activeExecutionId;
+    state.executionStatus = "running";
+  } else if (executionId && state.activeExecutionId && executionId !== state.activeExecutionId) {
+    // Stale event from a previous execution: ignore it.
+    return;
+  }
   if (data?.thread_id) {
     state.codeThreadId = data.thread_id;
     renderCodeThreads();
   }
   if (type === "thread.started") {
-    const label = $("agent-execution-state");
-    if (label) label.textContent = "Running";
+    setExecutionLabel(data.resumed ? "Resuming" : "Running");
+    return;
+  }
+  if (type === "execution.checkpoint") {
+    const staged = Array.isArray(data.staged_paths) ? data.staged_paths.length : 0;
+    setExecutionLabel(`Running · checkpoint saved${staged ? ` · ${staged} staged` : ""}`);
     return;
   }
   if (["agent.thinking", "tool.call", "tool.result"].includes(type)) {
@@ -998,8 +1044,9 @@ function handleStudioAgentEvent(eventName, data = {}) {
     return;
   }
   if (type === "turn.completed") {
-    const label = $("agent-execution-state");
-    if (label) label.textContent = "Complete";
+    const status = data.status || data.result?.status || "completed";
+    state.executionStatus = status;
+    setExecutionLabel(executionStatusLabel(status, data.result?.counts || null));
     return;
   }
   if (type === "turn.error") {
@@ -1021,8 +1068,8 @@ function parseSseBlock(block) {
   try { return { event, data: JSON.parse(raw) }; } catch { return { event, data: { message: raw } }; }
 }
 
-async function requestStudioAgentResponse(body, controller) {
-  const response = await fetch(projectQuery("/api/code/ai/studio-agent"), {
+async function requestStudioAgentResponse(body, controller, endpoint = "/api/code/ai/studio-agent") {
+  const response = await fetch(projectQuery(endpoint), {
     method: "POST",
     credentials: "same-origin",
     cache: "no-store",
@@ -1115,6 +1162,11 @@ function beginAI(agent) {
 
 function finishAI(controller) {
   if (state.aiRequest === controller) state.aiRequest = null;
+  if (state.pendingResumeExecutionId && !state.aiRequest) {
+    const executionId = state.pendingResumeExecutionId;
+    state.pendingResumeExecutionId = null;
+    setTimeout(() => runStudioAgent(null, { resumeExecutionId: executionId }).catch(showError), 0);
+  }
   $("chat-progress")?.remove();
   $("cancel-ai").hidden = true;
   setAgentState(null);
@@ -1212,19 +1264,23 @@ async function requestChangeSet(prompt, mode = "build") {
   }
 }
 
-async function runStudioAgent(promptOverride = null, { retry = false } = {}) {
+async function runStudioAgent(promptOverride = null, { retry = false, resumeExecutionId = null } = {}) {
   const prompt = String(promptOverride ?? $("prompt").value).trim();
-  if (!prompt) throw new Error("Describe what you want FELTUS to build.");
+  if (!prompt && !resumeExecutionId) throw new Error("Describe what you want FELTUS to build.");
   const controller = beginAI("code-agent");
   if (!controller) return;
   $("prompt").value = "";
-  $("conversation").querySelectorAll(".agent-error-banner").forEach(node => node.remove());
-  if (!retry) appendMessage("user", "You", prompt);
+  $("conversation").querySelectorAll(".agent-error-banner, .agent-execution-banner").forEach(node => node.remove());
+  if (!retry && !resumeExecutionId) appendMessage("user", "You", prompt);
   resetExecutionTimeline();
-  setChatProgress("FELTUS CODE is reading your project and working through the request…");
+  state.activeExecutionId = resumeExecutionId;
+  setChatProgress(resumeExecutionId ? "Resuming the saved agent execution…" : "FELTUS CODE is reading your project and working through the request…");
   setStatus(`FELTUS CODE is working (${state.approvalMode.replace("_", " ")} mode)…`);
   try {
-    const result = await requestStudioAgentResponse({ ...requestBody(prompt), plan: state.plan, task: $("agent-task").value || undefined, auto_apply: true }, controller);
+    if (localBridge.handle && localBridge.permission === "granted") await withBridgeBusy(() => uploadLocalChanges({ quiet: true }));
+    const result = resumeExecutionId
+      ? await requestStudioAgentResponse({ app_id: projectId, execution_id: resumeExecutionId, model: $("model").value || undefined }, controller, "/api/code/ai/resume")
+      : await requestStudioAgentResponse({ ...requestBody(prompt), plan: state.plan, task: $("agent-task").value || undefined, auto_apply: true }, controller);
     if (result.thread_id) {
       if (state.codeThreads.some(thread => thread.id === result.thread_id)) {
         state.codeThreadId = result.thread_id;
@@ -1243,6 +1299,10 @@ async function runStudioAgent(promptOverride = null, { retry = false } = {}) {
         : validation.skipped ? "Unavailable" : validation.code === 0 ? "Passed" : "Failed";
       showTaskOutput(validation, validationLabel);
     }
+    const status = value.status || "completed";
+    state.executionStatus = status;
+    state.activeExecutionId = value.execution_id || state.activeExecutionId;
+    setExecutionLabel(executionStatusLabel(status, value.counts || null));
     const lines = [value.summary || "Agent turn complete."];
     const applied = value.applied;
     if (applied?.undo_token) {
@@ -1255,14 +1315,12 @@ async function runStudioAgent(promptOverride = null, { retry = false } = {}) {
         ? "No validation command ran in this mode."
         : validation.skipped ? "Structural checks passed; no project test task was available." : `Validation ${validation.code === 0 ? "passed" : "failed"} (${validation.task}).`;
       $("undo-description").textContent = `${applied.summary} ${validationSummary} One click undoes every file from this turn.`;
-      state.files.clear();
-      state.activePath = null;
-      renderTabs();
-      renderEditor();
       renderChangeSet(applied.review, { readOnly: true });
-      await Promise.all([loadTree(), refreshGitStatus(), loadCheckpoints(), loadPreviewStatus()]);
-      if (state.preview.status === "running") await restartPreview();
       lines.push(`Applied ${(applied.applied || []).length} file change(s). ${validationSummary} Use Undo to roll back this whole turn.`);
+      // Post-apply UI refreshes are separate from the build result: a failed refresh never
+      // hides the files that were applied.
+      const refreshIssues = await refreshAfterAgentApply(state.lastAppliedPaths);
+      if (refreshIssues.length) lines.push(`Changes were applied, but part of the workspace view could not refresh: ${refreshIssues.join(" ")}`);
     }
     const pending = value.pending_approval;
     if (pending?.change_set?.operations?.length) {
@@ -1271,7 +1329,7 @@ async function runStudioAgent(promptOverride = null, { retry = false } = {}) {
         signal: controller.signal,
         body: JSON.stringify({ app_id: projectId, change_set: pending.change_set })
       });
-      renderChangeSet(reviewed.result);
+      renderChangeSet({ ...reviewed.result, execution_id: value.execution_id || pending.change_set.execution_id || null });
       const reasons = [...new Set((pending.operations || []).map(item => item.reason).filter(Boolean))];
       lines.push(`${pending.change_set.operations.length} change(s) are waiting for your approval in Changes.${reasons.length ? ` ${reasons.join(" ")}` : ""}`);
     }
@@ -1279,10 +1337,16 @@ async function runStudioAgent(promptOverride = null, { retry = false } = {}) {
       renderPendingCommands(value.pending_commands);
       lines.push(`Paused before running: ${value.pending_commands.join(", ")}.`);
     }
-    if (value.blocker) lines.push(value.blocker);
+    if (value.blocker) lines.push(`${value.blocker_code ? `${value.blocker_code}: ` : ""}${value.blocker}`);
+    for (const warning of value.warnings || []) lines.push(`Note: ${warning}`);
     appendMessage("assistant", "FELTUS CODE", lines.join("\n"));
-    setStatus(value.blocker || (applied?.undo_token ? "Agent changes applied. One-click Undo is available." : pending ? "Agent work is ready for your review." : "Agent turn complete."), Boolean(value.blocker));
-    await refreshStudioActivity();
+    if (!["completed", "awaiting_approval"].includes(status)) renderExecutionBanner(value, prompt);
+    const statusMessage = status === "completed"
+      ? (applied?.undo_token ? "Agent changes applied. One-click Undo is available." : value.no_changes ? "Agent finished: no changes were needed." : "Agent turn complete.")
+      : status === "awaiting_approval" ? "Agent work is ready for your review."
+        : `${executionStatusLabel(status)}: ${value.blocker || "the execution did not finish."}`;
+    setStatus(statusMessage, !["completed", "awaiting_approval"].includes(status));
+    await refreshStudioActivity().catch(() => {});
   } catch (error) {
     $("chat-progress")?.remove();
     handleStudioAgentEvent("turn.error", { error: errorMessage(error), code: error?.code });
@@ -1290,6 +1354,512 @@ async function runStudioAgent(promptOverride = null, { retry = false } = {}) {
     setStatus(errorMessage(error), true);
   } finally {
     finishAI(controller);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local drive access.
+//   Native (FELTUS running on this computer, development): link a folder inside the approved
+//   roots; the agent edits it in place through the normal change-set lifecycle.
+//   Browser bridge (any FELTUS, Chrome/Edge): connect a folder with the File System Access API;
+//   local edits are uploaded before agent runs and applied changes are written back, with
+//   last-sync hashes so neither side silently overwrites the other.
+// ---------------------------------------------------------------------------------------------
+const LOCAL_SYNC_DB = "feltus-code-local-sync";
+const LOCAL_SYNC_EXCLUDED = new Set([".git", ".hg", ".svn", "node_modules", "bower_components", "vendor", "dist", "build", "out", ".next", ".nuxt", ".output", ".svelte-kit", ".angular", ".cache", ".turbo", ".vite", ".parcel-cache", ".npm", ".pnpm-store", ".yarn", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", "coverage", "playwright-report", "test-results", "tmp", "temp", "logs", ".ssh", ".aws", ".gnupg", ".supabase", ".vercel", ".netlify", ".idea", ".vscode", ".feltus-code-backups", ".feltus-storage", ".preview-sandboxes"]);
+const LOCAL_SYNC_FILE_BYTES = 512 * 1024;
+const LOCAL_SYNC_BATCH_BYTES = 1_400_000;
+const LOCAL_SYNC_MAX_FILES = 3000;
+const localFolder = { enabled: false, linked: null, browsePath: null, entries: [] };
+const localBridge = { supported: typeof window !== "undefined" && typeof window.showDirectoryPicker === "function", handle: null, name: null, manifest: {}, permission: "none", busy: false };
+
+function localSyncDb() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(LOCAL_SYNC_DB, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("projects");
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function localSyncStore(mode, operation) {
+  const db = await localSyncDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const transaction = db.transaction("projects", mode);
+      const request = operation(transaction.objectStore("projects"));
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+const loadBridgeRecord = () => localSyncStore("readonly", store => store.get(projectId));
+const saveBridgeRecord = () => localSyncStore("readwrite", store => store.put({ handle: localBridge.handle, name: localBridge.name, manifest: localBridge.manifest }, projectId));
+const deleteBridgeRecord = () => localSyncStore("readwrite", store => store.delete(projectId));
+
+function syncablePathClient(relativePath) {
+  const parts = String(relativePath || "").split("/");
+  if (parts.some(part => !part || LOCAL_SYNC_EXCLUDED.has(part.toLowerCase()) || /^\.env/i.test(part))) return false;
+  const leaf = parts.at(-1);
+  return !/\.(?:pem|key|p12|pfx|keystore|jks|kdbx)$/i.test(leaf) && !/^(?:id_(?:rsa|dsa|ecdsa|ed25519)|credentials?(?:\..*)?|secrets?(?:\..*)?)$/i.test(leaf);
+}
+
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+// Reads a local file as text; binary, invalid UTF-8, and oversized files are not synced.
+async function readLocalText(fileHandle) {
+  const file = await fileHandle.getFile();
+  if (file.size > LOCAL_SYNC_FILE_BYTES) return { skipped: "File is larger than the sync limit." };
+  const bytes = await file.arrayBuffer();
+  if (new Uint8Array(bytes.slice(0, 8000)).includes(0)) return { skipped: "Binary files are not synced." };
+  let text;
+  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return { skipped: "Only UTF-8 text files are synced." }; }
+  return { text, sha256: await sha256Hex(bytes) };
+}
+
+async function* walkLocalFolder(directory, prefix = "") {
+  for await (const [name, handle] of directory.entries()) {
+    const relativePath = prefix ? `${prefix}/${name}` : name;
+    if (handle.kind === "directory") {
+      if (!LOCAL_SYNC_EXCLUDED.has(name.toLowerCase())) yield* walkLocalFolder(handle, relativePath);
+    } else if (syncablePathClient(relativePath)) {
+      yield { path: relativePath, handle };
+    }
+  }
+}
+
+async function localFileHandle(relativePath, { create = false } = {}) {
+  const parts = relativePath.split("/");
+  let directory = localBridge.handle;
+  for (const part of parts.slice(0, -1)) directory = await directory.getDirectoryHandle(part, { create });
+  return directory.getFileHandle(parts.at(-1), { create });
+}
+
+async function currentLocalHash(relativePath) {
+  try {
+    const read = await readLocalText(await localFileHandle(relativePath));
+    return read.sha256 || null;
+  } catch (error) {
+    if (error?.name === "NotFoundError" || error?.name === "TypeMismatchError") return null;
+    throw error;
+  }
+}
+
+function setLocalFolderError(message = "") {
+  const node = $("local-folder-error");
+  node.textContent = message;
+  node.hidden = !message;
+}
+
+async function bridgePermission(request = false) {
+  if (!localBridge.handle) return "none";
+  const options = { mode: "readwrite" };
+  let permission = await localBridge.handle.queryPermission(options);
+  if (permission === "prompt" && request) permission = await localBridge.handle.requestPermission(options);
+  localBridge.permission = permission;
+  return permission;
+}
+
+function renderLocalFolderControls() {
+  const control = $("local-folder-control");
+  const linked = localFolder.linked;
+  control.hidden = !localFolder.enabled && !localBridge.supported;
+  $("setup-local-folder").hidden = control.hidden || !state.capabilities.canEditCode;
+  $("local-folder-native").hidden = !localFolder.enabled;
+  $("local-folder-bridge").hidden = !localBridge.supported || Boolean(linked);
+  $("local-folder-summary").textContent = linked
+    ? `📁 ${String(linked.path).split(/[\\/]/).filter(Boolean).at(-1) || linked.path}${linked.available === false ? " (unavailable)" : ""}`
+    : localBridge.handle ? `📁 ${localBridge.name}${localBridge.permission === "granted" ? " · synced" : " · reconnect"}` : "Local folder";
+  $("local-folder-current").textContent = linked
+    ? `${linked.available === false ? "Unavailable: " : "Editing in place: "}${linked.path}${linked.available === false && linked.message ? ` (${linked.message})` : ""}`
+    : "No folder linked. FELTUS uses its private workspace.";
+  $("local-folder-unlink").hidden = !linked;
+  $("local-folder-path").textContent = localFolder.browsePath || "Approved folders";
+  $("local-folder-up").disabled = !localFolder.browsePath;
+  $("local-folder-link").disabled = !localFolder.browsePath || !state.isAppOwner;
+  const list = $("local-folder-list");
+  list.replaceChildren();
+  for (const entry of localFolder.entries) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "local-folder-entry";
+    button.textContent = `${entry.name}${entry.git ? " · git" : ""}${entry.package_json ? " · npm" : ""}`;
+    button.onclick = () => browseLocalFolder(entry.path).catch(error => setLocalFolderError(errorMessage(error)));
+    item.append(button);
+    list.append(item);
+  }
+  $("local-bridge-status").textContent = localBridge.handle
+    ? `${localBridge.permission === "granted" ? "Connected" : "Permission needed for"} “${localBridge.name}”. ${Object.keys(localBridge.manifest).length} file(s) tracked.`
+    : "Connect a folder from this computer. FELTUS uploads it to this project and writes applied changes back to it.";
+  $("local-bridge-connect").textContent = localBridge.handle ? (localBridge.permission === "granted" ? "Change folder" : "Reconnect folder") : "Connect folder";
+  $("local-bridge-upload").hidden = localBridge.permission !== "granted";
+  $("local-bridge-write").hidden = localBridge.permission !== "granted";
+  $("local-bridge-disconnect").hidden = !localBridge.handle;
+  for (const id of ["local-bridge-connect", "local-bridge-upload", "local-bridge-write"]) $(id).disabled = localBridge.busy || !state.capabilities.canEditCode;
+}
+
+async function browseLocalFolder(folderPath = null) {
+  setLocalFolderError();
+  const result = await api(projectQuery(`/api/code/local-folder/browse${folderPath ? `?path=${encodeURIComponent(folderPath)}` : ""}`));
+  localFolder.browsePath = result.path;
+  localFolder.parent = result.parent;
+  localFolder.entries = result.entries || [];
+  renderLocalFolderControls();
+}
+
+let localFolderPromptShown = false;
+async function loadLocalFolderControls() {
+  try {
+    const status = await api(projectQuery("/api/code/local-folder"));
+    localFolder.enabled = status.enabled === true;
+    localFolder.linked = status.linked || null;
+  } catch {
+    localFolder.enabled = false;
+  }
+  if (localBridge.supported && !localBridge.handle) {
+    try {
+      const record = await loadBridgeRecord();
+      if (record?.handle) Object.assign(localBridge, { handle: record.handle, name: record.name, manifest: record.manifest || {} });
+      await bridgePermission(false);
+    } catch {}
+  }
+  renderLocalFolderControls();
+  if (localFolder.enabled && !localFolder.entries.length && !localFolder.linked) await browseLocalFolder(null).catch(() => {});
+  // Arriving from "Add a project → Folder on this computer": open the folder panel once so the
+  // user can pick the folder. The browser's folder picker itself needs a click, so it is not opened.
+  if (!localFolderPromptShown && new URLSearchParams(location.search).get("connect") === "folder" &&
+      !localFolder.linked && !localBridge.handle && !$("local-folder-control").hidden) {
+    localFolderPromptShown = true;
+    $("local-folder-control").open = true;
+    (localFolder.enabled ? $("local-folder-list") : $("local-bridge-connect"))?.scrollIntoView?.({ block: "nearest" });
+    setStatus(localFolder.enabled
+      ? "Choose the folder for this project, then select Open this folder."
+      : "Select Connect folder to pick the folder on this computer for this project.");
+  }
+}
+
+async function linkLocalFolder() {
+  const folder = localFolder.browsePath;
+  if (!folder) return;
+  if (!window.confirm(`FELTUS CODE will read and edit files directly in:\n${folder}\n\nChanges still go through review, approval modes, backups, and Undo. Continue?`)) return;
+  await api(projectQuery("/api/code/local-folder"), { method: "POST", body: JSON.stringify({ app_id: projectId, action: "link", path: folder }) });
+  $("local-folder-control").open = false;
+  setStatus(`Linked ${folder}. FELTUS CODE now edits it in place.`);
+  state.files.clear();
+  state.activePath = null;
+  await loadWorkspace();
+}
+
+async function unlinkLocalFolder() {
+  if (!window.confirm("Unlink this folder? Your files stay on disk; FELTUS will use its private workspace again.")) return;
+  await api(projectQuery("/api/code/local-folder"), { method: "POST", body: JSON.stringify({ app_id: projectId, action: "unlink" }) });
+  localFolder.linked = null;
+  setStatus("Local folder unlinked.");
+  state.files.clear();
+  state.activePath = null;
+  await loadWorkspace();
+}
+
+// Uploads local files that changed since the last sync. With `replace`, the folder becomes the
+// source for files that also exist in the workspace (first connection only).
+async function uploadLocalChanges({ replace = false, quiet = false } = {}) {
+  if (!localBridge.handle || await bridgePermission(false) !== "granted") return { written: [], conflicts: [], skipped: [] };
+  const summary = { written: [], unchanged: [], conflicts: [], skipped: [] };
+  let batch = [];
+  let batchBytes = 0;
+  let count = 0;
+  const flush = async () => {
+    if (!batch.length) return;
+    const result = await api(projectQuery("/api/code/local-sync/import"), { method: "POST", body: JSON.stringify({ app_id: projectId, files: batch, replace }) });
+    for (const key of Object.keys(summary)) summary[key].push(...(result[key] || []));
+    for (const file of [...(result.written || []), ...(result.unchanged || [])]) localBridge.manifest[file.path] = file.sha256;
+    batch = [];
+    batchBytes = 0;
+  };
+  for await (const entry of walkLocalFolder(localBridge.handle)) {
+    if (++count > LOCAL_SYNC_MAX_FILES) { summary.skipped.push({ path: "(more files)", reason: `Only the first ${LOCAL_SYNC_MAX_FILES} files are synced.` }); break; }
+    const read = await readLocalText(entry.handle);
+    if (read.skipped) { summary.skipped.push({ path: entry.path, reason: read.skipped }); continue; }
+    if (!replace && localBridge.manifest[entry.path] === read.sha256) continue;
+    const size = new TextEncoder().encode(read.text).length;
+    if (batch.length && (batchBytes + size > LOCAL_SYNC_BATCH_BYTES || batch.length >= 250)) await flush();
+    batch.push({ path: entry.path, content: read.text, base_sha256: localBridge.manifest[entry.path] || null });
+    batchBytes += size;
+  }
+  await flush();
+  await saveBridgeRecord();
+  if (!quiet || summary.written.length || summary.conflicts.length) {
+    setStatus(`Uploaded ${summary.written.length} file(s) from “${localBridge.name}”.${summary.conflicts.length ? ` ${summary.conflicts.length} conflict(s): ${summary.conflicts.slice(0, 3).map(item => item.path).join(", ")}.` : ""}${summary.skipped.length ? ` ${summary.skipped.length} skipped.` : ""}`, summary.conflicts.length > 0);
+  }
+  return summary;
+}
+
+// Writes workspace changes (agent applies, Undo, saves) back to the local folder. A local file
+// is only overwritten or deleted when it still matches the last-synced hash.
+async function writeChangesToLocalFolder({ quiet = false } = {}) {
+  if (!localBridge.handle || await bridgePermission(false) !== "granted") return { written: [], conflicts: [] };
+  const summary = { written: [], deleted: [], conflicts: [], skipped: [] };
+  let offset = 0;
+  do {
+    const result = await api(projectQuery("/api/code/local-sync/diff"), { method: "POST", body: JSON.stringify({ app_id: projectId, manifest: localBridge.manifest, offset }) });
+    for (const change of result.changed || []) {
+      const local = await currentLocalHash(change.path);
+      const expected = localBridge.manifest[change.path] || null;
+      if (local !== expected && local !== change.sha256) { summary.conflicts.push({ path: change.path, reason: "Edited on this computer since the last sync." }); continue; }
+      if (local !== change.sha256) {
+        const writable = await (await localFileHandle(change.path, { create: true })).createWritable();
+        await writable.write(change.content);
+        await writable.close();
+      }
+      localBridge.manifest[change.path] = change.sha256;
+      summary.written.push(change.path);
+    }
+    if (result.next_offset === null) {
+      for (const removed of result.deleted || []) {
+        const local = await currentLocalHash(removed.path);
+        if (local && local !== removed.base_sha256) { summary.conflicts.push({ path: removed.path, reason: "Edited on this computer since the last sync; not deleted." }); continue; }
+        if (local) {
+          const parts = removed.path.split("/");
+          let directory = localBridge.handle;
+          for (const part of parts.slice(0, -1)) directory = await directory.getDirectoryHandle(part);
+          await directory.removeEntry(parts.at(-1));
+        }
+        delete localBridge.manifest[removed.path];
+        summary.deleted.push(removed.path);
+      }
+    }
+    summary.skipped.push(...(result.skipped || []));
+    offset = result.next_offset;
+  } while (offset !== null && offset !== undefined);
+  await saveBridgeRecord();
+  if (!quiet || summary.written.length || summary.deleted.length || summary.conflicts.length) {
+    setStatus(`Wrote ${summary.written.length} file(s)${summary.deleted.length ? ` and removed ${summary.deleted.length}` : ""} to “${localBridge.name}”.${summary.conflicts.length ? ` ${summary.conflicts.length} conflict(s) left untouched: ${summary.conflicts.slice(0, 3).map(item => item.path).join(", ")}.` : ""}`, summary.conflicts.length > 0);
+  }
+  return summary;
+}
+
+async function withBridgeBusy(task) {
+  if (localBridge.busy) return null;
+  localBridge.busy = true;
+  renderLocalFolderControls();
+  try {
+    return await task();
+  } finally {
+    localBridge.busy = false;
+    renderLocalFolderControls();
+  }
+}
+
+async function connectBrowserFolder() {
+  setLocalFolderError();
+  if (localBridge.handle && localBridge.permission !== "granted") {
+    if (await bridgePermission(true) === "granted") { renderLocalFolderControls(); await withBridgeBusy(() => uploadLocalChanges()); await loadTree().catch(() => {}); }
+    return;
+  }
+  const handle = await window.showDirectoryPicker({ id: `feltus-${String(projectId).slice(0, 8)}`, mode: "readwrite" });
+  const status = await api(projectQuery("/api/code/local-sync/status"));
+  let replace = false;
+  if (!status.workspace_empty) {
+    replace = window.confirm(`This project already has files in FELTUS.\n\nOK: use “${handle.name}” as the source (matching files in FELTUS are replaced; FELTUS-only files are kept and written to the folder).\nCancel: keep the current connection.`);
+    if (!replace) return;
+  }
+  Object.assign(localBridge, { handle, name: handle.name, manifest: {}, permission: "granted" });
+  await saveBridgeRecord();
+  await withBridgeBusy(async () => {
+    await uploadLocalChanges({ replace });
+    await writeChangesToLocalFolder({ quiet: true });
+  });
+  await Promise.all([loadTree(), refreshGitStatus()]).catch(() => {});
+}
+
+async function disconnectBrowserFolder() {
+  if (!window.confirm(`Disconnect “${localBridge.name}”? Files stay on your computer and in FELTUS; they just stop syncing.`)) return;
+  await deleteBridgeRecord();
+  Object.assign(localBridge, { handle: null, name: null, manifest: {}, permission: "none" });
+  renderLocalFolderControls();
+  setStatus("Folder disconnected.");
+}
+
+// Called after agent applies, manual applies, and Undo.
+async function syncLocalFolderAfterChange() {
+  if (!localBridge.handle || localBridge.permission !== "granted") return [];
+  try {
+    const result = await withBridgeBusy(() => writeChangesToLocalFolder({ quiet: true }));
+    return result?.conflicts?.length ? [`${result.conflicts.length} file(s) were not written to “${localBridge.name}” because they changed on this computer.`] : [];
+  } catch (error) {
+    return [`Changes are in FELTUS but could not be written to “${localBridge.name}”: ${errorMessage(error)}`];
+  }
+}
+
+async function reloadOpenFiles(paths) {
+  const changed = new Set(paths || []);
+  const issues = [];
+  for (const filePath of [...state.files.keys()]) {
+    if (!changed.has(filePath)) continue;
+    const file = state.files.get(filePath);
+    try {
+      const result = await api(projectQuery(`/api/code/file?path=${encodeURIComponent(filePath)}`));
+      if (file.dirty) {
+        // Keep unsaved edits; the saved hash now differs so Save reports the conflict.
+        issues.push(`${filePath} changed on disk while it had unsaved edits; your edits were kept.`);
+        continue;
+      }
+      state.files.set(filePath, { ...file, content: result.content || "", original: result.content || "", sha256: result.sha256, redacted: result.redacted === true, editable: result.editable !== false, dirty: false });
+    } catch (error) {
+      if (/not found|ENOENT|404/i.test(errorMessage(error))) {
+        state.files.delete(filePath);
+        if (state.activePath === filePath) state.activePath = state.files.keys().next().value || null;
+      } else {
+        issues.push(`${filePath}: ${errorMessage(error)}`);
+      }
+    }
+  }
+  renderTabs();
+  renderEditor();
+  return issues;
+}
+
+async function refreshAfterAgentApply(paths) {
+  const issues = [];
+  const attempt = async (label, task) => { try { await task(); } catch (error) { issues.push(`${label} (${errorMessage(error)})`); } };
+  await attempt("editor", async () => { issues.push(...await reloadOpenFiles(paths)); });
+  await attempt("files", loadTree);
+  await attempt("Git status", refreshGitStatus);
+  await attempt("checkpoints", loadCheckpoints);
+  await attempt("preview status", loadPreviewStatus);
+  issues.push(...await syncLocalFolderAfterChange());
+  // Show a working preview after an authorized apply when the project supports one.
+  if (state.preview.status === "running") {
+    await attempt("preview restart", restartPreview);
+  } else if (state.capabilities.canUseTerminal && state.preview.available !== false && !["starting", "failed"].includes(state.preview.status)) {
+    try {
+      await startPreview();
+    } catch (error) {
+      issues.push(`Preview could not start: ${errorMessage(error)}. Your files were applied and kept.`);
+    }
+  }
+  return issues;
+}
+
+function renderExecutionBanner(execution, prompt = "") {
+  const conversation = $("conversation");
+  conversation.querySelectorAll(".agent-execution-banner").forEach(node => node.remove());
+  const banner = document.createElement("article");
+  banner.className = "agent-error-banner agent-execution-banner";
+  banner.setAttribute("role", "alert");
+  banner.dataset.executionId = execution.execution_id || "";
+  const title = document.createElement("strong");
+  title.textContent = `${executionStatusLabel(execution.status)}${execution.blocker_code ? ` · ${execution.blocker_code}` : ""}`;
+  const message = document.createElement("p");
+  const staged = execution.counts?.staged ?? execution.staged_paths?.length ?? 0;
+  message.textContent = `${execution.blocker || execution.error?.message || "The execution did not finish."}${staged ? ` ${staged} staged file change(s) were saved.` : ""}`;
+  banner.append(title, message);
+  if (execution.resumable && execution.execution_id) {
+    const resume = document.createElement("button");
+    resume.type = "button";
+    resume.className = "agent-execution-resume";
+    resume.textContent = "Resume";
+    // The banner is drawn while the failed request is still finishing, so in-flight state is
+    // checked on click (runStudioAgent refuses duplicates) rather than frozen at render time.
+    resume.disabled = !state.capabilities.canRunAgent;
+    resume.onclick = () => {
+      if (state.aiRequest) {
+        // The failed request is still finishing: queue the resume for finishAI instead of
+        // dropping the click.
+        state.pendingResumeExecutionId = execution.execution_id;
+        resume.disabled = true;
+        resume.textContent = "Resuming…";
+        return;
+      }
+      banner.remove();
+      runStudioAgent(null, { resumeExecutionId: execution.execution_id }).catch(showError);
+    };
+    banner.append(resume);
+  }
+  if (prompt && execution.status !== "running") {
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "agent-error-retry";
+    retry.textContent = "Retry";
+    retry.onclick = () => { banner.remove(); runStudioAgent(prompt, { retry: true }).catch(showError); };
+    banner.append(retry);
+  }
+  conversation.append(banner);
+  banner.scrollIntoView({ block: "nearest" });
+  return banner;
+}
+
+async function cancelActiveExecution() {
+  const executionId = state.activeExecutionId;
+  const request = state.aiRequest;
+  if (!executionId) { request?.abort(); return; }
+  try {
+    await api(projectQuery("/api/code/ai/cancel"), { method: "POST", body: JSON.stringify({ app_id: projectId, execution_id: executionId }) });
+    setExecutionLabel("Cancelling");
+    setStatus("Cancelling the agent; staged work is being saved…");
+    // The stream ends with the cancelled status; abort only if the server does not respond.
+    setTimeout(() => { if (state.aiRequest === request) request?.abort(); }, 20000);
+  } catch {
+    request?.abort();
+  }
+}
+
+// After a refresh or reconnect, show the authoritative state of the latest execution.
+async function reconcileExecutions() {
+  if (state.aiRequest) return;
+  let latest;
+  try {
+    const query = state.codeThreadId ? `?thread_id=${encodeURIComponent(state.codeThreadId)}` : "";
+    latest = (await api(projectQuery(`/api/code/ai/executions${query}`))).executions?.[0];
+  } catch {
+    return;
+  }
+  if (!latest) return;
+  state.activeExecutionId = latest.execution_id;
+  state.executionStatus = latest.status;
+  if (latest.status === "running") {
+    setStatus("An agent execution is still running on the server. This view will update when it stops.");
+    clearTimeout(state.executionPollTimer);
+    state.executionPollTimer = setTimeout(() => reconcileExecutions().catch(() => {}), 4000);
+    return;
+  }
+  const undoToken = latest.applied?.undo_token;
+  if (undoToken && !state.undo) {
+    try {
+      const inspected = await api(projectQuery(`/api/code/change-set/undo?undo_token=${encodeURIComponent(undoToken)}`));
+      if (inspected.available) {
+        state.undo = { token: undoToken, summary: inspected.summary || latest.result?.summary || "the last agent change", autoApplied: false };
+        $("undo-section").hidden = false;
+        $("undo-description").textContent = `${inspected.summary || "Last agent change"} can still be undone.`;
+      }
+    } catch {
+      // Undo availability is optional state; the server re-verifies on Undo.
+    }
+  }
+  if (["interrupted", "blocked"].includes(latest.status)) {
+    renderExecutionBanner({ ...latest, ...(latest.result || {}), status: latest.status, resumable: latest.resumable, execution_id: latest.execution_id, staged_paths: latest.staged_paths }, latest.prompt);
+    setStatus(`${executionStatusLabel(latest.status)}: ${latest.result?.blocker || latest.error?.message || "saved work can be resumed."}`, true);
+    return;
+  }
+  const pending = latest.result?.pending_approval?.change_set;
+  if (latest.status === "awaiting_approval" && pending?.operations?.length) {
+    const appliedIds = new Set(latest.applied?.ids || []);
+    const remaining = { ...pending, operations: pending.operations.filter(operation => !appliedIds.has(operation.id)) };
+    if (!remaining.operations.length) return;
+    try {
+      const reviewed = await api(projectQuery("/api/code/change-set/review"), { method: "POST", body: JSON.stringify({ app_id: projectId, change_set: remaining }) });
+      renderChangeSet({ ...reviewed.result, execution_id: latest.execution_id });
+      setStatus(`${remaining.operations.length} change(s) from the last agent execution are waiting for your approval.`);
+    } catch (error) {
+      setStatus(`Pending agent changes could not be reloaded: ${errorMessage(error)}`, true);
+    }
   }
 }
 
@@ -1380,9 +1950,10 @@ async function applyChanges(selectedOnly) {
   if (firstAppliedPath) await openFile(firstAppliedPath).catch(() => {});
   if (state.preview.status === "running") await restartPreview();
   renderApplicationResult();
-  setStatus(`${result.result.applied.length} reviewed change(s) applied. Undo remains available until those files change again.`);
+  setStatus(`${result.result.applied.length} reviewed change(s) applied. Undo remains available until those files change again.${result.warnings?.length ? ` Note: ${result.warnings.join(" ")}` : ""}`);
   switchPane("chat");
   appendMessage("assistant", "FELTUS", `${result.result.summary} was applied by you.`);
+  for (const issue of await syncLocalFolderAfterChange()) setStatus(issue, true);
   if (productionizationRunId) {
     const checkpointed = await createCheckpoint({ messageOverride: `Productionization: ${result.result.summary}` });
     if (!checkpointed) setStatus("Productionization is applied and validated. Create its CODE checkpoint to complete the handoff.", true);
@@ -1393,7 +1964,12 @@ async function rejectChanges() {
   if (!state.changeSet || !window.confirm("Reject this proposed change set? No project files will change.")) return;
   await api(projectQuery("/api/code/change-set/reject"), {
     method: "POST",
-    body: JSON.stringify({ app_id: projectId, change_set_id: state.changeSet.id, summary: state.changeSet.summary })
+    body: JSON.stringify({
+      app_id: projectId,
+      change_set_id: state.changeSet.id,
+      summary: state.changeSet.summary,
+      ...(state.changeSet.execution_id ? { execution_id: state.changeSet.execution_id, operation_ids: state.changeSet.operations.map(operation => operation.id) } : {})
+    })
   });
   state.changeSet = null;
   renderChangeSet(null);
@@ -1417,8 +1993,9 @@ async function undoChanges() {
   renderTabs();
   renderEditor();
   await Promise.all([loadTree(), refreshGitStatus(), refreshStudioActivity()]);
+  for (const issue of await syncLocalFolderAfterChange()) setStatus(issue, true);
   if (state.preview.status === "running") await restartPreview();
-  setStatus(`Undid ${result.result.summary}.`);
+  setStatus(`Undid ${result.result.summary}.${result.warnings?.length ? ` Note: ${result.warnings.join(" ")}` : ""}`);
 }
 
 function showTaskOutput(result, label) {
@@ -2707,6 +3284,7 @@ async function loadWorkspace() {
     $("primary-nav").hidden = true;
     $("initialize-workspace").disabled = !state.capabilities.canEditCode;
     setStatus(state.capabilities.canEditCode ? "Your application is ready to set up." : "Ask an app editor to prepare this workspace.");
+    loadLocalFolderControls().catch(() => {});
     return;
   }
   document.body.classList.remove("workspace-not-initialized");
@@ -2739,7 +3317,8 @@ async function loadWorkspace() {
   await loadCheckpoints(contextResult.checkpoints || []);
   renderStudioActivity();
   renderConversationFromActivity();
-  loadCodeThreads().catch(() => {});
+  loadCodeThreads().catch(() => {}).finally(() => reconcileExecutions().catch(() => {}));
+  loadLocalFolderControls().catch(() => {});
   renderApplicationResult();
   renderSchema();
   applyPermissions();
@@ -2904,7 +3483,7 @@ function bindEvents() {
   updateContextReferencePath();
   $("chat-start-preview").onclick = () => startPreview().catch(showError);
   $("run-agent").onclick = () => runStudioAgent().catch(showError);
-  $("cancel-ai").onclick = () => state.aiRequest?.abort();
+  $("cancel-ai").onclick = () => cancelActiveExecution().catch(() => state.aiRequest?.abort());
   $("start-build").onclick = () => requestChangeSet($("prompt").value.trim() || state.plan?.summary || "Implement the approved plan.", "build").catch(showError);
   $("dismiss-plan").onclick = () => renderPlan(null);
   $("apply-all").onclick = () => applyChanges(false).catch(showError);
@@ -2969,6 +3548,19 @@ function bindEvents() {
     $("restore-desired-state").disabled = !allowed || !state.version?.blueprints?.length;
   };
   $("refresh-studio").onclick = () => refreshStudio().catch(showError);
+  const folderAction = task => () => task().catch(error => { if (error?.name !== "AbortError") setLocalFolderError(errorMessage(error)); });
+  $("local-folder-up").onclick = folderAction(() => browseLocalFolder(localFolder.parent || null));
+  $("local-folder-link").onclick = folderAction(linkLocalFolder);
+  $("local-folder-unlink").onclick = folderAction(unlinkLocalFolder);
+  $("local-bridge-connect").onclick = folderAction(connectBrowserFolder);
+  $("local-bridge-upload").onclick = folderAction(() => withBridgeBusy(() => uploadLocalChanges()).then(() => loadTree()));
+  $("local-bridge-write").onclick = folderAction(() => withBridgeBusy(() => writeChangesToLocalFolder()));
+  $("local-bridge-disconnect").onclick = folderAction(disconnectBrowserFolder);
+  $("setup-local-folder").onclick = folderAction(async () => {
+    if (localFolder.enabled) { $("local-folder-control").open = true; return; }
+    await initializeWorkspace();
+    if (!document.body.classList.contains("workspace-not-initialized")) await connectBrowserFolder();
+  });
   window.addEventListener("message", event => {
     if (event.origin === location.origin && event.data?.type === "feltus-preview-ready") setStatus("Preview loaded successfully.");
   });

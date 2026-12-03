@@ -1,9 +1,11 @@
+import crypto from "node:crypto";
 import { createFileTools } from "./file-tools.mjs";
+import { withProjectMutationLock } from "./execution-store.mjs";
 import { createGitTools } from "./git-tools.mjs";
 import { createTaskRunner } from "./task-runner.mjs";
 import { buildRepoIndex, buildRepoMap } from "./repo-map.mjs";
 import { createCodeAgent } from "./agent.mjs";
-import { applyChangeSet, inspectChangeSetUndo, reviewChangeSet, undoChangeSet, updateDesignUndoMetadata } from "./change-set.mjs";
+import { applyChangeSet, findAppliedChangeSet, inspectChangeSetUndo, reviewChangeSet, undoChangeSet, updateDesignUndoMetadata } from "./change-set.mjs";
 import {
   buildContractProtectionMap,
   classifyChangeSetContracts,
@@ -29,12 +31,16 @@ import {
  * - resolve repoRoot server-side from an authorized project
  * - never accept an absolute repo path from the browser
  */
-export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, validationTempRoot }) {
+export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, validationTempRoot, validationSandbox = null, validationSandboxRequired = false }) {
   const files = createFileTools({ repoRoot });
   const git = createGitTools({ repoRoot });
-  const tasks = createTaskRunner(
-    approvedTasks ? { repoRoot, tasks: approvedTasks, validationTempRoot } : { repoRoot, validationTempRoot }
-  );
+  const tasks = createTaskRunner({
+    repoRoot,
+    ...(approvedTasks ? { tasks: approvedTasks } : {}),
+    validationTempRoot,
+    sandbox: validationSandbox,
+    sandboxRequired: validationSandboxRequired
+  });
   let agent = null;
   const getAgent = () => {
     if (!agent) agent = createCodeAgent({ repoRoot, aiGateway, fileTools: files });
@@ -607,6 +613,7 @@ export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, v
         result: await applyChangeSet({ repoRoot, changeSet, selectedIds, confirmDestructive })
       };
     },
+    findAppliedChangeSet: async ({ changeSetId, selectedIds }) => ({ ok: true, result: await findAppliedChangeSet({ repoRoot, changeSetId, selectedIds }) }),
     undoChangeSet: async ({ token, confirm }, { signal } = {}) => {
       if (signal?.aborted) throw Object.assign(new Error("Undo request was cancelled."), { code: "REQUEST_CANCELLED" });
       return { ok: true, result: await undoChangeSet({ repoRoot, token, confirm }) };
@@ -635,9 +642,22 @@ export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, v
         seen.add(file.path);
         if (currentFile.content !== file.content) pending.push(file);
       }
-      const applied = [];
-      for (const file of pending) applied.push(await files.write(file.path, file.content, { expectedSha256: file.before_sha256 }));
-      return { ok: true, files: applied };
+      if (!pending.length) return { ok: true, files: [], undo_token: null };
+      // Accepted edits use the same lifecycle as every other AI change: backup snapshot,
+      // undo token, atomic rollback, and the project mutation lock (no direct writes).
+      const applied = await withProjectMutationLock(repoRoot, () => applyChangeSet({
+        repoRoot,
+        changeSet: {
+          summary: `Applied ${pending.length} accepted file change(s)`,
+          operations: pending.map((file, index) => ({ id: `edit-${index + 1}`, type: "update", path: file.path, content: file.content, before_sha256: file.before_sha256, reason: "Accepted AI edit", agent: "code-agent" }))
+        }
+      }), { owner: "edit-apply" });
+      return {
+        ok: true,
+        files: applied.applied.map(operation => ({ path: operation.path, bytes: Buffer.byteLength(operation.content), sha256: crypto.createHash("sha256").update(operation.content).digest("hex") })),
+        change_set_id: applied.change_set_id,
+        undo_token: applied.undo_token
+      };
     }
   };
 }

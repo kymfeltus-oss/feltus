@@ -270,3 +270,54 @@ export function serializeStudioContext(context, maxBytes = 180000) {
   };
   return JSON.stringify(compact).slice(0, maxBytes);
 }
+
+export const AGENT_CONTEXT_BYTES = 12000;
+export const AGENT_THREAD_BYTES = 6000;
+
+// Compact project context for the iterative agent. The agent can read and search files
+// with its tools, so this keeps paths, a short project map, and small excerpts instead of
+// whole files. It always returns valid JSON within maxBytes, so a small (4k–8k token)
+// local model does not lose the tool rules to prompt truncation.
+export function serializeAgentContext(context = {}, { maxBytes = AGENT_CONTEXT_BYTES } = {}) {
+  const editor = context.editor || {};
+  const runtime = context.runtime || {};
+  const build = ({ mapBytes, excerptBytes, statusBytes, outputBytes }) => ({
+    app: context.app ? { id: context.app.id, name: context.app.name, type: context.app.type, data_sign_in: context.app.data_sign_in === true, functions: (context.app.functions || []).slice(0, 20) } : null,
+    project_map: String(context.repo?.summary || "").slice(0, mapBytes),
+    git_status: String(context.repo?.git_status || "").slice(0, statusBytes),
+    current_file: editor.current_file || null,
+    open_files: (editor.open_files || []).slice(0, 12),
+    selected_text: String(editor.selected_text || "").slice(0, excerptBytes),
+    selected_files: (editor.selected_files || []).slice(0, 6).map(file => ({ path: file.path, excerpt: String(file.content || "").slice(0, excerptBytes) })),
+    related_files: (editor.related_files || []).slice(0, 8).map(file => ({ path: file.path, line: file.matched_line ?? null })),
+    preview_errors: (runtime.preview?.errors || []).slice(0, 5).map(error => ({ type: error.type, message: String(error.message || "").slice(0, 300) })),
+    last_task: runtime.task ? { task: runtime.task.task, code: runtime.task.code, output: `${runtime.task.stdout || ""}\n${runtime.task.stderr || ""}`.trim().slice(-outputBytes) } : null
+  });
+  for (const budget of [
+    { mapBytes: 4000, excerptBytes: 1200, statusBytes: 1500, outputBytes: 1500 },
+    { mapBytes: 2000, excerptBytes: 600, statusBytes: 800, outputBytes: 800 },
+    { mapBytes: 800, excerptBytes: 200, statusBytes: 300, outputBytes: 300 },
+    { mapBytes: 0, excerptBytes: 0, statusBytes: 0, outputBytes: 0 }
+  ]) {
+    const serialized = JSON.stringify(build(budget));
+    if (Buffer.byteLength(serialized) <= maxBytes) return serialized;
+  }
+  return JSON.stringify({ app: context.app ? { id: context.app.id, name: context.app.name } : null, open_files: (editor.open_files || []).slice(0, 4) });
+}
+
+// Most recent thread turns that fit the byte budget, as valid JSON (oldest first).
+export function serializeAgentThread(conversation = [], { maxBytes = AGENT_THREAD_BYTES } = {}) {
+  const turns = (Array.isArray(conversation) ? conversation : []).map(turn => ({
+    prompt: String(turn?.prompt || "").slice(0, 600),
+    summary: String(turn?.summary || "").slice(0, 600),
+    paths: (turn?.paths || []).slice(0, 12),
+    validation_code: turn?.validation_code ?? null,
+    tools: (turn?.tool_events || []).slice(-8).map(event => [event.tool, event.path || event.task, event.code].filter(value => value !== null && value !== undefined).join(" ")).filter(Boolean)
+  }));
+  const kept = [];
+  for (const turn of turns.reverse()) {
+    if (Buffer.byteLength(JSON.stringify([turn, ...kept])) > maxBytes) break;
+    kept.unshift(turn);
+  }
+  return JSON.stringify(kept);
+}

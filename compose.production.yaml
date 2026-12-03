@@ -40,19 +40,40 @@ services:
       FELTUS_AI_RUNTIME_KEY: ${FELTUS_AI_RUNTIME_KEY:-}
       FELTUS_AI_TIMEOUT_MS: ${FELTUS_AI_TIMEOUT_MS:-600000}
       FELTUS_AI_SEND_HISTORY: ${FELTUS_AI_SEND_HISTORY:-false}
-      FELTUS_AI_SEND_PROJECT_CONTEXT: ${FELTUS_AI_SEND_PROJECT_CONTEXT:-false}
+      # Empty defers to the AI trust policy: project code is sent only to private_managed or
+      # local_private endpoints (src/lib/feltus-ai-policy.js); external endpoints stay off.
+      FELTUS_AI_SEND_PROJECT_CONTEXT: ${FELTUS_AI_SEND_PROJECT_CONTEXT:-}
       FELTUS_AI_MAX_HISTORY_MESSAGES: ${FELTUS_AI_MAX_HISTORY_MESSAGES:-20}
       FELTUS_AI_ALLOWED_PRIVATE_HOSTS: ${FELTUS_AI_ALLOWED_PRIVATE_HOSTS:-ollama}
       FELTUS_AI_TRUSTED_HOSTS: ${FELTUS_AI_TRUSTED_HOSTS:-}
       FELTUS_AI_MODEL: ${FELTUS_AI_MODEL:-llama3:8b}
       FELTUS_STORAGE_ROOT: /data/feltus-storage
       FELTUS_CODE_WORKSPACE_ROOT: /data/feltus-code
+      # FELTUS CODE agent budgets and policy (empty values use the bounded server defaults).
+      FELTUS_AI_CONTEXT_TOKENS: ${FELTUS_AI_CONTEXT_TOKENS:-}
+      FELTUS_AI_RATE_LIMIT_MAX: ${FELTUS_AI_RATE_LIMIT_MAX:-}
+      FELTUS_CODE_AGENT_MAX_TURNS: ${FELTUS_CODE_AGENT_MAX_TURNS:-}
+      FELTUS_CODE_AGENT_MAX_TOTAL_TURNS: ${FELTUS_CODE_AGENT_MAX_TOTAL_TURNS:-}
+      FELTUS_CODE_AGENT_MAX_TOOL_CALLS: ${FELTUS_CODE_AGENT_MAX_TOOL_CALLS:-}
+      FELTUS_CODE_AGENT_MAX_SECONDS: ${FELTUS_CODE_AGENT_MAX_SECONDS:-}
+      FELTUS_CODE_AGENT_TURN_SECONDS: ${FELTUS_CODE_AGENT_TURN_SECONDS:-}
+      FELTUS_CODE_AGENT_OUTPUT_TOKENS: ${FELTUS_CODE_AGENT_OUTPUT_TOKENS:-}
+      FELTUS_CODE_EXECUTION_LEASE_SECONDS: ${FELTUS_CODE_EXECUTION_LEASE_SECONDS:-}
+      FELTUS_CODE_AGENT_VALIDATION_SANDBOX: ${FELTUS_CODE_AGENT_VALIDATION_SANDBOX:-auto}
+      # Isolated validation and Preview run on a dedicated Docker engine reached over mTLS
+      # (same client-certificate pattern as BuildKit). The engine must mount the
+      # feltus_code_workspaces volume at /data/feltus-code so sandbox bind mounts resolve.
+      FELTUS_PREVIEW_DOCKER_ENABLED: ${FELTUS_PREVIEW_DOCKER_ENABLED:-0}
+      DOCKER_HOST: ${FELTUS_CODE_DOCKER_HOST:-}
+      DOCKER_TLS_VERIFY: ${FELTUS_CODE_DOCKER_TLS_VERIFY:-}
+      DOCKER_CERT_PATH: /run/feltus-code-docker
       FELTUS_EVIDENCE_EXTRACTION_URL: http://evidence-extractor:8090
       FELTUS_EVIDENCE_EXTRACTION_TOKEN: ${FELTUS_EVIDENCE_EXTRACTION_TOKEN:?Set FELTUS_EVIDENCE_EXTRACTION_TOKEN in Coolify}
       FELTUS_EVIDENCE_EXTRACTION_TIMEOUT_MS: 180000
     volumes:
       - feltus_documents:/data/feltus-storage
       - feltus_code_workspaces:/data/feltus-code
+      - /data/feltus-code-docker/client-certs:/run/feltus-code-docker:ro
     expose:
       - "8080"
     depends_on:

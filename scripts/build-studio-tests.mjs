@@ -1310,7 +1310,8 @@ try {
     }
   });
   assert.equal(loopResult.turns, 6, "the loop iterates turn by turn until the model finishes");
-  assert.ok(loopResult.turns <= AGENT_TURN_LIMIT && AGENT_TURN_LIMIT === 15, "the loop is capped at 15 turns per prompt");
+  assert.ok(loopResult.turns <= loopResult.budget.max_turns && AGENT_TURN_LIMIT === 24 && loopResult.budget.max_turns === AGENT_TURN_LIMIT, "the loop runs within its configurable default turn budget");
+  assert.equal(loopResult.status, "completed");
   assert.deepEqual(loopResult.attempts.map(attempt => attempt.code), [1, 0], "validation fails once, then passes after self-repair");
   assert.equal(diskDuringFailure, originalLoopApp, "staged edits run in the isolated workspace and do not touch disk before the turn completes");
   assert.deepEqual(
@@ -1357,8 +1358,8 @@ try {
     { thought: "Validate.", tool_calls: [{ id: "check", name: "run_command", arguments: { task_or_cmd: "node-check" } }] },
     { thought: "Done.", final: { summary: "Reordered add(), added feature.js, and proposed removing old.txt." } }
   ];
-  async function runGate(mode, { canApply = true, classifyContracts } = {}) {
-    const workspace = await agentWorkspace(`gate-${mode}-${canApply ? "apply" : "readonly"}${classifyContracts ? "-contract" : ""}`, { add: "a + b", extra: { "old.txt": "legacy notes\n" } });
+  async function runGate(mode, { canApply = true, classifyContracts, canRunCommands = true } = {}) {
+    const workspace = await agentWorkspace(`gate-${mode}-${canApply ? "apply" : "readonly"}${classifyContracts ? "-contract" : ""}${canRunCommands ? "" : "-noterminal"}`, { add: "a + b", extra: { "old.txt": "legacy notes\n" } });
     const harness = agentHarness(workspace);
     const result = await runCodexAgentLoop({
       prompt: "Refactor add and add a feature",
@@ -1367,7 +1368,7 @@ try {
       tools: harness.tools,
       approvalMode: mode,
       canApply,
-      canRunCommands: true,
+      canRunCommands,
       review: harness.review,
       classifyContracts,
       apply: harness.apply
@@ -1386,8 +1387,12 @@ try {
   assert.deepEqual(suggest.result.pending_commands, ["node-check"]);
 
   const autoEdit = await runGate("auto_edit");
-  assert.equal(autoEdit.harness.spy.runs, 0, "auto_edit pauses before shell commands");
-  assert.deepEqual(autoEdit.result.pending_commands, ["node-check"]);
+  assert.equal(autoEdit.harness.spy.runs, 1, "auto_edit runs authorized validation in the isolated copy (never the workspace)");
+  assert.deepEqual(autoEdit.result.pending_commands, []);
+  assert.equal(autoEdit.result.validation_status, "passed", "validation is bound to the exact staged revision");
+  const autoEditNoTerminal = await runGate("auto_edit", { canRunCommands: false });
+  assert.equal(autoEditNoTerminal.harness.spy.runs, 0, "auto_edit without terminal permission pauses commands");
+  assert.deepEqual(autoEditNoTerminal.result.pending_commands, ["node-check"]);
   assert.match(await autoEdit.read("app.js"), /return b \+ a;/, "auto_edit applies non-destructive updates");
   assert.match(await autoEdit.read("feature.js"), /enabled/, "auto_edit applies creates");
   assert.equal(await autoEdit.read("old.txt"), "legacy notes\n", "auto_edit pauses deletions");
@@ -1495,9 +1500,12 @@ try {
     canApply: true,
     threadId: "11111111-1111-4111-8111-111111111111"
   });
-  assert.equal(followUpGateway.seen.length, 1);
+  assert.equal(followUpGateway.seen.length, 3, "a change request that finishes without changes gets two corrective prompts");
   assert.equal(followUp.thread_id, "11111111-1111-4111-8111-111111111111");
   assert.equal(followUp.changeSet, null, "a follow-up that makes no edits produces no change set");
+  assert.equal(followUp.status, "blocked", "a change request is never reported complete without implementation evidence");
+  assert.equal(followUp.blocker_code, "NO_IMPLEMENTATION_EVIDENCE");
+  assert.equal(followUp.resumable, true);
   console.log("PASS multi-turn follow-ups carry bounded, redacted thread history, tool calls, and diffs");
 
   // SSE streaming of live agent events.
@@ -1561,7 +1569,7 @@ try {
 const studioAgentRouteSource = serverSource.match(/\["\/api\/code\/ai\/architect", "\/api\/code\/ai\/change-set", "\/api\/code\/ai\/studio-agent"[\s\S]*?\n    if \(route === "\/api\/code\/ai\/plan"/)?.[0] || "";
 assert.match(studioAgentRouteSource, /text\/event-stream[\s\S]*createAgentEventStream\(res, \{ heartbeatMs: AGENT_STREAM_PING_MS \}\)/, "studio-agent upgrades to SSE when the client accepts text/event-stream");
 assert.match(studioAgentRouteSource, /runCodexAgentLoop\(\{/, "studio-agent runs the iterative tool loop");
-assert.match(studioAgentRouteSource, /normalizeApprovalMode\(body\.approval_mode\)/);
+assert.match(studioAgentRouteSource, /normalizeApprovalMode\(resumeRecord \? resumeRecord\.approval_mode : body\.approval_mode\)/, "approval mode is normalized from the request, or from the saved execution on resume");
 assert.match(studioAgentRouteSource, /canRunCommands: capabilities\.canUseTerminal === true/);
 assert.match(studioAgentRouteSource, /send\(res, 200, \{ \.\.\.result/, "non-streaming callers still receive JSON");
 assert.match(serverSource, /route === "\/api\/code\/threads" && method === "GET"/);
@@ -1623,7 +1631,7 @@ console.log("PASS FELTUS CODE agent route, thread routes, approval selector, and
   const bannerSource = webSource.match(/function renderAgentErrorBanner\([\s\S]*?\n\}/)?.[0] || "";
   assert.match(bannerSource, /message\.textContent = errorMessage\(error\)/, "the banner shows the exact error message");
   assert.match(bannerSource, /retry\.textContent = "Retry"[\s\S]*runStudioAgent\(prompt, \{ retry: true \}\)/, "Retry resends the same prompt without duplicating the user bubble");
-  assert.match(runSource, /if \(!retry\) appendMessage\("user", "You", prompt\)/);
+  assert.match(runSource, /if \(!retry && !resumeExecutionId\) appendMessage\("user", "You", prompt\)/, "Retry and Resume never duplicate the user message");
 
   // Behavioral check of the browser stream reader with a stubbed fetch.
   const parseSource = webSource.match(/function parseSseBlock\([\s\S]*?\n\}/)?.[0];
@@ -1710,4 +1718,122 @@ console.log("PASS FELTUS CODE agent route, thread routes, approval selector, and
   assert.match(webSource, /function resetExecutionTimeline\(\) \{[\s\S]*?\$\("conversation"\)\?\.append\(panel\)/, "each turn's timeline is placed under the newest prompt");
   assert.match(webCss, /\.mode-grid button\.active \{ border-color: var\(--violet\); color: var\(--accent-contrast\); background: var\(--violet\); \}/, "composer mode chips use the light accent pair");
   console.log("PASS live agent timeline survives conversation re-render and mode chips use light-surface tokens");
+}
+
+// ---------------------------------------------------------------------------
+// Local-model (qwen2.5-coder 1.5b/7b style) tool-protocol tolerance.
+// ---------------------------------------------------------------------------
+{
+  const { extractAgentDecision } = await import("../src/feltus-code/server/agent.mjs");
+  const { agentProtocol, AGENT_OUTPUT_EXAMPLE } = await import("../src/feltus-code/server/studio-workflow.mjs");
+  const { serializeAgentContext } = await import("../src/feltus-code/server/studio-context.mjs");
+  const decide = content => extractAgentDecision({ content });
+  const callOf = content => {
+    const decision = decide(content);
+    assert.ok(decision?.calls?.length, `expected a tool call from: ${String(content).slice(0, 80)}`);
+    return decision.calls[0];
+  };
+
+  const fenced = decide('Sure! I will look at the file first.\n```json\n{"thought":"inspect","tool_calls":[{"name":"read_file","arguments":{"path":"index.html"}}]}\n```\nLet me know if you need anything else.');
+  assert.equal(fenced.source, "fenced");
+  assert.deepEqual(fenced.calls.map(call => [call.name, call.arguments.path]), [["read_file", "index.html"]]);
+  assert.equal(fenced.thought, "inspect");
+  assert.equal(callOf('```\n{"tool":"list_files","args":{"dir":"src"}}\n```').arguments.dir, "src", "unlabelled fences are accepted");
+  assert.equal(callOf('```json\n{"name":"search_code","arguments":{"query":"hero"}}').arguments.query, "hero", "an unterminated fence is accepted");
+
+  const prose = decide('I need to see the stylesheet. {"tool": "read_file", "args": {"file": "styles.css"}} Then I will fix the alignment.');
+  assert.equal(prose.source, "embedded");
+  assert.deepEqual([prose.calls[0].name, prose.calls[0].arguments.path], ["read_file", "styles.css"], "prose-wrapped JSON with aliased argument names is recovered");
+  assert.equal(callOf('Next step: {"name":"edit_file","arguments":{"path":"a.css","old_string":".x { left: 0; }","new_string":".x { left: 1px; }"}} done').arguments.old_text, ".x { left: 0; }", "braces inside JSON strings do not end the embedded object early");
+  assert.equal(callOf('{"name":"write_file","arguments":"{\\"path\\":\\"b.js\\",\\"contents\\":\\"export const b = 1;\\\\n\\"}"}').arguments.content, "export const b = 1;\n", "stringified arguments are parsed and aliased");
+  assert.equal(callOf('{"function":{"name":"functions.read_file","arguments":"{\\"path\\":\\"x.js\\"}"}}').name, "read_file", "OpenAI-style function objects are normalized");
+  assert.equal(callOf('{"action":"Read","action_input":{"path":"y.js"}}').name, "read_file", "LangChain action/action_input shapes are normalized");
+  assert.equal(callOf('{"run_command":{"command":"npm-check"}}').arguments.task_or_cmd, "npm-check", "a single tool-name key is a call");
+  assert.equal(callOf('{"tool":"ls"}').name, "list_files");
+  assert.equal(callOf('{"tool":"cat","path":"z.md"}').arguments.path, "z.md", "flat tool/argument objects are accepted");
+  assert.equal(callOf('[{"name":"read_file","arguments":{"path":"a"}},{"name":"read_file","arguments":{"path":"b"}},]').arguments.path, "a", "top-level arrays and trailing commas are tolerated");
+  assert.equal(decide('{"tool_calls":[' + Array.from({ length: 9 }, (_, index) => `{"name":"read_file","arguments":{"path":"f${index}"}}`).join(",") + "]}").calls.length, 6, "tool calls per turn stay capped");
+
+  assert.equal(decide('{"action":"final","summary":"Centered the hero."}').final.summary, "Centered the hero.");
+  assert.equal(decide('All set! {"final": "Fixed the bug in app.js."}').final.summary, "Fixed the bug in app.js.");
+  assert.equal(decide('{"done":true,"summary":"No changes needed."}').final.summary, "No changes needed.");
+  assert.equal(decide('{"name":"finish","arguments":{"message":"Wrapped up."}}').final.summary, "Wrapped up.");
+  assert.equal(decide('{"action":"Final Answer","action_input":"Updated the footer."}').final.summary, "Updated the footer.");
+
+  const native = extractAgentDecision({ content: "", tool_calls: [{ function: { name: "read_file", arguments: { path: "main.py" } } }] });
+  assert.equal(native.source, "native");
+  assert.equal(native.calls[0].arguments.path, "main.py", "native gateway tool calls are preferred");
+  const gatewayNative = await createFeltusCodeAIGateway({ model: "qwen2.5-coder:7b", generate: async () => ({ response: "", message: { tool_calls: [{ function: { name: "list_files", arguments: {} } }] } }) }).complete({ messages: [{ role: "user", content: "x" }] });
+  assert.equal(extractAgentDecision(gatewayNative).calls[0].name, "list_files", "the AI gateway passes native tool calls through");
+
+  for (const unusable of ["I will now read the file.", "", "{\"thought\":\"only thinking\"}", "```\nnot json\n```", "{broken"]) {
+    assert.equal(decide(unusable), null, `${JSON.stringify(unusable)} is not treated as a decision`);
+  }
+  console.log("PASS local-model responses: fenced JSON, prose-wrapped JSON, tool dialects, aliases, and final shapes are normalized");
+
+  const protocol = agentProtocol({ approvalMode: "auto_edit", tasks: ["npm-check"], canRunCommands: false });
+  assert.ok(protocol.endsWith(AGENT_OUTPUT_EXAMPLE), "the JSON-only output example is the very end of the system prompt");
+  assert.equal(AGENT_OUTPUT_EXAMPLE.split("\n").length, 3, "the output example is three lines");
+  for (const line of AGENT_OUTPUT_EXAMPLE.split("\n").slice(1)) assert.ok(extractAgentDecision({ content: line }), "each example line is itself a valid decision");
+  assert.ok(protocol.length < 2200, `the tool protocol stays compact for small context windows (${protocol.length} chars)`);
+  const hugeContext = {
+    app: { id: "app", name: "Big app" },
+    repo: { summary: "src/file.js\n".repeat(20000), git_status: " M a\n".repeat(5000) },
+    editor: { open_files: ["a.js"], selected_files: Array.from({ length: 12 }, (_, index) => ({ path: `f${index}.js`, content: "x".repeat(50000) })), related_files: [] },
+    runtime: { preview: { errors: [] }, task: { task: "npm-check", code: 1, stdout: "y".repeat(90000), stderr: "" } }
+  };
+  const compactContext = serializeAgentContext(hugeContext);
+  assert.ok(Buffer.byteLength(compactContext) <= 12000, "agent context is bounded for 4k–8k token models");
+  assert.doesNotThrow(() => JSON.parse(compactContext), "bounded agent context is still valid JSON");
+
+  // Full loop with a small-model style gateway: every reply is wrapped in prose or fences.
+  const localWorkspace = await fs.mkdtemp(path.join(tempParent, tempRootPrefix));
+  try {
+    await fs.writeFile(path.join(localWorkspace, "styles.css"), ".hero {\n  display: flex;\n  align-items: start;\n}\n");
+    const seen = [];
+    const replies = [
+      'Let me check the styles first.\n```json\n{"thought":"read css","tool_calls":[{"tool":"read","args":{"file":"styles.css"}}]}\n```',
+      "Hmm, I think I should center it.",
+      'I will center the hero now: {"name":"edit_file","arguments":{"path":"styles.css","old_str":"align-items: start;","new_str":"align-items: center;"}} That should work.',
+      '```\n{"action":"final","summary":"Centered the hero alignment in styles.css."}\n```'
+    ];
+    const localGateway = {
+      async complete({ messages }) {
+        seen.push(messages.map(message => ({ ...message })));
+        return { content: replies[Math.min(seen.length - 1, replies.length - 1)], model: "qwen2.5-coder:1.5b" };
+      }
+    };
+    const localTools = createWorkspaceTools({ repoRoot: localWorkspace, listTasks: async () => ({ tasks: [], unavailable: [], default_task: null }) });
+    const localResult = await runCodexAgentLoop({
+      prompt: "fix that CSS alignment",
+      context: hugeContext,
+      aiGateway: localGateway,
+      tools: localTools,
+      approvalMode: "auto_edit",
+      canApply: true,
+      review: async ({ changeSet }) => reviewChangeSet({ repoRoot: localWorkspace, changeSet }),
+      apply: async ({ changeSet, selectedIds }) => applyChangeSet({ repoRoot: localWorkspace, changeSet, selectedIds })
+    });
+    assert.equal(localResult.turns, 4, "one malformed reply costs a corrective turn instead of failing the request");
+    assert.equal(localResult.summary, "Centered the hero alignment in styles.css.");
+    assert.match(await fs.readFile(path.join(localWorkspace, "styles.css"), "utf8"), /align-items: center;/, "the prose-wrapped edit is applied");
+    assert.ok(localResult.applied?.undo_token);
+    assert.equal(seen[0][0].content.split("\n").slice(-3).join("\n"), AGENT_OUTPUT_EXAMPLE, "the model sees the output example at the end of the system prompt");
+    assert.ok(seen[0][1].content.length < 20000, `the first request stays small despite a huge project (${seen[0][1].content.length} chars)`);
+    assert.ok(seen[0][1].content.endsWith('{"thought":"…","final":{"summary":"…"}}'), "the request ends with the JSON-only reminder");
+    assert.ok(seen[1].at(-1).content.endsWith('{"thought":"…","final":{"summary":"…"}}'), "tool results end with the JSON-only reminder");
+    assert.match(seen[2].at(-1).content, /no usable tool call or final answer[\s\S]*Reply with ONLY one JSON object/, "a malformed reply gets the 3-line example as correction");
+    const readCall = localResult.tool_events.find(event => event.type === "tool.call" && event.tool === "read_file");
+    assert.ok(readCall, "aliased read tool ran as read_file");
+
+    const neverJson = { complete: async () => ({ content: "Sure, I can help with that!" }) };
+    const neverJsonResult = await runCodexAgentLoop({ prompt: "x", context: {}, aiGateway: neverJson, tools: localTools, approvalMode: "suggest" });
+    assert.equal(neverJsonResult.status, "interrupted", "a model that never produces a decision stops clearly after bounded retries");
+    assert.equal(neverJsonResult.blocker_code, "MODEL_PROTOCOL_ERROR");
+    assert.match(neverJsonResult.blocker, /2 corrective retries/);
+    assert.equal(neverJsonResult.resumable, true, "protocol failures are recoverable, not discarded");
+  } finally {
+    await fs.rm(localWorkspace, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
+  }
+  console.log("PASS small local models complete the agent loop from fenced/prose replies with a compact, bounded prompt");
 }

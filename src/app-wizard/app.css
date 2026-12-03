@@ -1620,3 +1620,5 @@ body.backend-workspace-route .cap-function-card { border-color: #2e2e2e; backgro
   body.standalone-backend-route .cap-table-toolbar .button,
   body.backend-workspace-route .cap-table-toolbar .button { flex: 1 1 42%; }
 }
+/* Add a project: source choice */
+.import-source-grid{margin-top:16px}.import-source-grid .type-card:disabled{opacity:.6;cursor:wait}.import-source-note{margin:20px 0 0;line-height:1.6}

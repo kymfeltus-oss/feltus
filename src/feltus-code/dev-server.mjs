@@ -70,10 +70,8 @@ const server = http.createServer(async (req, res) => {
     const p = url.pathname;
 
     if (req.method === "GET" && p === "/api/ai/models") {
-      return sendJson(res, 200, {
-        ok: true,
-        models: [{ id: "mock-local", name: "Local Test Model" }]
-      });
+      // No AI provider in the scaffold: report an empty model list rather than a fake model.
+      return sendJson(res, 200, { ok: true, models: [] });
     }
 
     if (req.method === "GET" && p === "/api/code/tree") {
@@ -130,30 +128,13 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, result: await tasks.run(body.task) });
     }
 
-    if (req.method === "POST" && p === "/api/code/ai/plan") {
-      const body = await readBody(req);
-      return sendJson(res, 200, {
-        ok: true,
-        result:
-`LOCAL TEST MODE
-
-I received your request:
-${String(body.prompt || "").slice(0, 1000)}
-
-The standalone test server is working. In the integrated FELTUS version, this endpoint will route through your FELTUS AI Gateway and self-hosted coding model.`
-      });
-    }
-
-    if (req.method === "POST" && p === "/api/code/ai/edit") {
-      const body = await readBody(req);
-      return sendJson(res, 200, {
-        ok: true,
-        result: {
-          mock: true,
-          summary: "Standalone test mode: no AI-generated file changes were applied.",
-          requestedTask: body.prompt || "",
-          selectedPaths: body.paths || []
-        }
+    // The standalone scaffold has no AI provider. It reports that explicitly instead of
+    // returning fabricated "success" responses; FELTUS CODE AI runs only in src/server.js.
+    if (req.method === "POST" && p.startsWith("/api/code/ai/")) {
+      return sendJson(res, 501, {
+        ok: false,
+        code: "AI_UNAVAILABLE_IN_SCAFFOLD",
+        error: "The standalone scaffold does not run FELTUS CODE AI. Use the core FELTUS server (npm run dev)."
       });
     }
 
@@ -170,7 +151,7 @@ server.listen(port, "127.0.0.1", () => {
   console.log("===========================================");
   console.log(`Open: http://127.0.0.1:${port}`);
   console.log(`Repository under test: ${repoRoot}`);
-  console.log("AI: mock-local (no paid API calls)");
+  console.log("AI: not available in the scaffold (use npm run dev for FELTUS CODE AI)");
   console.log("Bind: localhost only");
   console.log("");
   console.log("Press Ctrl+C to stop.");

@@ -26,7 +26,10 @@ Object.assign(process.env, {
   FELTUS_SERVICE_ROLE_KEY: "e30.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.local-smoke-signature",
   FELTUS_SECRET_ENCRYPTION_KEY: "local-smoke-secret-encryption-key-000000000001",
   FELTUS_OWNER_EMAIL: "smoke-owner@example.com",
-  FELTUS_STORAGE_ROOT: storageRoot
+  FELTUS_STORAGE_ROOT: storageRoot,
+  // Developer-only settings from a local .env must not leak into this production simulation
+  // (dotenv never overrides a variable that is already set, even to an empty value).
+  FELTUS_CODE_LOCAL_ROOTS: ""
 });
 
 const { handleHttpRequest } = await import("../src/server.js");

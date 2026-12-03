@@ -145,6 +145,7 @@ async function api(path, options = {}) {
     error.status = response.status;
     error.field = payload.field;
     error.code = payload.error_code || payload.code;
+    error.recovery = payload.recovery;
     throw error;
   }
   return payload;
@@ -307,7 +308,7 @@ async function renderHome() {
   topCreate.hidden = true;
   const startOptions = [
     { category: "APP CREATION", title: "Build with FELTUS", description: "Start from an idea and shape a new app through guided setup.", href: "/apps/new", action: "Start building", icon: "✦", primary: true },
-    { category: "EXISTING APP", title: "Bring an app", description: "Connect an app you already have and continue in a FELTUS workspace.", href: "/apps/import", action: "Bring an app", icon: "↗" },
+    { category: "EXISTING APP", title: "Add a project", description: "Bring an app you already have from a GitHub repository or a folder on this computer, then keep working on it in FELTUS CODE.", href: "/apps/import", action: "Add a project", icon: "↗" },
     { category: "AI CODING WORKSPACE", title: "FELTUS CODE", description: "Plan and edit source with AI, review changes, run validations, use Design Studio, and checkpoint your work.", href: "/code", action: "Open FELTUS CODE", icon: "⌘" },
     { category: "APP BACKEND", title: "FELTUS Backend", description: "A Supabase-style app backend: data models, app sign-in, and private files. Available components depend on the app.", href: "/backend", action: "Open FELTUS Backend", icon: "DB" },
     { category: "APP HOSTING", title: "Host with FELTUS", description: "Use FELTUS runtime hosting, health checks, and supported recovery controls for eligible apps.", href: "/services?services=hosting", action: "Explore hosting", icon: "↗" }
@@ -351,7 +352,7 @@ async function renderHome() {
       : "Open an app workspace to use these project features.";
     return `<article class="service-card card"><div class="service-card-top"><div><h3>${esc(label)}</h3><p>${esc(features)}</p></div><span class="service-status available">Inside an app</span></div><p class="project-feature-description">${esc(description)}</p><div class="service-card-actions"><a class="button button-quiet" href="/apps" data-nav>Choose a project</a></div></article>`;
   }).join("");
-  view.innerHTML = `<div class="main-wrap customer-home"><section class="card hero" aria-labelledby="home-start-title"><p class="eyebrow">FELTUS / CONTROL PLANE</p><h1 id="home-start-title" class="page-title">From idea to owner-controlled application.</h1><p class="page-lede">Choose the FELTUS product that fits the job: create an app, work in code, add its backend, or host it.</p><div class="home-primary-actions"><a class="button button-primary" href="/apps/new" data-nav>Start building</a><a class="button" href="/apps" data-nav>View projects</a></div></section><section class="product-choice-grid" aria-label="FELTUS products and starting points">${startOptionCards}</section><section class="home-feature-section" aria-labelledby="home-services-title"><div class="section-head"><div><h2 id="home-services-title" class="section-title">All FELTUS services</h2><p class="section-subtitle">Data & Sign-In, hosting, publishing, domains, backups, and project operations.</p></div><a class="button button-quiet" href="/services" data-nav>View service catalog</a></div><div class="service-grid home-service-grid">${serviceCards}</div><p class="home-feature-note">Availability depends on the selected app, provider, environment, and required authorization. Selecting a service does not start a build or deployment.</p></section><section class="home-feature-section" aria-labelledby="home-project-features-title"><div class="section-head"><div><h2 id="home-project-features-title" class="section-title">Inside a project</h2><p class="section-subtitle">Choose a project to open its full workspace. People/team tools are feature-gated.</p></div><a class="button button-quiet" href="/apps" data-nav>View projects</a></div><div class="service-grid home-project-feature-grid">${workspaceCards}</div></section></div>`;
+  view.innerHTML = `<div class="main-wrap customer-home"><section class="card hero" aria-labelledby="home-start-title"><p class="eyebrow">FELTUS / CONTROL PLANE</p><h1 id="home-start-title" class="page-title">From idea to owner-controlled application.</h1><p class="page-lede">Choose the FELTUS product that fits the job: create an app, work in code, add its backend, or host it.</p><div class="home-primary-actions"><a class="button button-primary" href="/apps/new" data-nav>Start building</a><a class="button" href="/apps/import" data-nav data-add-project>Add a project</a><a class="button button-quiet" href="/apps" data-nav>View projects</a></div></section><section class="product-choice-grid" aria-label="FELTUS products and starting points">${startOptionCards}</section><section class="home-feature-section" aria-labelledby="home-services-title"><div class="section-head"><div><h2 id="home-services-title" class="section-title">All FELTUS services</h2><p class="section-subtitle">Data & Sign-In, hosting, publishing, domains, backups, and project operations.</p></div><a class="button button-quiet" href="/services" data-nav>View service catalog</a></div><div class="service-grid home-service-grid">${serviceCards}</div><p class="home-feature-note">Availability depends on the selected app, provider, environment, and required authorization. Selecting a service does not start a build or deployment.</p></section><section class="home-feature-section" aria-labelledby="home-project-features-title"><div class="section-head"><div><h2 id="home-project-features-title" class="section-title">Inside a project</h2><p class="section-subtitle">Choose a project to open its full workspace. People/team tools are feature-gated.</p></div><a class="button button-quiet" href="/apps" data-nav>View projects</a></div><div class="service-grid home-project-feature-grid">${workspaceCards}</div></section></div>`;
 }
 
 function selectedServicesFromLocation() {
@@ -442,48 +443,146 @@ function friendlyServiceError(error) {
   return "FELTUS could not save these service choices. Try again shortly.";
 }
 
+const IMPORT_SOURCES = [
+  { id: "repository", icon: "⑂", title: "GitHub repository", detail: "Paste a repository address. Public repositories need no sign-in." },
+  { id: "folder", icon: "▣", title: "Folder on this computer", detail: "Pick a folder in your browser, or open it in place when FELTUS runs on this computer." },
+  { id: "account", icon: "↗", title: "GitHub account", detail: "Connect your GitHub account and choose from your repositories." }
+];
+
+function repositoryNameFromAddress(value) {
+  const parts = String(value || "").trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/i, "").split("/").filter(Boolean);
+  const treeIndex = parts.indexOf("tree");
+  return ((treeIndex > 0 ? parts[treeIndex - 1] : parts.at(-1)) || "").slice(0, 200);
+}
+
 async function renderExistingAppImport() {
   topCreate.hidden = true;
   const selected = selectedServicesFromLocation();
   state.selectedServiceIds = selected;
+  const requestedSource = new URLSearchParams(location.search).get("source");
+  let source = IMPORT_SOURCES.some(item => item.id === requestedSource) ? requestedSource : "repository";
+  // Projects created by a failed import attempt are reused on retry so no duplicates are left behind.
+  const createdProjects = new Map();
   const githubAvailability = await api("/api/github/status")
     .catch(() => ({ configured: false }));
-  if (githubAvailability.configured !== true) {
-    view.innerHTML = `<div class="main-wrap"><div class="page-heading"><p class="eyebrow">Use FELTUS Services</p><h1 class="page-title">Bring an app I already have.</h1><p class="page-lede">Connect app files and use FELTUS services alongside what already works for you.</p></div><section class="service-use-card"><h2 class="section-title">GitHub connection is unavailable right now.</h2><p class="section-subtitle">We could not confirm a supported way to connect your app files. Try again later.</p><div class="action-row"><button class="button button-primary" type="button" data-retry-github-availability>Try again</button><a class="button button-quiet" href="/services${serviceQuery(selected)}" data-nav>Back to services</a></div></section></div>`;
-    view.querySelector("[data-retry-github-availability]")?.addEventListener("click", renderRoute);
-    return;
+  const accountAvailable = githubAvailability.configured === true;
+  const backHref = selected.length ? `/services${serviceQuery(selected)}` : "/";
+
+  function sourcePanel() {
+    if (source === "repository") {
+      return `<div class="field"><label for="import-repository-url">Repository</label><input class="input" id="import-repository-url" name="repository_url" maxlength="500" required autocomplete="off" spellcheck="false" placeholder="https://github.com/owner/repository or owner/repository"><span class="field-help">FELTUS copies the latest files into a private workspace for this project. Your repository on GitHub is not changed.</span></div><div class="field"><label for="import-branch">Branch <span class="subtle">(optional)</span></label><input class="input" id="import-branch" name="branch" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Default branch"></div>`;
+    }
+    if (source === "folder") {
+      return `<p class="field-help import-source-note">After you create the project, FELTUS CODE opens with the folder panel ready. Choose <strong>Connect folder</strong> to pick a folder in Chrome or Edge; FELTUS copies it in and writes accepted changes back. When FELTUS runs on this computer with approved folders, you can instead open a folder in place so edits go straight to disk.</p>`;
+    }
+    return accountAvailable
+      ? `<p class="field-help import-source-note">After you create the project, you will connect the GitHub account that contains your app files.</p>`
+      : `<p class="error-banner import-source-note" role="status">GitHub connection is unavailable right now. This FELTUS server has no GitHub sign-in app set up, so account connection is off. Use <strong>GitHub repository</strong> to import by address instead.</p>`;
   }
-  view.innerHTML = `<div class="main-wrap"><div class="page-heading"><p class="eyebrow">Use FELTUS Services</p><h1 class="page-title">Bring an app I already have.</h1><p class="page-lede">Connect app files and use FELTUS services alongside what already works for you.</p></div><section class="service-use-card"><h2 class="section-title">Connect my app files</h2><p class="section-subtitle">You can connect app files from a GitHub account. Uploading files is not available yet.</p><form id="existing-app-form"><div class="field"><label for="existing-app-name">Project name</label><input class="input" id="existing-app-name" name="app_name" maxlength="200" required placeholder="Name your project"></div><div class="field"><label for="existing-app-description">What is this app?</label><textarea class="textarea" id="existing-app-description" name="description" maxlength="2000" placeholder="A short description (optional)"></textarea></div><p id="existing-app-error" class="field-error" role="alert"></p><div class="action-row"><button class="button button-primary" type="submit">Continue to connect app files</button><a class="button button-quiet" href="/services${serviceQuery(selected)}" data-nav>Back to services</a></div></form><div class="import-next-steps"><h3>Other ways to use FELTUS</h3><a href="/services?services=hosting,publish" data-nav>Use FELTUS Hosting and Publish</a><a href="/services?services=my_services" data-nav>Keep some of my current services</a></div></section></div>`;
-  $("#existing-app-form").addEventListener("submit", async event => {
+
+  function submitLabel() {
+    return source === "repository" ? "Import repository" : source === "folder" ? "Create project and choose folder" : "Continue to connect app files";
+  }
+
+  function render() {
+    const choices = IMPORT_SOURCES.map(item => `<button class="type-card ${item.id === source ? "selected" : ""}" type="button" role="radio" aria-checked="${item.id === source}" data-import-source="${item.id}"><span class="type-icon" aria-hidden="true">${item.icon}</span><span><b>${esc(item.title)}</b><small>${esc(item.id === "account" && !accountAvailable ? "Not set up on this server." : item.detail)}</small></span></button>`).join("");
+    const name = $("#existing-app-name")?.value || "";
+    const description = $("#existing-app-description")?.value || "";
+    view.innerHTML = `<div class="main-wrap"><div class="page-heading"><p class="eyebrow">Add a project</p><h1 class="page-title">Bring an app I already have.</h1><p class="page-lede">Bring your app's files from GitHub or from a folder on this computer, then keep working on it in FELTUS CODE.</p></div><section class="service-use-card"><h2 class="section-title">Where are your app files?</h2><div class="type-grid import-source-grid" role="radiogroup" aria-label="Where your app files are">${choices}</div><form id="existing-app-form" novalidate>${sourcePanel()}<div class="field"><label for="existing-app-name">Project name</label><input class="input" id="existing-app-name" name="app_name" maxlength="200" required placeholder="Name your project" value="${esc(name)}"></div><div class="field"><label for="existing-app-description">What is this app?</label><textarea class="textarea" id="existing-app-description" name="description" maxlength="2000" placeholder="A short description (optional)">${esc(description)}</textarea></div><p id="existing-app-error" class="field-error" role="alert"></p><div class="action-row"><button class="button button-primary" type="submit" ${source === "account" && !accountAvailable ? "disabled" : ""}>${submitLabel()}</button><a class="button button-quiet" href="${backHref}" data-nav>Cancel</a></div></form><div class="import-next-steps"><h3>Other ways to start</h3><a href="/apps/new" data-nav>Build a new app with FELTUS</a><a href="/services?services=hosting,publish" data-nav>Use FELTUS Hosting and Publish</a><a href="/services?services=my_services" data-nav>Keep some of my current services</a></div></section></div>`;
+    view.querySelectorAll("[data-import-source]").forEach(button => button.addEventListener("click", () => {
+      source = button.dataset.importSource;
+      render();
+      view.querySelector(`[data-import-source="${source}"]`)?.focus();
+    }));
+    const repositoryInput = $("#import-repository-url");
+    repositoryInput?.addEventListener("input", () => {
+      const nameInput = $("#existing-app-name");
+      if (nameInput && (!nameInput.value || nameInput.dataset.autofilled === "1")) {
+        nameInput.value = repositoryNameFromAddress(repositoryInput.value);
+        nameInput.dataset.autofilled = "1";
+      }
+    });
+    $("#existing-app-name")?.addEventListener("input", event => { event.currentTarget.dataset.autofilled = "0"; });
+    $("#existing-app-form").addEventListener("submit", submit);
+  }
+
+  async function createProject(importSource) {
+    const name = $("#existing-app-name").value.trim();
+    const key = `${importSource}:${name}`;
+    if (createdProjects.has(key)) return createdProjects.get(key);
+    const result = await api("/api/apps", {
+      method: "POST",
+      body: JSON.stringify({
+        app_name: name,
+        description: $("#existing-app-description").value,
+        app_type: "other",
+        app_icon: "◧",
+        accent_color: "#9788FF",
+        creation_path: "existing_application",
+        import_source: importSource,
+        service_ids: selected,
+        continue_setup: false
+      })
+    });
+    createdProjects.set(key, result.app);
+    return result.app;
+  }
+
+  async function submit(event) {
     event.preventDefault();
     const button = event.currentTarget.querySelector('[type="submit"]');
     const errorNode = $("#existing-app-error");
+    const idleLabel = button.textContent;
+    errorNode.textContent = "";
+    const repositoryUrl = $("#import-repository-url")?.value.trim() || "";
+    if (source === "repository" && !repositoryUrl) {
+      errorNode.textContent = "Enter a GitHub repository, such as owner/repository.";
+      $("#import-repository-url").focus();
+      return;
+    }
+    if (source === "repository" && !$("#existing-app-name").value.trim()) $("#existing-app-name").value = repositoryNameFromAddress(repositoryUrl);
+    if (!$("#existing-app-name").value.trim()) {
+      errorNode.textContent = "Name your project.";
+      $("#existing-app-name").focus();
+      return;
+    }
     button.disabled = true;
-    button.textContent = "Creating project…";
-    if (errorNode) errorNode.textContent = "";
+    view.querySelectorAll("[data-import-source]").forEach(item => { item.disabled = true; });
+    let app = null;
     try {
-      const result = await api("/api/apps", {
-        method: "POST",
-        body: JSON.stringify({
-          app_name: $("#existing-app-name").value,
-          description: $("#existing-app-description").value,
-          app_type: "other",
-          app_icon: "◧",
-          accent_color: "#9788FF",
-          creation_path: "existing_application",
-          service_ids: selected,
-          continue_setup: false
-        })
-      });
+      button.textContent = "Creating project…";
+      app = await createProject(source === "repository" ? "repository_url" : source === "folder" ? "local_folder" : "github_account");
+      if (source === "repository") {
+        button.textContent = "Importing repository… this can take a minute";
+        const imported = await api("/api/code/workspace", {
+          method: "POST",
+          body: JSON.stringify({ app_id: app.id, action: "import_git", repository_url: repositoryUrl, branch: $("#import-branch").value.trim() || null, title: app.app_name })
+        });
+        await loadApps();
+        navigate(`/code/${encodeURIComponent(app.id)}`);
+        showToast(`Imported ${imported.imported_file_count} file(s) from ${imported.source?.repository || "the repository"}.`);
+        return;
+      }
       await loadApps();
-      navigate(`/apps/${encodeURIComponent(result.app.id)}/source`);
+      if (source === "folder") {
+        navigate(`/code/${encodeURIComponent(app.id)}?connect=folder`);
+        showToast("Project created. Choose the folder for this project.");
+        return;
+      }
+      navigate(`/apps/${encodeURIComponent(app.id)}/source`);
       showToast("Project created. Connect the GitHub account that contains your app files.");
     } catch (error) {
-      if (errorNode) errorNode.textContent = error.field === "app_name" ? error.message : friendlyServiceError(error);
+      const message = error.field === "app_name" ? error.message : error.recovery ? error.recovery : error.status >= 500 && !app ? friendlyServiceError(error) : error.message;
+      errorNode.textContent = app && source === "repository"
+        ? `${message} The project “${app.app_name}” was created; fix the address and try again to import into it.`
+        : message;
       button.disabled = false;
-      button.textContent = "Continue to connect app files";
+      button.textContent = idleLabel;
+      view.querySelectorAll("[data-import-source]").forEach(item => { item.disabled = false; });
     }
-  });
+  }
+
+  render();
 }
 
 async function renderDomains() {
@@ -621,12 +720,12 @@ function renderApps() {
       ? "Open this project’s backend data tools, or create/bring an app first."
       : "Apps you build or bring to FELTUS.";
   const featureActions = feature && !noProjects
-    ? `<div class="action-row"><a class="button button-primary" href="/apps/new" data-nav>Build a new app</a><a class="button" href="/apps/import" data-nav>Bring an app</a><a class="button button-quiet" href="/apps" data-nav>All projects</a></div>`
+    ? `<div class="action-row"><a class="button button-primary" href="/apps/new" data-nav>Build a new app</a><a class="button" href="/apps/import" data-nav>Add a project</a><a class="button button-quiet" href="/apps" data-nav>All projects</a></div>`
     : "";
   const emptyDescription = feature
     ? `Create or bring an app to start using ${featureName}.`
     : "Build something with FELTUS or bring an app you already have.";
-  view.innerHTML = `<div class="main-wrap"><div class="page-heading"><p class="eyebrow">${feature ? esc(featureName) : "Workspace"}</p><h1 class="page-title">${esc(heading)}</h1><p class="page-lede">${esc(lede)}</p>${featureActions}</div>${noProjects ? `<div class="empty-state"><strong>No projects yet.</strong>${esc(emptyDescription)}<div class="action-row" style="justify-content:center"><a class="button button-primary" href="/apps/new" data-nav>Build with FELTUS</a><a class="button" href="/apps/import" data-nav>Bring an app</a></div></div>` : `<div><div class="filter-row" role="group" aria-label="Filter projects">${filters.map(filter => `<button class="filter-button ${state.filter === filter ? "active" : ""}" type="button" data-filter="${filter}" aria-pressed="${state.filter === filter}">${filter === "all" ? "All projects" : filter === "draft" ? "Drafts" : filter[0].toUpperCase() + filter.slice(1)}</button>`).join("")}</div><section class="project-list home-section">${apps.length ? apps.map(app => projectRow(app, { actions: true, feature })).join("") : `<div class="empty-state"><strong>No ${state.filter === "draft" ? "draft" : esc(state.filter)} projects</strong>Projects in this category will appear here.</div>`}</section>${deletionQueueSection()}</div>`}</div>`;
+  view.innerHTML = `<div class="main-wrap"><div class="page-heading"><p class="eyebrow">${feature ? esc(featureName) : "Workspace"}</p><h1 class="page-title">${esc(heading)}</h1><p class="page-lede">${esc(lede)}</p>${featureActions || (noProjects ? "" : `<div class="action-row"><a class="button button-primary" href="/apps/import" data-nav data-add-project>Add a project</a><a class="button" href="/apps/new" data-nav>Build a new app</a></div>`)}</div>${noProjects ? `<div class="empty-state"><strong>No projects yet.</strong>${esc(emptyDescription)}<div class="action-row" style="justify-content:center"><a class="button button-primary" href="/apps/new" data-nav>Build with FELTUS</a><a class="button" href="/apps/import" data-nav data-add-project>Add a project</a></div></div>` : `<div><div class="filter-row" role="group" aria-label="Filter projects">${filters.map(filter => `<button class="filter-button ${state.filter === filter ? "active" : ""}" type="button" data-filter="${filter}" aria-pressed="${state.filter === filter}">${filter === "all" ? "All projects" : filter === "draft" ? "Drafts" : filter[0].toUpperCase() + filter.slice(1)}</button>`).join("")}</div><section class="project-list home-section">${apps.length ? apps.map(app => projectRow(app, { actions: true, feature })).join("") : `<div class="empty-state"><strong>No ${state.filter === "draft" ? "draft" : esc(state.filter)} projects</strong>Projects in this category will appear here.</div>`}</section>${deletionQueueSection()}</div>`}</div>`;
   view.querySelectorAll("[data-filter]").forEach(button => button.addEventListener("click", () => { state.filter = button.dataset.filter; renderApps(); }));
   bindArchiveActions();
 }
@@ -1117,7 +1216,8 @@ function standaloneHeader(product, apps, app, section) {
       : `<button class="button button-quiet" type="button" data-enable-backend>Enable Data &amp; Sign-In</button>`
     : !isCode ? `<span class="cap-status">Choose a project</span>` : "";
   const connectHref = app ? `/apps/${encodeURIComponent(app.id)}/source` : "/apps/import";
-  return `<header class="standalone-header"><a class="standalone-product-title" href="${projectPath}" data-nav>${isCode ? "FELTUS CODE" : "FELTUS Backend"}</a>${switcher}<div class="standalone-header-actions">${productStatus}${isCode ? `<a class="button button-quiet" href="${connectHref}" data-nav>Connect GitHub Repo</a>` : ""}<button class="button button-primary" type="button" data-standalone-create="${product}">${isCode ? "+ New Coding Workspace" : "+ New Backend Project"}</button></div></header>`;
+  const addProjectLink = isCode ? `<a class="button button-quiet" href="/apps/import" data-nav data-add-project>Add a project</a>` : "";
+  return `<header class="standalone-header"><a class="standalone-product-title" href="${projectPath}" data-nav>${isCode ? "FELTUS CODE" : "FELTUS Backend"}</a>${switcher}<div class="standalone-header-actions">${productStatus}${addProjectLink}${isCode ? `<a class="button button-quiet" href="${connectHref}" data-nav>Connect GitHub Repo</a>` : ""}<button class="button button-primary" type="button" data-standalone-create="${product}">${isCode ? "+ New Coding Workspace" : "+ New Backend Project"}</button></div></header>`;
 }
 
 async function ensureCodeWorkspace(app) {
@@ -1157,8 +1257,8 @@ async function renderStandaloneWorkspace(route) {
     const workspace = app
       ? workspaceError
         ? `<div class="standalone-code-message"><div class="error-banner" role="alert">${esc(workspaceError)}</div><button class="button button-primary" type="button" data-retry-code-workspace>Retry workspace setup</button><a class="button button-quiet" href="/apps/${encodeURIComponent(app.id)}/source" data-nav>Connect GitHub Repo</a></div>`
-        : `<iframe title="FELTUS CODE workspace for ${esc(app.app_name)}" src="/api/code/ui?app_id=${encodeURIComponent(app.id)}&amp;embedded=1" referrerpolicy="no-referrer"></iframe>`
-      : `<div class="empty-state"><strong>No active project yet.</strong>Create a coding workspace to open FELTUS CODE, or connect an existing GitHub repository.<div class="action-row" style="justify-content:center"><button class="button button-primary" type="button" data-standalone-create="code">+ New Coding Workspace</button><a class="button" href="/apps/import" data-nav>Connect GitHub Repo</a></div></div>`;
+        : `<iframe title="FELTUS CODE workspace for ${esc(app.app_name)}" src="/api/code/ui?app_id=${encodeURIComponent(app.id)}&amp;embedded=1${new URLSearchParams(location.search).get("connect") === "folder" ? "&amp;connect=folder" : ""}" referrerpolicy="no-referrer"></iframe>`
+      : `<div class="empty-state"><strong>No active project yet.</strong>Create a coding workspace to open FELTUS CODE, or add a project from a GitHub repository or a folder on this computer.<div class="action-row" style="justify-content:center"><button class="button button-primary" type="button" data-standalone-create="code">+ New Coding Workspace</button><a class="button" href="/apps/import" data-nav data-add-project>Add a project</a></div></div>`;
     view.innerHTML = `<div class="standalone-product-shell standalone-code-shell">${standaloneHeader(product, apps, app, section)}<main class="standalone-code-content">${workspace}</main></div>`;
     view.querySelector("[data-retry-code-workspace]")?.addEventListener("click", () => renderStandaloneWorkspace(route));
     return;

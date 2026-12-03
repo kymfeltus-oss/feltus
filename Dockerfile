@@ -1,6 +1,8 @@
 FROM node:22-alpine
 
-RUN apk add --no-cache git
+# docker-cli is used only when FELTUS CODE is configured with a remote, mTLS-protected
+# Docker engine (DOCKER_HOST) for isolated validation and Preview; no daemon or socket ships.
+RUN apk add --no-cache git docker-cli
 RUN git --version
 
 ENV NODE_ENV=production \

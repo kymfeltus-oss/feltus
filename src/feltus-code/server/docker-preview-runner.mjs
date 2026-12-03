@@ -332,9 +332,24 @@ async function assertSnapshotScript(snapshot, request, runSpec) {
   }
 }
 
-async function validateWorkspace({ workspaceRoot, appId, repoRoot }) {
+async function validateWorkspace({ workspaceRoot, appId, repoRoot, linkedRoot = null }) {
   if (!APP_ID_PATTERN.test(String(appId || ""))) {
     throw runnerError("Preview requires a valid project ID.", "INVALID_PROJECT_ID", 400);
+  }
+  if (linkedRoot) {
+    // An approved local folder (validated by the server's local-folder registry) is only ever
+    // copied into the scratch snapshot; the container never mounts it directly.
+    if (comparable(repoRoot) !== comparable(linkedRoot)) {
+      throw runnerError("Preview workspace is outside this project.", "PREVIEW_WORKSPACE_UNSAFE", 409);
+    }
+    const realLinked = await fs.realpath(linkedRoot).catch(() => {
+      throw runnerError("This project's linked folder is missing.", "PREVIEW_WORKSPACE_UNAVAILABLE", 409);
+    });
+    if (comparable(realLinked) !== comparable(linkedRoot)) {
+      throw runnerError("The linked folder cannot be reached through another link.", "PREVIEW_WORKSPACE_UNSAFE", 409);
+    }
+    if (!(await fs.stat(realLinked)).isDirectory()) throw runnerError("This project's linked folder is unavailable.", "PREVIEW_WORKSPACE_UNAVAILABLE", 409);
+    return realLinked;
   }
   const base = path.resolve(workspaceRoot || "");
   const expected = path.resolve(base, appId);
@@ -530,6 +545,7 @@ export function createDockerPreviewLauncher({
   workspaceRoot,
   scratchRoot = workspaceRoot ? path.join(path.resolve(workspaceRoot), ".preview-sandboxes") : null,
   appId,
+  linkedRoot = null,
   dockerCommand = "docker",
   image = DEFAULT_IMAGE,
   spawnImpl = spawn
@@ -554,7 +570,7 @@ export function createDockerPreviewLauncher({
   }
 
   return async function launchIsolatedPreview(request) {
-    const repoRoot = await validateWorkspace({ workspaceRoot, appId, repoRoot: request?.repoRoot || request?.cwd });
+    const repoRoot = await validateWorkspace({ workspaceRoot, appId, repoRoot: request?.repoRoot || request?.cwd, linkedRoot });
     const runSpec = assertAllowedCommand(request || {});
     if (!Number.isInteger(request.port) || request.port < 1024 || request.port > 65535) {
       throw runnerError("Preview port is invalid.", "PREVIEW_PORT_INVALID", 409);

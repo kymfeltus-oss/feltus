@@ -24,10 +24,259 @@ export const WORKSPACE_TOOL_LIMITS = Object.freeze({
   readBytes: 48000,
   writeBytes: 512 * 1024,
   stagedFiles: 24,
+  stagedBytes: 2 * 1024 * 1024,
+  regexLineScanLength: 500,
+  searchTimeMs: 3000,
   commandOutput: 8000
 });
 
+// Rejects regexes with nested/stacked quantifiers or backreferences (catastrophic backtracking).
+const UNSAFE_REGEX = /\([^)]*[+*}][^)]*\)\s*[+*{]|[+*}]\s*[+*{]|\\[1-9]/;
+
+export function detectLineEnding(content) {
+  const text = String(content ?? "");
+  const crlf = (text.match(/\r\n/g) || []).length;
+  const lf = (text.match(/\n/g) || []).length - crlf;
+  return crlf > lf ? "\r\n" : "\n";
+}
+
+// Keeps a rewritten file in the original file's BOM and line-ending convention.
+export function matchFileEncoding(original, content) {
+  let next = String(content ?? "");
+  const source = String(original ?? "");
+  const hadBom = source.startsWith("\uFEFF");
+  if (hadBom && !next.startsWith("\uFEFF")) next = `\uFEFF${next}`;
+  if (!hadBom && next.startsWith("\uFEFF")) next = next.slice(1);
+  if (/\n/.test(source)) {
+    const eol = detectLineEnding(source);
+    next = next.replace(/\r?\n/g, eol);
+  }
+  return next;
+}
+
+// Separates environment problems (missing dependency/tool, network) from code defects.
+export function classifyValidationFailure(output) {
+  const text = String(output ?? "");
+  if (/Cannot find (?:module|package) ['"](?![.\/])|ERR_MODULE_NOT_FOUND[\s\S]*node_modules|command not found|is not recognized as an internal or external command|spawn \S+ ENOENT|Missing script:|missing script|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|npm ERR! network/i.test(text)) return "environment";
+  return "implementation";
+}
+
 const EXCLUDED_SEGMENTS = new Set([".git", "node_modules", ".feltus-code-backups"]);
+
+// ---------------------------------------------------------------------------
+// Tolerant agent-response extraction for local models.
+//
+// Small Ollama models (e.g. qwen2.5-coder 1.5b/7b) often wrap the protocol JSON in prose
+// or markdown fences, use another tool-call dialect, or alias tool and argument names.
+// These helpers recover the intended decision. They only change how the response is
+// read: every call still runs through the same guarded workspace tools.
+// ---------------------------------------------------------------------------
+
+const TOOL_NAME_ALIASES = Object.freeze({
+  ls: "list_files", list: "list_files", listfiles: "list_files", list_dir: "list_files", list_directory: "list_files", list_files_in_directory: "list_files",
+  search: "search_code", grep: "search_code", find: "search_code", search_files: "search_code", searchcode: "search_code", code_search: "search_code",
+  read: "read_file", readfile: "read_file", open_file: "read_file", cat: "read_file", view_file: "read_file", get_file: "read_file",
+  edit: "edit_file", editfile: "edit_file", replace: "edit_file", str_replace: "edit_file", replace_in_file: "edit_file", modify_file: "edit_file", update_file: "edit_file",
+  write: "write_file", writefile: "write_file", create_file: "write_file", save_file: "write_file", createfile: "write_file",
+  delete: "delete_file", deletefile: "delete_file", remove_file: "delete_file", rm: "delete_file",
+  run: "run_command", runcommand: "run_command", run_task: "run_command", exec: "run_command", execute: "run_command", shell: "run_command", bash: "run_command", command: "run_command"
+});
+const FINAL_ACTION_NAMES = new Set(["final", "finish", "finished", "done", "complete", "completed", "answer", "final_answer", "respond", "reply", "stop", "end"]);
+const PATH_ALIASES = ["path", "file", "filepath", "file_path", "filename", "file_name", "target", "target_file"];
+const TOOL_ARGUMENT_ALIASES = Object.freeze({
+  list_files: { dir: ["dir", "directory", "folder", "path"], depth: ["depth", "max_depth"] },
+  search_code: { query: ["query", "pattern", "q", "text", "search", "term", "keyword"], path: ["path", "dir", "directory", "folder"], regex: ["regex", "is_regex"] },
+  read_file: { path: PATH_ALIASES, start_line: ["start_line", "start", "from", "line_start", "startline"], end_line: ["end_line", "end", "to", "line_end", "endline"] },
+  edit_file: { path: PATH_ALIASES, old_text: ["old_text", "old", "old_str", "old_string", "search", "find", "original", "before"], new_text: ["new_text", "new", "new_str", "new_string", "replace", "replacement", "updated", "after"] },
+  write_file: { path: PATH_ALIASES, content: ["content", "contents", "text", "code", "body", "data", "file_content"] },
+  delete_file: { path: PATH_ALIASES },
+  run_command: { task_or_cmd: ["task_or_cmd", "task", "cmd", "command", "script", "name"] }
+});
+const PRIMARY_ARGUMENT = Object.freeze({ list_files: "dir", search_code: "query", read_file: "path", delete_file: "path", run_command: "task_or_cmd" });
+const THOUGHT_KEYS = ["thought", "thoughts", "reasoning", "thinking", "explanation", "analysis", "plan"];
+const CALL_ARGUMENT_KEYS = ["arguments", "args", "parameters", "params", "input", "action_input", "tool_input"];
+
+function parseLenientJson(text) {
+  const source = String(text ?? "").replace(/^﻿/, "").trim();
+  if (!source) return undefined;
+  for (const candidate of [source, source.replace(/,\s*([}\]])/g, "$1")]) {
+    try { return JSON.parse(candidate); } catch {}
+  }
+  return undefined;
+}
+
+// Balanced top-level `{…}` / `[…]` spans, string-aware so braces inside JSON strings
+// do not end the span early.
+function balancedJsonSpans(text, limit = 8) {
+  const spans = [];
+  const value = String(text ?? "");
+  for (let start = 0; start < value.length && spans.length < limit; start += 1) {
+    const open = value[start];
+    if (open !== "{" && open !== "[") continue;
+    const close = open === "{" ? "}" : "]";
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let index = start; index < value.length; index += 1) {
+      const character = value[index];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (character === "\\") escaped = true;
+        else if (character === "\"") inString = false;
+        continue;
+      }
+      if (character === "\"") inString = true;
+      else if (character === open) depth += 1;
+      else if (character === close) {
+        depth -= 1;
+        if (depth === 0) {
+          spans.push(value.slice(start, index + 1));
+          start = index;
+          break;
+        }
+      }
+    }
+  }
+  return spans;
+}
+
+function canonicalToolName(name) {
+  const key = String(name ?? "").trim().replace(/^(?:functions?|tools?)[.:]/i, "").replace(/[\s-]+/g, "_").toLowerCase();
+  if (WORKSPACE_TOOL_NAMES.includes(key)) return key;
+  return TOOL_NAME_ALIASES[key] || TOOL_NAME_ALIASES[key.replace(/_/g, "")] || key;
+}
+
+function normalizeToolArguments(name, rawArguments) {
+  let args = rawArguments;
+  if (typeof args === "string") {
+    const parsed = parseLenientJson(args);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed;
+    else if (PRIMARY_ARGUMENT[name] && args.trim()) args = { [PRIMARY_ARGUMENT[name]]: args.trim() };
+    else args = {};
+  }
+  if (!args || typeof args !== "object" || Array.isArray(args)) args = {};
+  const aliases = TOOL_ARGUMENT_ALIASES[name];
+  if (!aliases) return { ...args };
+  const normalized = { ...args };
+  for (const [canonical, candidates] of Object.entries(aliases)) {
+    if (normalized[canonical] !== undefined) continue;
+    const alias = candidates.find(candidate => args[candidate] !== undefined);
+    if (alias) normalized[canonical] = args[alias];
+  }
+  return normalized;
+}
+
+function thoughtOf(value) {
+  const key = THOUGHT_KEYS.find(candidate => typeof value?.[candidate] === "string" && value[candidate].trim());
+  return key ? value[key].slice(0, 2000) : "";
+}
+
+function finalSummary(value) {
+  if (typeof value === "string") return value;
+  if (!value || typeof value !== "object") return "";
+  for (const key of ["summary", "message", "answer", "content", "text", "result", "response", "output"]) {
+    if (typeof value[key] === "string" && value[key].trim()) return value[key];
+  }
+  return "";
+}
+
+function finalDecision(thought, source, title = "", noChangesNeeded = false) {
+  return { thought, final: { summary: String(source || "Agent turn complete.").slice(0, 3000), title: String(title || "").slice(0, 240), ...(noChangesNeeded ? { no_changes_needed: true } : {}) } };
+}
+
+function callFromObject(call, index) {
+  if (!call || typeof call !== "object" || Array.isArray(call)) return null;
+  const fn = call.function && typeof call.function === "object" ? call.function : null;
+  const rawName = fn?.name ?? call.name ?? call.tool ?? call.tool_name ?? (typeof call.action === "string" ? call.action : undefined) ?? (typeof call.function === "string" ? call.function : undefined);
+  if (typeof rawName !== "string" || !rawName.trim()) {
+    // `{ "read_file": { "path": "…" } }`
+    const keys = Object.keys(call).filter(key => !THOUGHT_KEYS.includes(key) && key !== "id");
+    if (keys.length === 1 && WORKSPACE_TOOL_NAMES.includes(canonicalToolName(keys[0]))) {
+      const name = canonicalToolName(keys[0]);
+      return { id: `call-${index + 1}`, name, arguments: normalizeToolArguments(name, call[keys[0]]) };
+    }
+    return null;
+  }
+  const name = canonicalToolName(rawName);
+  const argumentKey = CALL_ARGUMENT_KEYS.find(key => (fn || call)[key] !== undefined);
+  let rawArguments = argumentKey ? (fn || call)[argumentKey] : undefined;
+  if (rawArguments === undefined) {
+    // Flat shape: `{ "tool": "read_file", "path": "…" }`
+    const reserved = new Set(["id", "name", "tool", "tool_name", "action", "function", "type", ...THOUGHT_KEYS]);
+    rawArguments = Object.fromEntries(Object.entries(call).filter(([key]) => !reserved.has(key)));
+  }
+  return {
+    id: String(call.id || `call-${index + 1}`).replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 60) || `call-${index + 1}`,
+    name,
+    arguments: normalizeToolArguments(name, rawArguments)
+  };
+}
+
+// Normalizes one parsed value into { thought, calls } or { thought, final }, or null.
+export function normalizeAgentDecision(value, { maxCalls = 6 } = {}) {
+  if (Array.isArray(value)) value = { tool_calls: value };
+  if (!value || typeof value !== "object") return null;
+  const thought = thoughtOf(value);
+
+  if (value.final !== undefined && value.final !== null && value.final !== false) {
+    return finalDecision(thought, finalSummary(value.final) || finalSummary(value), value.final?.title || value.title, value.final?.no_changes_needed === true || value.no_changes_needed === true);
+  }
+  if (value.done === true || value.complete === true || value.finished === true) {
+    const summary = finalSummary(value);
+    if (summary) return finalDecision(thought, summary, value.title);
+  }
+
+  const listKey = ["tool_calls", "toolCalls", "calls", "tools", "actions", "steps"].find(key => Array.isArray(value[key]) && value[key].length);
+  const singleKey = ["tool_call", "toolCall", "call", "function_call", "functionCall"].find(key => value[key] && typeof value[key] === "object");
+  const rawCalls = listKey ? value[listKey] : singleKey ? [value[singleKey]] : [value];
+
+  const calls = [];
+  for (const [index, rawCall] of rawCalls.slice(0, maxCalls).entries()) {
+    const actionName = String(rawCall?.action ?? rawCall?.name ?? rawCall?.tool ?? rawCall?.function?.name ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+    if (FINAL_ACTION_NAMES.has(actionName)) {
+      if (calls.length) break;
+      const args = rawCall.action_input ?? rawCall.arguments ?? rawCall.args ?? rawCall.input;
+      return finalDecision(thought || thoughtOf(rawCall), finalSummary(typeof args === "string" ? parseLenientJson(args) ?? args : args) || finalSummary(rawCall), rawCall.title);
+    }
+    const call = callFromObject(rawCall, index);
+    if (call) calls.push(call);
+  }
+  if (!calls.length) return null;
+  return { thought: thought || thoughtOf(rawCalls[0]), calls };
+}
+
+function nativeToolCalls(completion) {
+  const message = completion?.message && typeof completion.message === "object" ? completion.message : null;
+  const calls = completion?.tool_calls || message?.tool_calls;
+  if (Array.isArray(calls) && calls.length) return { tool_calls: calls };
+  const functionCall = completion?.function_call || message?.function_call;
+  if (functionCall && typeof functionCall === "object") return { tool_calls: [functionCall] };
+  return null;
+}
+
+// Extracts the agent decision from a model completion. Tries, in order: native tool calls
+// from the gateway, the whole response as JSON, markdown fenced blocks, then balanced JSON
+// objects embedded in prose. Returns { thought, calls | final, source } or null.
+export function extractAgentDecision(completion, { maxCalls = 6 } = {}) {
+  const native = nativeToolCalls(completion);
+  if (native) {
+    const decision = normalizeAgentDecision(native, { maxCalls });
+    if (decision) return { ...decision, source: "native" };
+  }
+  const text = String(completion?.content ?? completion?.response ?? completion?.message?.content ?? "");
+  const candidates = [{ source: "json", text }];
+  for (const match of text.matchAll(/```[ \t]*([A-Za-z0-9_-]*)[^\n]*\n([\s\S]*?)```/g)) candidates.push({ source: "fenced", text: match[2] });
+  const unterminatedFence = /```[ \t]*[A-Za-z0-9_-]*[^\n]*\n([\s\S]*)$/.exec(text);
+  if (unterminatedFence) candidates.push({ source: "fenced", text: unterminatedFence[1] });
+  for (const span of balancedJsonSpans(text)) candidates.push({ source: "embedded", text: span });
+  for (const candidate of candidates) {
+    const parsed = parseLenientJson(candidate.text);
+    if (parsed === undefined) continue;
+    const decision = normalizeAgentDecision(parsed, { maxCalls });
+    if (decision) return { ...decision, source: candidate.source };
+  }
+  return null;
+}
 
 function toolError(message, code) {
   return Object.assign(new Error(message), { code, toolError: true });
@@ -72,7 +321,7 @@ function htmlLocalAssets(htmlPath, content) {
 // Edits are staged in an in-memory overlay so nothing is written to disk until the
 // approval mode allows the whole turn to be applied through applyChangeSet (one backup,
 // one undo token). Commands run only through the allowlisted, isolated task runner.
-export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ repoRoot }), listTasks, runCommand, signal } = {}) {
+export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ repoRoot }), listTasks, runCommand, signal, changeSetId = null } = {}) {
   if (!repoRoot) throw new Error("Workspace tools require a repository root.");
   const staged = new Map();
   let version = 0;
@@ -110,6 +359,21 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
     try { workspacePath(entryPath); return true; } catch { return false; }
   }
 
+  function stagedBytes(excludePath = null) {
+    let total = 0;
+    for (const [stagedPath, entry] of staged) {
+      if (stagedPath !== excludePath && typeof entry.content === "string") total += Buffer.byteLength(entry.content);
+    }
+    return total;
+  }
+
+  // Stable, revision-aware identity of the staged overlay; validation results are bound to it.
+  function revision() {
+    if (!staged.size) return "empty";
+    const entries = [...staged].sort(([a], [b]) => a.localeCompare(b)).map(([stagedPath, entry]) => [stagedPath, entry.type, entry.before_sha256 || null, entry.content === null ? null : sha256Text(entry.content)]);
+    return sha256Text(JSON.stringify(entries));
+  }
+
   async function list_files({ dir = ".", depth = 2 } = {}) {
     const root = workspacePath(dir, { allowRoot: true });
     const maxDepth = Math.min(Math.max(Number(depth) || 1, 1), WORKSPACE_TOOL_LIMITS.listDepth);
@@ -142,9 +406,12 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
       throw toolError(`Search query must contain 1 to ${WORKSPACE_TOOL_LIMITS.queryLength} characters.`, "INVALID_SEARCH_QUERY");
     }
     let matcher;
+    let scanLength = WORKSPACE_TOOL_LIMITS.lineScanLength;
     if (regex === true) {
+      if (UNSAFE_REGEX.test(text)) throw toolError("Search regex uses nested or repeated quantifiers that can run unbounded; simplify it.", "UNSAFE_SEARCH_REGEX");
       try { matcher = new RegExp(text, "i"); }
       catch { throw toolError("Search regex is invalid.", "INVALID_SEARCH_QUERY"); }
+      scanLength = WORKSPACE_TOOL_LIMITS.regexLineScanLength;
     } else {
       const needle = text.toLowerCase();
       matcher = { test: line => line.toLowerCase().includes(needle) };
@@ -173,14 +440,16 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
       }
     }
     const matches = [];
+    const deadline = Date.now() + WORKSPACE_TOOL_LIMITS.searchTimeMs;
     for (const filePath of files) {
       if (signal?.aborted) throw toolError("Agent request was cancelled.", "REQUEST_CANCELLED");
+      if (Date.now() > deadline) { truncated = true; break; }
       let file;
       try { file = await currentFile(filePath); } catch { continue; }
       if (Buffer.byteLength(file.content) > WORKSPACE_TOOL_LIMITS.searchFileBytes) continue;
       const lines = file.content.split(/\r?\n/);
       for (let index = 0; index < lines.length; index += 1) {
-        if (matcher.test(lines[index].slice(0, WORKSPACE_TOOL_LIMITS.lineScanLength))) {
+        if (matcher.test(lines[index].slice(0, scanLength))) {
           matches.push({ path: filePath, line: index + 1, snippet: lines[index].trim().slice(0, 240) });
           if (matches.length >= WORKSPACE_TOOL_LIMITS.searchResults) { truncated = true; break; }
         }
@@ -203,24 +472,36 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
       content = content.slice(0, WORKSPACE_TOOL_LIMITS.readBytes);
       truncated = true;
     }
-    return { path: relativePath, start_line: start, end_line: end, total_lines: lines.length, staged: file.staged, truncated, content };
+    return { path: relativePath, start_line: start, end_line: end, total_lines: lines.length, staged: file.staged, truncated, line_endings: detectLineEnding(file.content) === "\r\n" ? "crlf" : "lf", revision: version, content };
   }
 
   async function stage(relativePath, nextContent) {
-    const content = String(nextContent ?? "");
+    let content = String(nextContent ?? "");
     if (Buffer.byteLength(content) > WORKSPACE_TOOL_LIMITS.writeBytes) throw toolError("File content exceeds the agent write limit.", "FILE_TOO_LARGE");
     if (looksLikePlaceholderImplementation(content)) {
       throw toolError(`Rejected placeholder implementation for ${relativePath}. Write the complete working source instead of TODOs, stubs, empty handlers, or ellipses.`, "AI_CHANGE_SET_PLACEHOLDER_RESPONSE");
     }
     const existing = staged.get(relativePath);
     const disk = existing ? null : await diskFile(relativePath);
-    if (!existing && !disk && staged.size >= WORKSPACE_TOOL_LIMITS.stagedFiles) {
-      throw toolError(`A single agent turn may change at most ${WORKSPACE_TOOL_LIMITS.stagedFiles} files.`, "AGENT_CHANGE_LIMIT");
-    }
-    const previous = existing ? (existing.type === "delete" ? null : existing.content) : disk?.content ?? null;
     const base = existing || (disk
       ? { type: "update", before_sha256: disk.sha256, before_content: disk.content }
       : { type: "create", before_sha256: null, before_content: null });
+    // Preserve the original file's encoding markers: BOM and line-ending style.
+    if (typeof base.before_content === "string") content = matchFileEncoding(base.before_content, content);
+    const previous = existing ? (existing.type === "delete" ? null : existing.content) : disk?.content ?? null;
+    if (base.before_content !== null && base.before_content !== undefined && content === base.before_content) {
+      if (existing) { staged.delete(relativePath); version += 1; }
+      return { path: relativePath, type: "none", no_op: true, message: "The resulting content equals the original file; nothing is staged for it." };
+    }
+    if (previous !== null && content === previous) {
+      return { path: relativePath, type: existing?.type || base.type, no_op: true, message: "The file already has this content; nothing changed." };
+    }
+    if (!existing && staged.size >= WORKSPACE_TOOL_LIMITS.stagedFiles) {
+      throw toolError(`A single agent turn may change at most ${WORKSPACE_TOOL_LIMITS.stagedFiles} files.`, "AGENT_CHANGE_LIMIT");
+    }
+    if (stagedBytes(relativePath) + Buffer.byteLength(content) > WORKSPACE_TOOL_LIMITS.stagedBytes) {
+      throw toolError(`Staged changes would exceed the ${WORKSPACE_TOOL_LIMITS.stagedBytes} byte limit for one execution.`, "AGENT_CHANGE_LIMIT");
+    }
     const type = base.type === "delete" ? "update" : base.type;
     staged.set(relativePath, { ...base, type, content });
     version += 1;
@@ -240,7 +521,8 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
       added: preview.added,
       removed: preview.removed,
       diff: preview.diff,
-      previous_changed: previous !== content,
+      previous_changed: true,
+      revision: version,
       warnings
     };
   }
@@ -250,11 +532,22 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
     if (typeof old_text !== "string" || !old_text) throw toolError("edit_file requires a non-empty old_text copied exactly from read_file.", "INVALID_EDIT");
     if (typeof new_text !== "string") throw toolError("edit_file requires new_text.", "INVALID_EDIT");
     const file = await currentFile(relativePath);
-    const occurrences = file.content.split(old_text).length - 1;
-    if (occurrences === 0) throw toolError(`old_text was not found in ${relativePath}. Read the file again and copy the exact text.`, "EDIT_TEXT_NOT_FOUND");
-    if (occurrences > 1) throw toolError(`old_text matches ${occurrences} locations in ${relativePath}. Include more surrounding lines so it is unique.`, "EDIT_TEXT_AMBIGUOUS");
-    const index = file.content.indexOf(old_text);
-    return stage(relativePath, `${file.content.slice(0, index)}${new_text}${file.content.slice(index + old_text.length)}`);
+    // read_file shows LF lines; adapt the edit to the file's own line endings so multi-line
+    // edits match CRLF files. Only line endings are adapted, never other whitespace.
+    const fileEol = detectLineEnding(file.content);
+    const candidates = [[old_text, new_text]];
+    const adaptedOld = old_text.replace(/\r?\n/g, fileEol);
+    if (adaptedOld !== old_text) candidates.push([adaptedOld, new_text.replace(/\r?\n/g, fileEol)]);
+    for (const [oldCandidate, newCandidate] of candidates) {
+      const occurrences = file.content.split(oldCandidate).length - 1;
+      if (occurrences > 1) throw toolError(`old_text matches ${occurrences} locations in ${relativePath}. Include more surrounding lines so it is unique.`, "EDIT_TEXT_AMBIGUOUS");
+      if (occurrences === 1) {
+        if (oldCandidate === newCandidate) return { path: relativePath, type: "none", no_op: true, message: "old_text and new_text are identical; nothing changed." };
+        const index = file.content.indexOf(oldCandidate);
+        return stage(relativePath, `${file.content.slice(0, index)}${newCandidate}${file.content.slice(index + oldCandidate.length)}`);
+      }
+    }
+    throw toolError(`old_text was not found in ${relativePath}. Read the file again and copy the exact text.`, "EDIT_TEXT_NOT_FOUND");
   }
 
   async function write_file({ path: filePath, content } = {}) {
@@ -269,13 +562,17 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
     if (existing?.type === "create") {
       staged.delete(relativePath);
       version += 1;
-      return { path: relativePath, type: "delete", unstaged_create: true };
+      return { path: relativePath, type: "delete", unstaged_create: true, revision: version };
     }
+    if (existing?.type === "delete") return { path: relativePath, type: "delete", no_op: true, message: "Already staged for deletion." };
     const disk = existing ? { content: existing.before_content, sha256: existing.before_sha256 } : await diskFile(relativePath);
     if (!disk) throw toolError(`File not found: ${relativePath}`, "ENOENT");
+    if (!existing && staged.size >= WORKSPACE_TOOL_LIMITS.stagedFiles) {
+      throw toolError(`A single agent turn may change at most ${WORKSPACE_TOOL_LIMITS.stagedFiles} files.`, "AGENT_CHANGE_LIMIT");
+    }
     staged.set(relativePath, { type: "delete", before_sha256: disk.sha256, before_content: disk.content, content: null });
     version += 1;
-    return { path: relativePath, type: "delete", ...unifiedDiffPreview(disk.content, null, relativePath), requires_confirmation: true };
+    return { path: relativePath, type: "delete", ...unifiedDiffPreview(disk.content, null, relativePath), requires_confirmation: true, revision: version };
   }
 
   async function resolveTask(taskOrCommand) {
@@ -284,27 +581,39 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
     const available = Array.isArray(catalog.tasks) ? catalog.tasks : [];
     if (!requested) return { task: catalog.default_task || null, catalog };
     const normalized = requested.replace(/\s+/g, " ");
-    const npmScript = /^npm (?:run )?([A-Za-z0-9:_-]+)$/.exec(normalized)?.[1];
-    const candidates = [normalized, npmScript ? `npm-${npmScript.replaceAll(":", "-")}` : null, npmScript === "test" ? "npm-test" : null].filter(Boolean);
+    const npmScript = /^(?:npm|pnpm|yarn) (?:run )?([A-Za-z0-9:_-]+)$/.exec(normalized)?.[1];
+    const bare = /^[A-Za-z0-9:_-]+$/.test(normalized) ? normalized : null;
+    const candidates = [
+      normalized,
+      npmScript ? `npm-${npmScript.replaceAll(":", "-")}` : null,
+      bare ? `npm-${bare.replaceAll(":", "-")}` : null
+    ].filter(Boolean);
     return { task: candidates.find(candidate => available.includes(candidate)) || null, catalog, requested };
   }
 
-  function changeSet(summary = "FELTUS CODE agent changes") {
+  function operationId(relativePath) {
+    return `op-${sha256Text(relativePath).slice(0, 16)}`;
+  }
+
+  function changeSet(summary = "FELTUS CODE agent changes", { only = null } = {}) {
     if (!staged.size) return null;
-    let index = 0;
-    const operations = [...staged].map(([relativePath, entry]) => {
-      index += 1;
-      return {
-        id: `agent-${index}`,
+    const operations = [...staged]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .filter(([relativePath]) => !only || only.includes(operationId(relativePath)))
+      .map(([relativePath, entry]) => ({
+        id: operationId(relativePath),
         type: entry.type,
         path: relativePath,
         ...(entry.type === "delete" ? {} : { content: entry.content }),
         ...(entry.type === "create" ? {} : { before_sha256: entry.before_sha256 }),
         reason: "Edited by the FELTUS CODE agent loop",
         agent: "code-agent"
-      };
-    });
-    return normalizeChangeSet({ summary: String(summary || "FELTUS CODE agent changes").slice(0, 2000), operations });
+      }));
+    if (!operations.length) return null;
+    return {
+      ...normalizeChangeSet({ id: changeSetId || `staged-${revision().slice(0, 16)}`, summary: String(summary || "FELTUS CODE agent changes").slice(0, 2000), operations }),
+      revision: revision()
+    };
   }
 
   async function run_command({ task_or_cmd } = {}) {
@@ -314,6 +623,7 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
         task: null,
         requested: resolved.requested || null,
         code: null,
+        status: "not_allowed",
         stdout: "",
         stderr: "",
         error: "TASK_NOT_ALLOWED",
@@ -323,24 +633,34 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
     }
     if (typeof runCommand !== "function") throw toolError("The isolated task runner is unavailable.", "TASK_UNAVAILABLE");
     const pending = changeSet();
+    const atRevision = revision();
     let result;
     try {
       result = await runCommand({ task: resolved.task, changeSet: pending, signal });
     } catch (error) {
-      if (["MISSING_LOCAL_ASSET", "AI_CHANGE_SET_PLACEHOLDER_RESPONSE", "EDIT_CONFLICT", "INVALID_CHANGE_SET"].includes(error?.code)) {
-        result = { task: resolved.task, code: 1, stdout: "", stderr: error.message, error_code: error.code };
-      } else if (error?.code === "TASK_UNAVAILABLE") {
-        result = { task: resolved.task, code: null, stdout: "", stderr: error.message, skipped: true };
+      if (error?.code === "REQUEST_CANCELLED" || error?.name === "AbortError") {
+        result = { task: resolved.task, code: null, stdout: "", stderr: "Validation was interrupted.", status: "interrupted" };
+      } else if (["MISSING_LOCAL_ASSET", "AI_CHANGE_SET_PLACEHOLDER_RESPONSE", "EDIT_CONFLICT", "INVALID_CHANGE_SET"].includes(error?.code)) {
+        result = { task: resolved.task, code: 1, stdout: "", stderr: error.message, error_code: error.code, status: "failed" };
+      } else if (["TASK_UNAVAILABLE", "TASK_SANDBOX_UNAVAILABLE"].includes(error?.code)) {
+        result = { task: resolved.task, code: null, stdout: "", stderr: error.message, skipped: true, status: "unavailable", error_code: error.code };
       } else {
         throw error;
       }
     }
+    const code = Number.isInteger(result.code) ? result.code : null;
+    const stdout = tail(result.stdout, WORKSPACE_TOOL_LIMITS.commandOutput);
+    const stderr = tail(result.stderr, WORKSPACE_TOOL_LIMITS.commandOutput);
+    const status = result.status || (result.skipped ? "skipped" : code === 0 ? "passed" : code === null ? "interrupted" : "failed");
     return {
       task: result.task || resolved.task,
-      code: Number.isInteger(result.code) ? result.code : null,
-      skipped: result.skipped === true,
-      stdout: tail(result.stdout, WORKSPACE_TOOL_LIMITS.commandOutput),
-      stderr: tail(result.stderr, WORKSPACE_TOOL_LIMITS.commandOutput),
+      code,
+      status,
+      skipped: result.skipped === true || status === "skipped" || status === "unavailable",
+      stdout,
+      stderr,
+      revision: atRevision,
+      ...(status === "failed" ? { failure_kind: classifyValidationFailure(`${stdout}\n${stderr}`) } : {}),
       ...(result.error_code ? { error_code: result.error_code } : {}),
       isolated: true
     };
@@ -348,13 +668,36 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
 
   async function verifyStaged() {
     const pending = changeSet();
-    if (!pending) return { ok: true };
+    if (!pending) return { ok: true, revision: revision() };
     try {
       await reviewChangeSet({ repoRoot, changeSet: pending });
-      return { ok: true };
+      return { ok: true, revision: revision() };
     } catch (error) {
-      return { ok: false, code: error?.code || "INVALID_CHANGE_SET", message: redactSecrets(String(error?.message || "Staged changes failed validation.")) };
+      return { ok: false, revision: revision(), code: error?.code || "INVALID_CHANGE_SET", message: redactSecrets(String(error?.message || "Staged changes failed validation.")) };
     }
+  }
+
+  // Durable checkpoint support: the staged overlay is serializable and restorable.
+  function snapshot() {
+    return {
+      version,
+      revision: revision(),
+      staged: [...staged].map(([stagedPath, entry]) => ({ path: stagedPath, type: entry.type, before_sha256: entry.before_sha256 || null, content: entry.content, before_content: entry.before_content ?? null }))
+    };
+  }
+
+  // Restores a checkpointed overlay after confirming every original file is unchanged.
+  async function restore(state) {
+    const conflicts = [];
+    staged.clear();
+    for (const entry of Array.isArray(state?.staged) ? state.staged : []) {
+      const relativePath = workspacePath(entry.path);
+      const disk = await diskFile(relativePath).catch(() => null);
+      if (entry.type === "create" ? Boolean(disk) : !disk || disk.sha256 !== entry.before_sha256) conflicts.push(relativePath);
+      staged.set(relativePath, { type: entry.type, before_sha256: entry.before_sha256 || null, before_content: entry.before_content ?? null, content: entry.type === "delete" ? null : String(entry.content ?? "") });
+    }
+    version = Math.max(Number(state?.version) || 0, staged.size);
+    return { conflicts, revision: revision() };
   }
 
   const handlers = { list_files, search_code, read_file, edit_file, write_file, delete_file, run_command };
@@ -369,6 +712,10 @@ export function createWorkspaceTools({ repoRoot, fileTools = createFileTools({ r
     changeSet,
     verifyStaged,
     resolveTask,
+    revision,
+    snapshot,
+    restore,
+    operationId,
     stagedPaths: () => [...staged.keys()],
     get version() { return version; }
   };

@@ -9,7 +9,7 @@ const APP_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]
 const SEED_MARKER = ".feltus-local-seed.json";
 const MAX_SOURCE_FILES = 15000;
 const MAX_SOURCE_BYTES = 250 * 1024 * 1024;
-const EXCLUDED_PARTS = new Set([
+export const EXCLUDED_PARTS = new Set([
   ".git", ".hg", ".svn", ".feltus-storage", ".preview-sandboxes",
   "node_modules", "bower_components", "vendor", "dist", "build", "out",
   ".next", ".nuxt", ".output", ".svelte-kit", ".angular", ".cache",
@@ -26,17 +26,17 @@ function seedError(message, code, status = 409) {
   return Object.assign(new Error(message), { code, status });
 }
 
-function comparable(value) {
+export function comparable(value) {
   const resolved = path.resolve(value);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-function isInside(root, candidate) {
+export function isInside(root, candidate) {
   const relative = path.relative(path.resolve(root), path.resolve(candidate));
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 }
 
-function isSamePath(left, right) {
+export function isSamePath(left, right) {
   return comparable(left) === comparable(right);
 }
 
@@ -61,7 +61,7 @@ function sourceDirectoryName(value) {
   return normalized;
 }
 
-async function canonicalDirectory(directory, code, message) {
+export async function canonicalDirectory(directory, code, message) {
   const absolute = path.resolve(directory || "");
   const entry = await fs.lstat(absolute).catch(error => {
     if (error?.code === "ENOENT") throw seedError(message, code, 404);
@@ -339,6 +339,57 @@ export async function seedLocalCodeWorkspace({
       source_path: relativeSource,
       baseline_commit: baselineCommit
     };
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }).catch(() => {});
+  }
+}
+
+// True only for a private workspace that holds nothing yet: no files besides Git metadata and no
+// commits. Anything else belongs to the user and is never replaced by an import.
+async function isEmptyInitializedWorkspace(target) {
+  const entries = await fs.readdir(target).catch(error => (error?.code === "ENOENT" ? null : Promise.reject(error)));
+  if (entries === null) return true;
+  // The CODE UI initializes an empty repository on first open, and a lock or execution record may
+  // create the backup folder; neither is user content while there are no files and no commits.
+  if (entries.some(name => name !== ".git" && name !== ".feltus-code-backups")) return false;
+  if (!entries.length) return true;
+  try {
+    await createGitTools({ repoRoot: target }).head();
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+// Copies an already-approved directory (for example a fresh clone in FELTUS's own import area)
+// into a project's private workspace with a baseline commit. Uses the same exclusions, size limits,
+// and symlink refusal as development seeding, and never overwrites a workspace with content.
+export async function populateWorkspaceFromDirectory({ appId, sourceDirectory, workspaceRoot, source = {} } = {}) {
+  if (!APP_ID_PATTERN.test(String(appId || ""))) {
+    throw seedError("A valid FELTUS app is required to import into its private workspace.", "INVALID_PROJECT_ID", 400);
+  }
+  const privateRoot = await canonicalDirectory(workspaceRoot, "CODE_WORKSPACE_ROOT_UNAVAILABLE", "The private FELTUS CODE workspace root is unavailable.");
+  const realSource = await canonicalDirectory(sourceDirectory, "IMPORT_SOURCE_UNAVAILABLE", "The imported files are unavailable.");
+  const target = path.join(privateRoot, appId);
+  if (!(await isEmptyInitializedWorkspace(target))) {
+    throw seedError("This project already has files. Import into a new project so nothing is overwritten.", "WORKSPACE_NOT_EMPTY", 409);
+  }
+  const staging = path.join(privateRoot, `.fseed-${randomUUID().replaceAll("-", "")}`);
+  await fs.mkdir(staging, { mode: 0o700 });
+  try {
+    const copiedFiles = await copyApprovedProject(realSource, staging);
+    const git = createGitTools({ repoRoot: staging });
+    await git.initialize();
+    const baselineCommit = await stageAndCommitBaseline(git, copiedFiles.map(file => file.relativePath));
+    await fs.writeFile(path.join(staging, ".git", "feltus-import.json"), JSON.stringify({ version: 1, ...source, imported_file_count: copiedFiles.length, baseline_commit: baselineCommit }), { flag: "wx", mode: 0o600 });
+    // Re-check just before the swap; a concurrent writer must not lose its files.
+    if (!(await isEmptyInitializedWorkspace(target))) {
+      throw seedError("This project already has files. Import into a new project so nothing is overwritten.", "WORKSPACE_NOT_EMPTY", 409);
+    }
+    await fs.rm(target, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
+    await renameSeedDirectory(staging, target);
+    await createGitTools({ repoRoot: target }).status();
+    return { imported_file_count: copiedFiles.length, baseline_commit: baselineCommit };
   } finally {
     await fs.rm(staging, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }).catch(() => {});
   }

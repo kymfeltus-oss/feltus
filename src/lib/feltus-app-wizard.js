@@ -213,7 +213,15 @@ export function createAppWizardHandler({ tableRequest, readBody, getUser, rpcReq
           respond(res, 400, { error: "Choose a supported standalone FELTUS product." });
           return true;
         }
-        if (creationPath === "existing_application" && !isGithubIntegrationConfigured(env)) {
+        // An existing app's files can come from a GitHub account connection (needs the GitHub
+        // sign-in app), a repository address (public repositories need no sign-in), or a folder on
+        // the user's computer. Only the account connection depends on GitHub integration settings.
+        const importSource = body.import_source ?? "github_account";
+        if (creationPath === "existing_application" && !["github_account", "repository_url", "local_folder"].includes(importSource)) {
+          respond(res, 400, { error: "Choose a supported way to bring your app files." });
+          return true;
+        }
+        if (creationPath === "existing_application" && importSource === "github_account" && !isGithubIntegrationConfigured(env)) {
           respond(res, 503, { error: "GitHub connection is unavailable right now.", error_code: "GITHUB_INTEGRATION_UNAVAILABLE" });
           return true;
         }
@@ -231,6 +239,7 @@ export function createAppWizardHandler({ tableRequest, readBody, getUser, rpcReq
         const productSetupData = {
           ...setupData,
           product_path: creationPath,
+          ...(creationPath === "existing_application" ? { import_source: importSource } : {}),
           infrastructure,
           ...(standaloneProduct ? { standalone_product: standaloneProduct } : {}),
           ...(standaloneProduct === "backend"

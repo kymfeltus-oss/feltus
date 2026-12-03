@@ -13,6 +13,8 @@ export const DEFAULT_TASKS = Object.freeze({
   "git-status": { command: "git", args: ["status", "--short", "--branch"] },
   "git-diff": { command: "git", args: ["diff", "--no-ext-diff"] },
   "npm-check": { command: "npm", args: ["run", "check"] },
+  "npm-test": { command: "npm", args: ["test"] },
+  "npm-build": { command: "npm", args: ["run", "build"] },
   "npm-test-core": { command: "npm", args: ["run", "test:core"] },
   "npm-regression": { command: "npm", args: ["run", "regression"] },
   "compose-config": { command: "docker", args: ["compose", "--env-file", ".env.example", "--file", "compose.production.yaml", "config", "--quiet"] }
@@ -28,6 +30,8 @@ const MAX_VALIDATION_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_VALIDATION_TOTAL_BYTES = 256 * 1024 * 1024;
 const NPM_SCRIPTS = Object.freeze({
   "npm-check": "check",
+  "npm-test": "test",
+  "npm-build": "build",
   "npm-test-core": "test:core",
   "npm-regression": "regression"
 });
@@ -138,7 +142,100 @@ async function createValidationWorkspace(repoRoot, validationTempRoot = os.tmpdi
   }
 }
 
-export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 120000, validationTempRoot = os.tmpdir(), isolatedValidationWorkspace = false }) {
+// Commands that execute project-controlled code (scripts, tests, builds). Git tasks only read
+// repository metadata in a freshly initialised snapshot repository.
+export const PROJECT_CODE_COMMANDS = new Set(["npm", "pnpm", "yarn", "bun", "node", "npx", "go", "python", "python3", "docker"]);
+
+function sandboxUnavailable(message) {
+  return Object.assign(new Error(message), { code: "TASK_SANDBOX_UNAVAILABLE" });
+}
+
+// One-shot Docker sandbox for isolated validation: no network, read-only root filesystem,
+// all capabilities dropped, non-root user, CPU/memory/PID limits, a timeout that removes the
+// container, and only the disposable validation snapshot mounted.
+export function createDockerValidationSandbox({ dockerCommand = "docker", image = "node:22-alpine", spawnImpl = spawn, memory = "768m", cpus = "1", pids = "256" } = {}) {
+  if (!/^node:22(?:\.[0-9]+)?-alpine[\w.-]*(?:@sha256:[a-f0-9]{64})?$/i.test(image)) throw new TypeError("Validation image must be an official Node 22 Alpine image reference.");
+  function docker(args, { timeoutMs = 15000, signal } = {}) {
+    return new Promise(resolve => {
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      let child;
+      try {
+        child = spawnImpl(dockerCommand, args, { shell: false, windowsHide: true });
+      } catch (error) {
+        resolve({ code: null, stdout: "", stderr: String(error?.message || error), spawnError: true });
+        return;
+      }
+      const finish = value => { if (!settled) { settled = true; clearTimeout(timer); resolve(value); } };
+      const timer = setTimeout(() => { child.kill("SIGKILL"); finish({ code: null, stdout, stderr, timedOut: true }); }, timeoutMs);
+      signal?.addEventListener?.("abort", () => { child.kill("SIGKILL"); finish({ code: null, stdout, stderr, aborted: true }); }, { once: true });
+      child.stdout?.on("data", chunk => { stdout += chunk; });
+      child.stderr?.on("data", chunk => { stderr += chunk; });
+      child.on("error", error => finish({ code: null, stdout, stderr: `${stderr}${error.message}`, spawnError: true }));
+      child.on("close", code => finish({ code, stdout, stderr }));
+    });
+  }
+  let imageReady = null;
+  async function ensureImage() {
+    if (!imageReady) {
+      imageReady = (async () => {
+        const inspect = await docker(["image", "inspect", image]);
+        if (inspect.spawnError) throw sandboxUnavailable("Docker is not available for isolated validation.");
+        if (inspect.code === 0) return;
+        const pull = await docker(["pull", image], { timeoutMs: 180000 });
+        if (pull.code !== 0) throw sandboxUnavailable(`The isolated validation image could not be prepared. ${String(pull.stderr || pull.stdout).slice(-400)}`);
+      })().catch(error => { imageReady = null; throw error; });
+    }
+    return imageReady;
+  }
+  return {
+    kind: "docker",
+    async run({ cwd, command, args, timeoutMs = 120000, signal, dependencyRoot = null }) {
+      await ensureImage();
+      const name = `feltus-validate-${crypto.randomUUID().replaceAll("-", "")}`;
+      const runArgs = [
+        "run", "--rm", "--init", "--name", name,
+        "--label", "com.feltus.validation.managed=true",
+        "--network", "none",
+        "--cpus", cpus, "--memory", memory, "--memory-swap", memory, "--pids-limit", pids,
+        "--security-opt", "no-new-privileges:true", "--cap-drop", "ALL", "--read-only",
+        "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m",
+        "--user", "1000:1000", "--workdir", "/workspace",
+        "--mount", `type=bind,source=${cwd},target=/workspace`,
+        ...(dependencyRoot ? ["--mount", `type=bind,source=${dependencyRoot},target=/workspace/node_modules,readonly`] : []),
+        "--env", "CI=1", "--env", "NO_COLOR=1", "--env", "HOME=/tmp", "--env", "NPM_CONFIG_CACHE=/tmp/npm-cache",
+        "--env", "NPM_CONFIG_USERCONFIG=/dev/null", "--env", "NPM_CONFIG_GLOBALCONFIG=/dev/null",
+        "--env", "NPM_CONFIG_AUDIT=false", "--env", "NPM_CONFIG_FUND=false", "--env", "NPM_CONFIG_OFFLINE=true",
+        image, command, ...args
+      ];
+      const result = await docker(runArgs, { timeoutMs, signal });
+      if (result.timedOut || result.aborted) await docker(["rm", "--force", name]).catch(() => {});
+      if (result.aborted) throw Object.assign(new Error("Validation was cancelled."), { code: "REQUEST_CANCELLED" });
+      if (result.spawnError) throw sandboxUnavailable("Docker is not available for isolated validation.");
+      return { code: result.timedOut ? null : result.code, stdout: result.stdout, stderr: result.timedOut ? `${result.stderr}\nValidation timed out after ${Math.round(timeoutMs / 1000)}s.` : result.stderr, sandbox: "docker", timedOut: result.timedOut === true };
+    }
+  };
+}
+
+export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 120000, validationTempRoot = os.tmpdir(), isolatedValidationWorkspace = false, sandbox = null, sandboxRequired = false, dependencyRoot = null }) {
+  // Validation snapshots exclude node_modules (size/file limits). Installed dependencies are
+  // made available instead: mounted read-only into the sandbox, or linked for the local
+  // isolated-process runner. Linking happens after staged changes are written, so a change
+  // set can never write through the link into the project's dependencies.
+  async function attachDependencies(snapshotRoot) {
+    const candidate = path.join(repoRoot, "node_modules");
+    const stat = requireStat(candidate);
+    if (!stat?.isDirectory() || stat.isSymbolicLink()) return null;
+    if (sandbox) return candidate;
+    try {
+      await fs.symlink(candidate, path.join(snapshotRoot, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+    }
+    return null;
+  }
+
   function taskUnavailableReason(taskName, task) {
     if (taskName === "git-status" || taskName === "git-diff") {
       try {
@@ -198,7 +295,7 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
 
   function defaultTask() {
     const available = new Set(list());
-    return ["npm-check", "npm-test-core", "npm-regression", "compose-config", "git-diff", "git-status"].find(name => available.has(name)) || null;
+    return ["npm-check", "npm-test", "npm-build", "npm-test-core", "npm-regression", "compose-config", "git-diff", "git-status"].find(name => available.has(name)) || null;
   }
 
   async function run(taskName, { signal } = {}) {
@@ -211,6 +308,23 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
 
     if (task.command === "git") await assertExactGitRoot(repoRoot);
     if (signal?.aborted) throw Object.assign(new Error("Task request was cancelled."), { code: "REQUEST_CANCELLED" });
+    // Isolated validation of project-controlled code runs in the sandbox when one is configured;
+    // when policy requires a sandbox and none is available the task is reported unavailable,
+    // never silently run unsandboxed.
+    if (isolatedValidationWorkspace && PROJECT_CODE_COMMANDS.has(task.command)) {
+      if (sandbox) {
+        const sandboxed = await sandbox.run({ cwd: repoRoot, command: task.command, args: task.args, timeoutMs, signal, dependencyRoot });
+        return {
+          task: taskName,
+          code: sandboxed.code,
+          signal: null,
+          stdout: redactSecrets(String(sandboxed.stdout || "")).slice(-200000),
+          stderr: redactSecrets(String(sandboxed.stderr || "")).slice(-200000),
+          sandbox: sandboxed.sandbox || "sandbox"
+        };
+      }
+      if (sandboxRequired) throw sandboxUnavailable("Isolated validation requires a sandbox (Docker), which is not available.");
+    }
 
     return new Promise((resolve, reject) => {
       const invocation = taskInvocation(task);
@@ -308,7 +422,8 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
         }
         await fs.writeFile(snapshotPath, file.content, "utf8");
       }
-      const snapshotRunner = createTaskRunner({ repoRoot: snapshotRoot, tasks, timeoutMs, isolatedValidationWorkspace: true });
+      const dependencyMount = await attachDependencies(snapshotRoot);
+      const snapshotRunner = createTaskRunner({ repoRoot: snapshotRoot, tasks, timeoutMs, isolatedValidationWorkspace: true, sandbox, sandboxRequired, dependencyRoot: dependencyMount });
       return await snapshotRunner.run(taskName, { signal });
     } finally {
       await removeValidationWorkspace(snapshotRoot);
@@ -336,7 +451,8 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
           await snapshotFiles.remove(operation.path, { confirm: true });
         }
       }
-      const snapshotRunner = createTaskRunner({ repoRoot: snapshotRoot, tasks, timeoutMs, isolatedValidationWorkspace: true });
+      const dependencyMount = await attachDependencies(snapshotRoot);
+      const snapshotRunner = createTaskRunner({ repoRoot: snapshotRoot, tasks, timeoutMs, isolatedValidationWorkspace: true, sandbox, sandboxRequired, dependencyRoot: dependencyMount });
       return await snapshotRunner.run(taskName, { signal });
     } finally {
       await removeValidationWorkspace(snapshotRoot);
@@ -351,7 +467,8 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
     if (signal?.aborted) throw Object.assign(new Error("Validation was cancelled."), { code: "REQUEST_CANCELLED" });
     const snapshotRoot = await createValidationWorkspace(repoRoot, validationTempRoot);
     try {
-      const snapshotRunner = createTaskRunner({ repoRoot: snapshotRoot, tasks, timeoutMs, isolatedValidationWorkspace: true });
+      const dependencyMount = await attachDependencies(snapshotRoot);
+      const snapshotRunner = createTaskRunner({ repoRoot: snapshotRoot, tasks, timeoutMs, isolatedValidationWorkspace: true, sandbox, sandboxRequired, dependencyRoot: dependencyMount });
       return await snapshotRunner.run(taskName, { signal });
     } finally {
       await removeValidationWorkspace(snapshotRoot);

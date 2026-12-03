@@ -30,6 +30,7 @@ export async function runValidatedAgent({ handlers, prompt, paths, model, task, 
     allowedPaths: proposal.result.allowedPaths
   }, { signal });
   value.applied = applied.files || [];
+  value.undo_token = applied.undo_token || null;
   value.appliedByAgent = value.applied.length > 0;
   return { ok: true, result: value };
 }

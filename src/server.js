@@ -31,10 +31,15 @@ import { assertNoSymlinkTraversal, redactSecrets } from "./feltus-code/server/se
 import { buildStudioContext } from "./feltus-code/server/studio-context.mjs";
 import { AGENT_STREAM_PING_MS, createAgentEventStream, runCodexAgentLoop } from "./feltus-code/server/studio-workflow.mjs";
 import { createWorkspaceTools } from "./feltus-code/server/agent.mjs";
+import { assertExecutionId, createExecutionStore, withProjectMutationLock } from "./feltus-code/server/execution-store.mjs";
+import { createDockerValidationSandbox } from "./feltus-code/server/task-runner.mjs";
+import { createLocalFolderRegistry, isLocalFolderAccessEnabled, parseLocalRoots } from "./feltus-code/server/local-folders.mjs";
+import { createLocalSync } from "./feltus-code/server/local-sync.mjs";
 import { normalizeApprovalMode } from "./feltus-code/server/change-set.mjs";
 import { createPreviewManager } from "./feltus-code/server/preview-manager.mjs";
 import { createDockerPreviewLauncher } from "./feltus-code/server/docker-preview-runner.mjs";
-import { isLocalSourceSeedingEnabled, seedLocalCodeWorkspace } from "./feltus-code/server/local-source-seeder.mjs";
+import { isLocalSourceSeedingEnabled, populateWorkspaceFromDirectory, seedLocalCodeWorkspace } from "./feltus-code/server/local-source-seeder.mjs";
+import { cloneRepository, localRepositoryReference, parseGitImportHosts, parseRepositoryReference } from "./feltus-code/server/git-import.mjs";
 import { requireStudioCapability, studioCapabilities } from "./feltus-code/server/studio-capabilities.mjs";
 import { createAppWizardHandler, isAppShellRoute, validateSetupData } from "./lib/feltus-app-wizard.js";
 import { resolveApplicationLifecycleStatus } from "./lib/feltus-application-state.js";
@@ -142,6 +147,33 @@ const FELTUS_CODE_AI_RATE_LIMIT = resolveAIRateLimit(process.env.FELTUS_AI_RATE_
 if (FELTUS_CODE_AI_RATE_LIMIT.unlimited && IS_PRODUCTION) {
   console.warn("[FELTUS] FELTUS_AI_RATE_LIMIT_MAX disables the FELTUS CODE AI rate limit in production.");
 }
+
+// Isolated validation of agent-written code. "auto" requires the Docker sandbox in
+// production and allows the existing isolated-process runner in local development.
+const CODE_VALIDATION_SANDBOX_POLICY = String(process.env.FELTUS_CODE_AGENT_VALIDATION_SANDBOX || "auto").trim().toLowerCase();
+if (!["auto", "docker", "process"].includes(CODE_VALIDATION_SANDBOX_POLICY)) {
+  throw new Error("FELTUS_CODE_AGENT_VALIDATION_SANDBOX must be auto, docker, or process.");
+}
+if (IS_PRODUCTION && CODE_VALIDATION_SANDBOX_POLICY === "process") {
+  throw new Error("FELTUS_CODE_AGENT_VALIDATION_SANDBOX=process is not allowed in production.");
+}
+// A remote Docker engine (validation sandbox, Preview) must be reached over mutual TLS.
+if (IS_PRODUCTION && /^tcp:\/\//i.test(String(process.env.DOCKER_HOST || "")) && process.env.DOCKER_TLS_VERIFY !== "1") {
+  throw new Error("DOCKER_HOST over TCP requires DOCKER_TLS_VERIFY=1 with client certificates in production.");
+}
+let codeValidationSandbox = null;
+function codeValidationSandboxOptions() {
+  const required = CODE_VALIDATION_SANDBOX_POLICY === "docker" || (CODE_VALIDATION_SANDBOX_POLICY === "auto" && IS_PRODUCTION);
+  if (!required) return { validationSandbox: null, validationSandboxRequired: false };
+  codeValidationSandbox ||= createDockerValidationSandbox({ image: process.env.FELTUS_CODE_VALIDATION_IMAGE || "node:22-alpine" });
+  return { validationSandbox: codeValidationSandbox, validationSandboxRequired: true };
+}
+
+// Live agent executions in this process, for Cancel. Durable state lives in the execution store.
+const codeAgentExecutions = new Map();
+// Execution lease: renewed by a heartbeat while running; once it lapses (crash, restart) the
+// execution reads as interrupted and can be resumed.
+const CODE_EXECUTION_LEASE_MS = Math.min(Math.max(Number.parseInt(process.env.FELTUS_CODE_EXECUTION_LEASE_SECONDS || "120", 10) || 120, 10), 900) * 1000;
 
 function consumeCodeAIRateLimit(req, action) {
   return consumeAIRateLimit(FELTUS_CODE_AI_RATE_LIMIT, (maximum, windowMs) => consumeOperationRateLimit(req, action, maximum, windowMs));
@@ -252,6 +284,30 @@ const CODE_LOCAL_SOURCE_ROOT = LOCAL_DEV_MODE && process.env.FELTUS_CODE_LOCAL_S
   ? path.resolve(process.env.FELTUS_CODE_LOCAL_SOURCE_ROOT)
   : null;
 fs.mkdirSync(CODE_WORKSPACE_ROOT, { recursive: true });
+// Isolated validation snapshots live on the workspace volume, not os.tmpdir(): production /tmp
+// is a small noexec tmpfs, and a sandbox engine must be able to bind-mount the snapshot path.
+// Same pattern as Preview's ".preview-sandboxes".
+const CODE_VALIDATION_TEMP_ROOT = path.join(CODE_WORKSPACE_ROOT, ".validation-workspaces");
+// Local folders: in local development only, a project can be linked to a folder on this
+// machine's drive inside FELTUS_CODE_LOCAL_ROOTS and edited in place.
+const CODE_LOCAL_ROOTS = parseLocalRoots(process.env.FELTUS_CODE_LOCAL_ROOTS);
+if (IS_PRODUCTION && CODE_LOCAL_ROOTS.length) {
+  throw new Error("FELTUS_CODE_LOCAL_ROOTS is a local-development feature and cannot be set in production.");
+}
+const codeLocalFolders = createLocalFolderRegistry({
+  roots: CODE_LOCAL_ROOTS,
+  protectedRoots: [CODE_WORKSPACE_ROOT, STORAGE_ROOT, projectRoot],
+  storagePath: path.join(CODE_WORKSPACE_ROOT, ".local-links.json"),
+  enabled: isLocalFolderAccessEnabled({ environment: FELTUS_ENV, localDevMode: LOCAL_DEV_MODE, roots: CODE_LOCAL_ROOTS })
+});
+await codeLocalFolders.load();
+// Repository import: hosts a project can be imported from (default github.com). Local development
+// may reuse the Git sign-in saved on this machine for private repositories; hosted FELTUS never
+// uses ambient server credentials.
+const CODE_GIT_IMPORT_HOSTS = parseGitImportHosts(process.env.FELTUS_CODE_GIT_IMPORT_HOSTS);
+const CODE_GIT_IMPORT_MACHINE_CREDENTIALS = FELTUS_ENV === "development" && LOCAL_DEV_MODE === true;
+const CODE_GIT_IMPORT_ROOT = path.join(CODE_WORKSPACE_ROOT, ".imports");
+const codeGitImportsInFlight = new Set();
 const codePreviewManagers = new Map();
 const canonicalCodeWorkspaceRoot = fs.realpathSync(CODE_WORKSPACE_ROOT);
 if (
@@ -2515,7 +2571,25 @@ async function authorizedCodeProject(appId, permission = "read") {
 
 function codeRepositoryRoot(appId) {
   if (!UUID_PATTERN.test(String(appId || ""))) throw Object.assign(new Error("Valid application ID required."), { status: 400, code: "INVALID_PROJECT_ID" });
-  return path.join(CODE_WORKSPACE_ROOT, appId);
+  return codeLocalFolders.cachedPath(appId) || path.join(CODE_WORKSPACE_ROOT, appId);
+}
+
+// Verifies the project's repository root before use: the private workspace (no symlink
+// traversal) or, for a linked local folder, that it is still canonical and inside an approved
+// root. A moved, deleted, or no-longer-approved folder is reported, never silently replaced.
+async function assertCodeRepositoryRoot(appId) {
+  if (!codeLocalFolders.cachedPath(appId)) return assertNoSymlinkTraversal(CODE_WORKSPACE_ROOT, appId);
+  const linked = await codeLocalFolders.linkedFolder(appId);
+  if (!linked?.available) {
+    throw Object.assign(new Error(linked?.message || "The linked local folder is unavailable."), { status: 409, code: linked?.code || "LOCAL_FOLDER_UNAVAILABLE" });
+  }
+  return linked.path;
+}
+
+function resetCodePreviewManager(appId) {
+  const manager = codePreviewManagers.get(appId);
+  codePreviewManagers.delete(appId);
+  return manager ? Promise.resolve(manager.dispose()).catch(() => {}) : Promise.resolve();
 }
 
 function codePreviewManager(appId) {
@@ -2527,7 +2601,8 @@ function codePreviewManager(appId) {
       ? createDockerPreviewLauncher({
         workspaceRoot: CODE_WORKSPACE_ROOT,
         scratchRoot: path.join(CODE_WORKSPACE_ROOT, ".preview-sandboxes"),
-        appId
+        appId,
+        linkedRoot: codeLocalFolders.cachedPath(appId)
       })
       : null;
     manager = createPreviewManager({ repoRoot, launchIsolatedPreview });
@@ -2815,6 +2890,18 @@ async function recordCodeAction(app, session, {
     query: "?id=eq." + encodeURIComponent(session.id) + "&app_id=eq." + encodeURIComponent(app.id),
     body: { updated_at: new Date().toISOString(), ...(model ? { model } : {}) }
   });
+}
+
+// Activity logging after a mutation has already succeeded is best-effort: a database outage
+// must not turn an applied (and undoable) change into a reported failure or a stale status.
+async function recordCodeActionAfterMutation(app, session, action) {
+  try {
+    await recordCodeAction(app, session, action);
+    return null;
+  } catch (error) {
+    console.error("[FELTUS CODE] Activity could not be recorded after a completed change.", { app_id: app.id, action_type: action.actionType, code: error?.code || null });
+    return "The change was completed, but its activity record could not be saved.";
+  }
 }
 
 function codeStructuredError(res, error, fallbackStatus = 400) {
@@ -3124,10 +3211,16 @@ async function handleFeltusCodeRequest(req, res, url) {
     const repoRoot = codeRepositoryRoot(app.id);
     if (workspaceRoute) {
       if (method === "GET") {
-        const exists = fs.existsSync(repoRoot);
+        const linked = await codeLocalFolders.linkedFolder(app.id);
+        const exists = linked ? linked.available === true : fs.existsSync(repoRoot);
         let git = { available: false };
-        if (exists) git = await createFeltusCodeHandlers({ repoRoot }).gitStatus().then(() => ({ available: true })).catch(() => ({ available: false }));
-        send(res, 200, { ok: true, initialized: exists && git.available, git_available: git.available });
+        if (exists) git = await createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT }).gitStatus().then(() => ({ available: true })).catch(() => ({ available: false }));
+        send(res, 200, {
+          ok: true,
+          initialized: linked ? exists : exists && git.available,
+          git_available: git.available,
+          ...(linked ? { local_folder: { path: linked.path, available: linked.available, ...(linked.available ? {} : { code: linked.code, message: linked.message }) } } : {})
+        });
         return true;
       }
       if (method !== "POST") {
@@ -3151,7 +3244,7 @@ async function handleFeltusCodeRequest(req, res, url) {
           workspaceRoot: CODE_WORKSPACE_ROOT,
           development: developmentSeedEnabled
         });
-        const code = createFeltusCodeHandlers({ repoRoot });
+        const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
         const gitStatus = await code.gitStatus();
         if (!gitStatus.ok) throw Object.assign(new Error("The seeded private Git workspace could not be verified."), { code: "CODE_WORKSPACE_VERIFY_FAILED", status: 500 });
         const session = await ensureCodeSession(app, { title: body.title || app.app_name });
@@ -3184,14 +3277,78 @@ async function handleFeltusCodeRequest(req, res, url) {
         });
         return true;
       }
+      if (body.action === "import_git") {
+        // Bringing outside code into a project is an owner decision, like linking a local folder.
+        if (app.owner_id !== activeSession()?.user?.id) {
+          send(res, 403, { code: "GIT_IMPORT_OWNER_REQUIRED", error: "Only the project owner can import a repository." }); return true;
+        }
+        if (codeLocalFolders.cachedPath(app.id)) {
+          send(res, 409, { code: "LOCAL_FOLDER_LINKED", error: "This project uses a linked local folder. Unlink it before importing a repository." }); return true;
+        }
+        if ([...codeAgentExecutions.values()].some(item => item.appId === app.id)) {
+          send(res, 409, { code: "EXECUTION_IN_PROGRESS", error: "Wait for the running agent to finish before importing." }); return true;
+        }
+        if (codeGitImportsInFlight.has(app.id)) {
+          send(res, 409, { code: "GIT_IMPORT_IN_PROGRESS", error: "An import for this project is already running." }); return true;
+        }
+        let reference;
+        const localPath = typeof body.local_path === "string" ? body.local_path.trim() : "";
+        if (localPath) {
+          if (!codeLocalFolders.enabled) {
+            send(res, 404, { code: "LOCAL_FOLDERS_DISABLED", error: "Importing a Git repository from this computer is available only when FELTUS runs locally with FELTUS_CODE_LOCAL_ROOTS set." }); return true;
+          }
+          const { path: folder } = await codeLocalFolders.resolveFolder(localPath, { forLink: true });
+          const gitEntry = await fs.promises.lstat(path.join(folder, ".git")).catch(() => null);
+          if (!gitEntry || gitEntry.isSymbolicLink()) {
+            send(res, 409, { code: "GIT_IMPORT_NOT_REPOSITORY", error: "That folder is not a Git repository. Link it as a local folder instead." }); return true;
+          }
+          reference = localRepositoryReference(folder, { branch: body.branch });
+        } else {
+          reference = parseRepositoryReference(body.repository_url, { allowedHosts: CODE_GIT_IMPORT_HOSTS, branch: body.branch });
+        }
+        codeGitImportsInFlight.add(app.id);
+        const cloneDirectory = path.join(CODE_GIT_IMPORT_ROOT, crypto.randomUUID());
+        try {
+          await cloneRepository({ reference, destination: cloneDirectory, useMachineCredentials: CODE_GIT_IMPORT_MACHINE_CREDENTIALS && reference.kind === "remote" });
+          const imported = await populateWorkspaceFromDirectory({
+            appId: app.id,
+            sourceDirectory: cloneDirectory,
+            workspaceRoot: CODE_WORKSPACE_ROOT,
+            source: { kind: reference.kind, repository: reference.display, branch: reference.branch || null }
+          });
+          await resetCodePreviewManager(app.id);
+          const session = await ensureCodeSession(app, { title: body.title || app.app_name });
+          const warning = await recordCodeActionAfterMutation(app, session, {
+            actionType: "workspace.import_git",
+            summary: `Imported ${imported.imported_file_count} file(s) from ${reference.display}`,
+            details: { repository: reference.display, kind: reference.kind, branch: reference.branch || null, imported_file_count: imported.imported_file_count, baseline_commit: imported.baseline_commit }
+          });
+          send(res, 200, {
+            ok: true,
+            workspace: { initialized: true, git_available: true, status: "ready" },
+            source: { kind: reference.kind, repository: reference.display, branch: reference.branch || null },
+            ...imported,
+            session,
+            ...(warning ? { warnings: [warning] } : {})
+          });
+          return true;
+        } finally {
+          codeGitImportsInFlight.delete(app.id);
+          await fs.promises.rm(cloneDirectory, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }).catch(() => {});
+        }
+      }
       if (body.action !== "initialize") {
-        send(res, 400, { code: "WORKSPACE_ACTION_REQUIRED", error: "Use action=initialize or the development-only seed_local action." });
+        send(res, 400, { code: "WORKSPACE_ACTION_REQUIRED", error: "Use action=initialize, action=import_git, or the development-only seed_local action." });
+        return true;
+      }
+      if (codeLocalFolders.cachedPath(app.id)) {
+        send(res, 409, { code: "LOCAL_FOLDER_LINKED", error: "This project uses a linked local folder. Unlink it to use a private FELTUS workspace instead." });
         return true;
       }
       fs.mkdirSync(CODE_WORKSPACE_ROOT, { recursive: true });
       fs.mkdirSync(repoRoot, { recursive: true });
       await assertNoSymlinkTraversal(CODE_WORKSPACE_ROOT, app.id);
-      const code = createFeltusCodeHandlers({ repoRoot });
+      const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
       const initialized = await code.gitInitialize();
       const session = await ensureCodeSession(app, { title: body.title || app.app_name });
       await recordCodeAction(app, session, { actionType: "workspace.initialize", summary: initialized.initialized ? "Initialized private project repository" : "Project repository already initialized" });
@@ -3211,15 +3368,76 @@ async function handleFeltusCodeRequest(req, res, url) {
       }); return true;
     }
 
+    if (route === "/api/code/local-folder" || route === "/api/code/local-folder/browse") {
+      if (!codeLocalFolders.enabled) {
+        send(res, route.endsWith("/browse") || method !== "GET" ? 404 : 200, route.endsWith("/browse") || method !== "GET"
+          ? { code: "LOCAL_FOLDERS_DISABLED", error: "Local folder access is available only when FELTUS runs locally in development mode with FELTUS_CODE_LOCAL_ROOTS set." }
+          : { ok: true, enabled: false, roots: [], linked: null });
+        return true;
+      }
+      if (method === "GET" && route.endsWith("/browse")) {
+        send(res, 200, { ok: true, ...(await codeLocalFolders.browse(url.searchParams.get("path") || null)) }); return true;
+      }
+      if (method === "GET") {
+        send(res, 200, { ok: true, enabled: true, roots: await codeLocalFolders.approvedRoots(), linked: await codeLocalFolders.linkedFolder(app.id) }); return true;
+      }
+      if (method === "POST" && route === "/api/code/local-folder") {
+        // Pointing FELTUS at a folder on this machine is an owner decision.
+        if (app.owner_id !== activeSession()?.user?.id) {
+          send(res, 403, { code: "LOCAL_FOLDER_OWNER_REQUIRED", error: "Only the project owner can link or unlink a local folder." }); return true;
+        }
+        if (codeAgentExecutions.size && [...codeAgentExecutions.values()].some(item => item.appId === app.id)) {
+          send(res, 409, { code: "EXECUTION_IN_PROGRESS", error: "Wait for the running agent to finish before changing this project's folder." }); return true;
+        }
+        const linkSession = await ensureCodeSession(app, { title: app.app_name });
+        if (body.action === "link") {
+          const linked = await codeLocalFolders.link(app.id, body.path, { actorId: activeSession()?.user?.id || null });
+          await resetCodePreviewManager(app.id);
+          const warning = await recordCodeActionAfterMutation(app, linkSession, { actionType: "workspace.local_folder.link", summary: `Linked local folder ${linked.path}`, details: { path: linked.path, git: linked.git } });
+          send(res, 200, { ok: true, local_folder: linked, ...(warning ? { warnings: [warning] } : {}) }); return true;
+        }
+        if (body.action === "unlink") {
+          const unlinked = await codeLocalFolders.unlink(app.id);
+          await resetCodePreviewManager(app.id);
+          const warning = await recordCodeActionAfterMutation(app, linkSession, { actionType: "workspace.local_folder.unlink", summary: "Unlinked local folder", details: { unlinked: unlinked.unlinked } });
+          send(res, 200, { ok: true, ...unlinked, ...(warning ? { warnings: [warning] } : {}) }); return true;
+        }
+        send(res, 400, { code: "LOCAL_FOLDER_ACTION_REQUIRED", error: "Use action=link with an absolute path, or action=unlink." }); return true;
+      }
+    }
+
     if (!fs.existsSync(repoRoot)) {
       send(res, 409, { code: "CODE_WORKSPACE_NOT_INITIALIZED", error: "Initialize this project's private code workspace first." });
       return true;
     }
-    await assertNoSymlinkTraversal(CODE_WORKSPACE_ROOT, app.id);
+    await assertCodeRepositoryRoot(app.id);
     const session = method === "GET" || route === "/api/code/preview/errors"
       ? null
       : await ensureCodeSession(app, { title: app.app_name });
-    const code = createFeltusCodeHandlers({ repoRoot });
+    const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
+
+    // Browser folder bridge (hosted): upload from / write back to a folder the user granted in
+    // their browser. The private workspace stays authoritative for the agent; hashes from the
+    // last sync prevent either side from silently overwriting the other.
+    if (route === "/api/code/local-sync/status" && method === "GET") {
+      const sync = createLocalSync({ repoRoot });
+      send(res, 200, { ok: true, workspace_empty: await sync.isEmpty(), linked_local_folder: Boolean(codeLocalFolders.cachedPath(app.id)) }); return true;
+    }
+    if (route === "/api/code/local-sync/import" && method === "POST") {
+      if (codeLocalFolders.cachedPath(app.id)) {
+        send(res, 409, { code: "LOCAL_FOLDER_LINKED", error: "This project already edits a linked local folder in place." }); return true;
+      }
+      const sync = createLocalSync({ repoRoot });
+      const imported = await withProjectMutationLock(repoRoot, () => sync.importFiles({ files: body.files, replace: body.replace === true }), { owner: "local-sync-import" });
+      const warning = imported.written.length
+        ? await recordCodeActionAfterMutation(app, session, { actionType: "workspace.local_sync.import", summary: `Synced ${imported.written.length} file(s) from a folder on the user's computer`, details: { paths: imported.written.map(file => file.path).slice(0, 200), conflicts: imported.conflicts.length, skipped: imported.skipped.length } })
+        : null;
+      send(res, 200, { ok: true, ...imported, ...(warning ? { warnings: [warning] } : {}) }); return true;
+    }
+    if (route === "/api/code/local-sync/diff" && method === "POST") {
+      const sync = createLocalSync({ repoRoot });
+      send(res, 200, { ok: true, ...(await sync.diff({ manifest: body.manifest, offset: body.offset })) }); return true;
+    }
     code.loadDesignCapabilities = async () => {
       const schema = await loadCodeSchema(app.id);
       return {
@@ -3264,7 +3482,7 @@ async function handleFeltusCodeRequest(req, res, url) {
           const requestedModel = String(body.model || ai.model);
           const installed = await ai.listModels();
           if (!installed.some(model => model.name === requestedModel)) throw Object.assign(new Error("Selected model is not available on the configured FELTUS AI runtime."), { status: 400, code: "FELTUS_AI_MODEL_NOT_INSTALLED" });
-          const aiHandlers = createFeltusCodeHandlers({ repoRoot, aiGateway: createFeltusCodeAIGateway(ai) });
+          const aiHandlers = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, aiGateway: createFeltusCodeAIGateway(ai) });
           const response = await design.proposeAI({
             prompt: body.prompt,
             base_state_hash: body.base_state_hash,
@@ -3710,6 +3928,58 @@ async function handleFeltusCodeRequest(req, res, url) {
       const thread = await createCodeThread(app, session, { title: body.title });
       send(res, 200, { ok: true, thread }); return true;
     }
+    if ((route === "/api/code/ai/execution" || route === "/api/code/ai/executions") && method === "GET") {
+      const store = createExecutionStore({ repoRoot, leaseMs: CODE_EXECUTION_LEASE_MS });
+      const actorId = activeSession()?.user?.id || null;
+      const view = record => {
+        const status = store.effectiveStatus(record);
+        return {
+          execution_id: record.execution_id,
+          status,
+          stage: record.stage || null,
+          thread_id: record.thread_id || null,
+          prompt: record.prompt,
+          approval_mode: record.approval_mode,
+          created_at: record.created_at,
+          updated_at: record.updated_at,
+          resumable: ["interrupted", "blocked"].includes(status) && record.result?.blocker_code !== "WORKSPACE_CONFLICT",
+          staged_paths: (record.checkpoint?.snapshot?.staged || []).map(item => item.path),
+          revision: record.checkpoint?.revision || null,
+          result: record.result || null,
+          applied: record.applied || null,
+          error: record.error || null
+        };
+      };
+      if (route === "/api/code/ai/execution") {
+        const record = store.authorize(await store.read(assertExecutionId(url.searchParams.get("execution_id"))), { actorId, appId: app.id });
+        send(res, 200, { ok: true, execution: view(record) }); return true;
+      }
+      const threadId = url.searchParams.get("thread_id") || null;
+      const records = await store.list({ actorId, appId: app.id, threadId, limit: 20 });
+      send(res, 200, { ok: true, executions: records.map(view) }); return true;
+    }
+    if (route === "/api/code/ai/cancel" && method === "POST") {
+      const store = createExecutionStore({ repoRoot, leaseMs: CODE_EXECUTION_LEASE_MS });
+      const actorId = activeSession()?.user?.id || null;
+      const executionId = assertExecutionId(body.execution_id);
+      const record = store.authorize(await store.read(executionId), { actorId, appId: app.id });
+      const live = codeAgentExecutions.get(executionId);
+      if (live && live.appId === app.id && live.actorId === actorId) {
+        live.controller.abort("cancelled");
+        send(res, 202, { ok: true, execution_id: executionId, status: "cancelling" }); return true;
+      }
+      const status = store.effectiveStatus(record);
+      if (["completed", "cancelled", "failed"].includes(status)) {
+        send(res, 200, { ok: true, execution_id: executionId, status }); return true;
+      }
+      if (status === "running" && store.leaseActive(record)) {
+        // Running on another server instance: its lease heartbeat sees the request and aborts.
+        await store.requestCancel(executionId);
+        send(res, 202, { ok: true, execution_id: executionId, status: "cancelling" }); return true;
+      }
+      const updated = await store.checkpoint(executionId, { status: "cancelled", stage: "cancelled", error: { code: "CANCELLED", message: "The execution was cancelled." } }, { lease: false });
+      send(res, 200, { ok: true, execution_id: executionId, status: updated.status }); return true;
+    }
     if (route === "/api/code/context" && method === "GET") {
       const [context, checkpoints] = await Promise.all([studioContext(), loadCodeCheckpoints(app.id)]);
       send(res, 200, { ok: true, context, checkpoints }); return true;
@@ -3876,6 +4146,11 @@ async function handleFeltusCodeRequest(req, res, url) {
     }
     if (route === "/api/code/change-set/apply" && method === "POST") {
       const { changeSet: selectedSet, selectedIds } = resolveChangeSetSelection(body.change_set, body.selected_ids);
+      const applyExecutionId = typeof body.change_set?.execution_id === "string" && body.change_set.execution_id ? assertExecutionId(body.change_set.execution_id) : null;
+      const applyStore = applyExecutionId ? createExecutionStore({ repoRoot }) : null;
+      const applyRecord = applyStore ? applyStore.authorize(await applyStore.read(applyExecutionId), { actorId: activeSession()?.user?.id || null, appId: app.id }) : null;
+      const priorApply = await code.findAppliedChangeSet({ changeSetId: selectedSet.id, selectedIds });
+      if (priorApply.result) { send(res, 200, { ok: true, result: priorApply.result }); return true; }
       const productionization = body.change_set?.productionization || null;
       if (productionization) {
         if (productionization.source_application_id !== app.id || productionization.source_workspace_id !== app.id ||
@@ -3950,12 +4225,44 @@ async function handleFeltusCodeRequest(req, res, url) {
           return true;
         }
       }
-      const result = await code.applyChangeSet({
+      // A partial approval is validated as the exact subset being applied, with the task the
+      // execution validated against (git status/diff never count as validation). Structural
+      // checks always run inside applyChangeSet; runtime validation needs terminal permission
+      // and is reported explicitly when it could not run.
+      const applyWarnings = [];
+      if (applyRecord && selectedIds.length < (body.change_set?.operations?.length || 0)) {
+        const validationHandlers = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, ...codeValidationSandboxOptions() });
+        const catalog = await validationHandlers.listTasks();
+        const usable = (catalog.tasks || []).filter(task => !["git-status", "git-diff"].includes(task));
+        const executionTask = [...(applyRecord.result?.validations || [])].reverse().map(entry => entry.task).find(task => usable.includes(task));
+        const subsetTask = executionTask || (usable.includes(catalog.default_task) ? catalog.default_task : usable[0] || null);
+        if (subsetTask && app.studio_access?.capabilities?.canUseTerminal === true) {
+          const subsetValidation = (await validationHandlers.validateChangeSet({ task: subsetTask, changeSet: selectedSet }, { signal: requestSignal })).result;
+          if (!subsetValidation.skipped && subsetValidation.code !== 0) {
+            send(res, 409, { code: "PARTIAL_APPROVAL_VALIDATION_FAILED", error: "The approved subset fails validation on its own. Approve the files it depends on or ask the agent to repair it.", validation: { task: subsetValidation.task, code: subsetValidation.code, stdout: String(subsetValidation.stdout || "").slice(-8000), stderr: String(subsetValidation.stderr || "").slice(-8000) } });
+            return true;
+          }
+          if (subsetValidation.skipped) applyWarnings.push(`Runtime validation (${subsetTask}) of the partial selection could not run: ${String(subsetValidation.reason || "unavailable").slice(0, 300)}`);
+        } else if (subsetTask) {
+          applyWarnings.push(`Runtime validation (${subsetTask}) of the partial selection was skipped because your role cannot run project tasks; structural checks passed.`);
+        }
+      }
+      const result = await withProjectMutationLock(repoRoot, () => code.applyChangeSet({
         changeSet: selectedSet,
         selectedIds,
         confirmDestructive: body.confirm_destructive === true
-      }, { signal: requestSignal });
-      await recordCodeAction(app, session, {
+      }, { signal: requestSignal }), { owner: "apply" });
+      if (applyRecord) {
+        const pendingIds = (applyRecord.result?.pending_approval?.change_set?.operations || []).map(operation => operation.id);
+        const appliedIds = [...new Set([...(applyRecord.applied?.ids || []), ...selectedIds])];
+        const remaining = pendingIds.filter(id => !appliedIds.includes(id) && !(applyRecord.rejected_ids || []).includes(id));
+        await applyStore.checkpoint(applyExecutionId, {
+          status: remaining.length ? "awaiting_approval" : "completed",
+          stage: remaining.length ? "partially_applied" : "applied",
+          applied: { ids: appliedIds, undo_tokens: [...(applyRecord.applied?.undo_tokens || (applyRecord.applied?.undo_token ? [applyRecord.applied.undo_token] : [])), result.result.undo_token], undo_token: result.result.undo_token }
+        }, { lease: false });
+      }
+      const applyActivityWarning = await recordCodeActionAfterMutation(app, session, {
         actionType: "ai.change_set.apply",
         summary: result.result.summary,
         details: {
@@ -3970,9 +4277,20 @@ async function handleFeltusCodeRequest(req, res, url) {
           undo_token: result.result.undo_token
         }
       });
-      send(res, 200, result); return true;
+      const allApplyWarnings = [...applyWarnings, ...(applyActivityWarning ? [applyActivityWarning] : [])];
+      send(res, 200, allApplyWarnings.length ? { ...result, warnings: allApplyWarnings } : result); return true;
     }
     if (route === "/api/code/change-set/reject" && method === "POST") {
+      if (typeof body.execution_id === "string" && body.execution_id) {
+        const rejectStore = createExecutionStore({ repoRoot });
+        const rejectId = assertExecutionId(body.execution_id);
+        const record = rejectStore.authorize(await rejectStore.read(rejectId), { actorId: activeSession()?.user?.id || null, appId: app.id });
+        const pendingIds = (record.result?.pending_approval?.change_set?.operations || []).map(operation => operation.id);
+        const requested = Array.isArray(body.operation_ids) && body.operation_ids.length ? body.operation_ids.map(String) : pendingIds;
+        const rejectedIds = [...new Set([...(record.rejected_ids || []), ...requested.filter(id => pendingIds.includes(id))])];
+        const remaining = pendingIds.filter(id => !rejectedIds.includes(id) && !(record.applied?.ids || []).includes(id));
+        await rejectStore.checkpoint(rejectId, { rejected_ids: rejectedIds, status: remaining.length ? record.status : "completed", stage: remaining.length ? "partially_rejected" : "rejected" }, { lease: false });
+      }
       await recordCodeAction(app, session, {
         actionType: "ai.change_set.reject",
         summary: String(body.summary || "Rejected proposed change set").slice(0, 1000),
@@ -3980,15 +4298,37 @@ async function handleFeltusCodeRequest(req, res, url) {
       });
       send(res, 200, { ok: true, rejected: true }); return true;
     }
-    if (route === "/api/code/change-set/undo" && method === "POST") {
-      const result = await code.undoChangeSet({ token: body.undo_token, confirm: body.confirm === true }, { signal: requestSignal });
-      await recordCodeAction(app, session, { actionType: "ai.change_set.undo", summary: `Undid ${result.result.summary}`, details: { change_set_id: result.result.change_set_id, paths: result.result.restored } });
-      send(res, 200, result); return true;
+    if (route === "/api/code/change-set/undo" && method === "GET") {
+      try {
+        const inspected = await code.inspectUndoChangeSet({ token: url.searchParams.get("undo_token") });
+        send(res, 200, { ok: true, available: true, ...inspected.result });
+      } catch (error) {
+        if (!["UNDO_NOT_AVAILABLE", "UNDO_CONFLICT", "ENOENT"].includes(error?.code)) throw error;
+        send(res, 200, { ok: true, available: false, code: error.code === "ENOENT" ? "UNDO_NOT_AVAILABLE" : error.code });
+      }
+      return true;
     }
-    if (["/api/code/ai/architect", "/api/code/ai/change-set", "/api/code/ai/studio-agent", "/api/code/ai/productionize"].includes(route) && method === "POST") {
+    if (route === "/api/code/change-set/undo" && method === "POST") {
+      const result = await withProjectMutationLock(repoRoot, () => code.undoChangeSet({ token: body.undo_token, confirm: body.confirm === true }, { signal: requestSignal }), { owner: "undo" });
+      const undoActivityWarning = await recordCodeActionAfterMutation(app, session, { actionType: "ai.change_set.undo", summary: `Undid ${result.result.summary}`, details: { change_set_id: result.result.change_set_id, paths: result.result.restored } });
+      send(res, 200, undoActivityWarning ? { ...result, warnings: [undoActivityWarning] } : result); return true;
+    }
+    if (["/api/code/ai/architect", "/api/code/ai/change-set", "/api/code/ai/studio-agent", "/api/code/ai/resume", "/api/code/ai/productionize"].includes(route) && method === "POST") {
       const aiLimit = consumeCodeAIRateLimit(req, "feltus-code-ai");
       if (!aiLimit.allowed) { sendRateLimitResponse(res, aiLimit); return true; }
-      const prompt = String(body.prompt || "").trim();
+      const resumeRoute = route === "/api/code/ai/resume";
+      const executionStore = createExecutionStore({ repoRoot, leaseMs: CODE_EXECUTION_LEASE_MS });
+      const actorId = activeSession()?.user?.id || null;
+      const resumeRecord = resumeRoute ? executionStore.authorize(await executionStore.read(assertExecutionId(body.execution_id)), { actorId, appId: app.id }) : null;
+      if (resumeRecord) {
+        const current = executionStore.effectiveStatus(resumeRecord);
+        if (["completed", "cancelled", "failed"].includes(current) || (current === "running" && executionStore.leaseActive(resumeRecord))) {
+          // Idempotent Resume: a finished or already-running execution is reported, not re-run.
+          send(res, current === "running" ? 409 : 200, { ok: current !== "running", code: current === "running" ? "EXECUTION_IN_PROGRESS" : "EXECUTION_ALREADY_FINISHED", execution_id: resumeRecord.execution_id, status: current, result: resumeRecord.result || null });
+          return true;
+        }
+      }
+      const prompt = resumeRecord ? String(resumeRecord.prompt || "").trim() : String(body.prompt || "").trim();
       if (!prompt || prompt.length > 8000) { send(res, 400, { code: "INVALID_CODE_PROMPT", error: "Prompt must contain 1 to 8000 characters." }); return true; }
       const selectedPaths = body.paths === undefined ? [] : body.paths;
       const openPaths = body.open_paths === undefined ? [] : body.open_paths;
@@ -4004,7 +4344,7 @@ async function handleFeltusCodeRequest(req, res, url) {
         send(res, 400, { code: "INVALID_CONTEXT_REFERENCE", error: "Context references must name a project-relative file, folder, or codebase." }); return true;
       }
       if (route.endsWith("/productionize")) {
-        const productionCode = createFeltusCodeHandlers({ repoRoot });
+        const productionCode = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
         const overview = await productionCode.productionizationOverview({ applicationId: app.id });
         if (overview.result.classification?.productionization_safe !== true || overview.result.classification_status !== "CLASSIFIED") {
           send(res, 409, { code: "PRODUCTIONIZATION_BLOCKED", error: "This repository is not a safe single-stack productionization target.", classification: overview.result.classification });
@@ -4024,15 +4364,18 @@ async function handleFeltusCodeRequest(req, res, url) {
       const { ai, policy } = await createConfiguredAI();
       if (!policy.sendProjectContext) { send(res, 403, { code: "AI_CODE_CONTEXT_NOT_APPROVED", error: "The AI endpoint trust policy does not allow sending project code context." }); return true; }
       const installed = await ai.listModels();
-      const requestedModel = String(body.model || ai.model);
+      // CODE routes through the Core model router: an explicit model is validated by the
+      // router; otherwise the "coding" capability picks an installed coding model.
+      const { routeModel } = await import("./lib/feltus-ai-router.js");
+      const requestedModel = routeModel({ installedModels: installed, defaultModel: ai.model, capability: "coding", requestedModel: String(body.model || resumeRecord?.model || "") }).model;
       if (!installed.some(model => model.name === requestedModel)) { send(res, 400, { code: "FELTUS_AI_MODEL_NOT_INSTALLED", error: "Selected model is not available on the configured FELTUS AI runtime." }); return true; }
-      const studioAgentRoute = route.endsWith("/studio-agent");
+      const studioAgentRoute = route.endsWith("/studio-agent") || resumeRoute;
       let approvalMode = null;
       let codeThread = null;
       let threadHistory = [];
       if (studioAgentRoute) {
-        approvalMode = normalizeApprovalMode(body.approval_mode);
-        codeThread = await resolveCodeThread(app, session, body.thread_id, { prompt });
+        approvalMode = normalizeApprovalMode(resumeRecord ? resumeRecord.approval_mode : body.approval_mode);
+        codeThread = await resolveCodeThread(app, session, resumeRecord ? resumeRecord.thread_id : body.thread_id, { prompt });
         threadHistory = await loadCodeThreadHistory(app, codeThread.id);
         if (String(req.headers.accept || "").toLowerCase().includes("text/event-stream")) {
           codeAgentStream = createAgentEventStream(res, { heartbeatMs: AGENT_STREAM_PING_MS }); // X-Accel-Buffering: no; Cache-Control: no-cache, no-transform; ": ping" every 5s
@@ -4048,7 +4391,7 @@ async function handleFeltusCodeRequest(req, res, url) {
         thread_history: threadHistory
       });
       const aiGateway = createFeltusCodeAIGateway(ai);
-      const handlers = createFeltusCodeHandlers({ repoRoot, aiGateway });
+      const handlers = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, aiGateway, ...(studioAgentRoute ? codeValidationSandboxOptions() : {}) });
       let result;
       let actionType;
       if (route.endsWith("/architect")) {
@@ -4068,18 +4411,38 @@ async function handleFeltusCodeRequest(req, res, url) {
         if (body.task && !allowedTasks.includes(selectedTask) && !knownUnavailable) throw Object.assign(new Error("Task is not allowlisted."), { status: 400, code: "TASK_NOT_ALLOWED" });
         const capabilities = app.studio_access?.capabilities || {};
         const canApply = body.auto_apply !== false && capabilities.canApplyAIChanges === true;
+        const executionId = resumeRecord ? resumeRecord.execution_id : crypto.randomUUID();
+        const executionRecord = resumeRecord
+          ? await executionStore.acquire(executionId, { actorId, appId: app.id })
+          : await executionStore.create({ executionId, appId: app.id, ownerId: app.owner_id, actorId, threadId: codeThread.id, prompt, approvalMode, model: requestedModel });
+        await executionStore.prune().catch(() => 0);
+        // Cancel aborts with reason "cancelled"; a dropped connection aborts without it and
+        // the execution is checkpointed as interrupted for Resume.
+        const executionController = new AbortController();
+        const forwardAbort = () => { if (!executionController.signal.aborted) executionController.abort(requestSignal.reason); };
+        if (requestSignal.aborted) forwardAbort(); else requestSignal.addEventListener("abort", forwardAbort, { once: true });
+        codeAgentExecutions.set(executionId, { controller: executionController, appId: app.id, actorId });
+        const leaseHeartbeat = setInterval(() => {
+          executionStore.renewLease(executionId)
+            .then(record => { if (record?.cancel_requested && !executionController.signal.aborted) executionController.abort("cancelled"); })
+            .catch(() => {});
+        }, Math.max(1000, Math.floor(CODE_EXECUTION_LEASE_MS / 3)));
+        leaseHeartbeat.unref?.();
+        const executionSignal = executionController.signal;
+        const agentWarnings = [];
         const tools = createWorkspaceTools({
           repoRoot,
-          signal: requestSignal,
+          changeSetId: executionId,
+          signal: executionSignal,
           listTasks: async () => {
             const catalog = await handlers.listTasks();
             return { ...catalog, default_task: allowedTasks.includes(selectedTask) ? selectedTask : catalog.default_task };
           },
           runCommand: ({ task, changeSet, signal }) => handlers.runAgentCommand({ task, changeSet }, { signal }).then(value => value.result)
         });
-        result = {
-          ok: true,
-          result: await runCodexAgentLoop({
+        let loopResult;
+        try {
+          loopResult = await runCodexAgentLoop({
             prompt,
             context,
             aiGateway,
@@ -4089,14 +4452,27 @@ async function handleFeltusCodeRequest(req, res, url) {
             canApply,
             canRunCommands: capabilities.canUseTerminal === true,
             threadId: codeThread.id,
-            signal: requestSignal,
+            executionId,
+            resumeState: resumeRecord ? (executionRecord.checkpoint || { state: null, snapshot: { staged: [] } }) : null,
+            signal: executionSignal,
             onEvent: event => codeAgentStream?.send(event),
+            onCheckpoint: async checkpointValue => {
+              await executionStore.checkpoint(executionId, {
+                status: checkpointValue.status,
+                stage: checkpointValue.stage,
+                checkpoint: { state: checkpointValue.state, snapshot: checkpointValue.snapshot, revision: checkpointValue.revision },
+                ...(checkpointValue.result ? { result: checkpointValue.result } : {}),
+                ...(checkpointValue.applied ? { applied: checkpointValue.applied } : {}),
+                ...(checkpointValue.error !== undefined ? { error: checkpointValue.error } : {})
+              });
+              if (checkpointValue.status === "running") codeAgentStream?.send({ type: "execution.checkpoint", execution_id: executionId, stage: checkpointValue.stage, revision: checkpointValue.revision, staged_paths: (checkpointValue.snapshot?.staged || []).map(item => item.path) });
+            },
             review: async ({ changeSet }) => (await handlers.reviewChangeSet({ changeSet })).result,
             classifyContracts: async ({ changeSet }) => (await handlers.classifyChangeSetContracts({ changeSet })).result,
             apply: async ({ changeSet, selectedIds, signal }) => {
-              const applied = await handlers.applyChangeSet({ changeSet, selectedIds }, { signal });
-              const appliedResult = applied.result;
-              await recordCodeAction(app, session, {
+              const prior = (await handlers.findAppliedChangeSet({ changeSetId: changeSet.id, selectedIds })).result;
+              const appliedResult = prior || (await withProjectMutationLock(repoRoot, () => handlers.applyChangeSet({ changeSet, selectedIds }, { signal }), { owner: "agent-apply" })).result;
+              const agentApplyWarning = await recordCodeActionAfterMutation(app, session, {
                 actionType: "ai.change_set.apply",
                 summary: appliedResult.summary,
                 details: {
@@ -4107,16 +4483,30 @@ async function handleFeltusCodeRequest(req, res, url) {
                   undo_token: appliedResult.undo_token
                 }
               });
+              if (agentApplyWarning) agentWarnings.push(agentApplyWarning);
               return appliedResult;
             }
-          })
-        };
+          });
+        } catch (error) {
+          // Unexpected failures keep the last checkpoint (staged work) and stay resumable.
+          await executionStore.checkpoint(executionId, {
+            status: error?.status === 403 ? "failed" : "interrupted",
+            stage: "error",
+            error: { code: String(error?.code || "AGENT_EXECUTION_FAILED").slice(0, 80), message: String(error?.message || "Agent execution failed.").slice(0, 500), ...(error?.recovery ? { recovery: error.recovery } : {}) }
+          }, { lease: false }).catch(() => {});
+          throw Object.assign(error, { execution_id: executionId });
+        } finally {
+          clearInterval(leaseHeartbeat);
+          codeAgentExecutions.delete(executionId);
+          requestSignal.removeEventListener?.("abort", forwardAbort);
+        }
+        result = { ok: true, result: agentWarnings.length ? { ...loopResult, warnings: agentWarnings } : loopResult };
         actionType = "ai.studio_agent";
       }
       const value = result.result;
       const usage = value?.usage || value?.changeSet?.usage || value?.plan?.usage || {};
       const changeSet = value?.changeSet || (value?.operations ? value : null);
-      await recordCodeAction(app, session, {
+      const turnActivityWarning = await (studioAgentRoute ? recordCodeActionAfterMutation : recordCodeAction)(app, session, {
         actionType,
         model: requestedModel,
         prompt,
@@ -4148,14 +4538,18 @@ async function handleFeltusCodeRequest(req, res, url) {
             applied_paths: value?.applied?.applied?.map(operation => operation.path) || [],
             pending_paths: value?.pending_approval?.change_set?.operations?.map(operation => operation.path) || [],
             pending_commands: value?.pending_commands || [],
-            blocker: value?.blocker || null
+            blocker: value?.blocker || null,
+            execution_id: value?.execution_id || null,
+            execution_status: value?.status || null,
+            blocker_code: value?.blocker_code || null
           } : {})
         }
       });
+      if (turnActivityWarning && value && typeof value === "object") value.warnings = [...(value.warnings || []), turnActivityWarning];
       await recordUsage({ appId: app.id, category: "AI", operation: `code.${actionType}`, model: requestedModel, requestId: requestContext.getStore()?.requestId, inputUnits: usage.input_tokens || 0, outputUnits: usage.output_tokens || 0 });
       if (codeAgentStream) {
         const { events: _streamedEvents, ...streamedResult } = value || {};
-        codeAgentStream.completed({ ok: true, result: streamedResult, model: requestedModel, thread_id: codeThread.id, request_id: requestContext.getStore()?.requestId || null });
+        codeAgentStream.completed({ ok: true, status: streamedResult.status, execution_id: streamedResult.execution_id, result: streamedResult, model: requestedModel, thread_id: codeThread.id, request_id: requestContext.getStore()?.requestId || null });
         return true;
       }
       send(res, 200, { ...result, ...(codeThread ? { thread_id: codeThread.id } : {}), model: requestedModel, request_id: requestContext.getStore()?.requestId });
@@ -4176,9 +4570,10 @@ async function handleFeltusCodeRequest(req, res, url) {
       const { ai, policy } = await createConfiguredAI();
       if (!policy.sendProjectContext) { send(res, 403, { code: "AI_CODE_CONTEXT_NOT_APPROVED", error: "The AI endpoint trust policy does not allow sending project code context." }); return true; }
       const installed = await ai.listModels();
-      const requestedModel = String(body.model || ai.model);
+      const { routeModel } = await import("./lib/feltus-ai-router.js");
+      const requestedModel = routeModel({ installedModels: installed, defaultModel: ai.model, capability: "coding", requestedModel: String(body.model || "") }).model;
       if (!installed.some(model => model.name === requestedModel)) { send(res, 400, { code: "FELTUS_AI_MODEL_NOT_INSTALLED", error: "Selected model is not available on the configured FELTUS AI runtime." }); return true; }
-      const handlers = createFeltusCodeHandlers({ repoRoot, aiGateway: createFeltusCodeAIGateway(ai) });
+      const handlers = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, aiGateway: createFeltusCodeAIGateway(ai) });
       const streamingPlan = route === "/api/code/ai/plan/stream";
       const actionType = route.includes("/plan") ? "ai.plan" : route.endsWith("/agent") ? "ai.agent" : "ai.edit.propose";
       try {
@@ -4222,7 +4617,7 @@ async function handleFeltusCodeRequest(req, res, url) {
         }
         const value = result.result;
         const usage = value?.usage || value?.proposal?.usage || {};
-        await recordCodeAction(app, session, { actionType, model: requestedModel, prompt, summary: route.includes("/plan") ? String(value?.content || "Plan complete").slice(0, 3000) : String(value?.summary || value?.proposal?.summary || "Code proposal created"), usage, details: route.endsWith("/edit") ? { paths: value?.files?.map(file => file.path) || [] } : route.endsWith("/agent") ? { task: value?.task || body.task || "applicable-default", validationPassed: value?.validationPassed, applied: value?.applied?.map(file => file.path) || [], taskRuns: value?.taskRuns || [] } : {} });
+        await (value?.appliedByAgent ? recordCodeActionAfterMutation : recordCodeAction)(app, session, { actionType, model: requestedModel, prompt, summary: route.includes("/plan") ? String(value?.content || "Plan complete").slice(0, 3000) : String(value?.summary || value?.proposal?.summary || "Code proposal created"), usage, details: route.endsWith("/edit") ? { paths: value?.files?.map(file => file.path) || [] } : route.endsWith("/agent") ? { task: value?.task || body.task || "applicable-default", validationPassed: value?.validationPassed, applied: value?.applied?.map(file => file.path) || [], undo_token: value?.undo_token || null, taskRuns: value?.taskRuns || [] } : {} });
         await recordUsage({ appId: app.id, category: "AI", operation: `code.${actionType}`, model: requestedModel, requestId: requestContext.getStore()?.requestId, inputUnits: usage.input_tokens || 0, outputUnits: usage.output_tokens || 0 });
         if (streamingPlan) {
           res.write(`${JSON.stringify({ done: true, result: value, model: requestedModel, request_id: requestContext.getStore()?.requestId })}\n`);
@@ -4238,8 +4633,8 @@ async function handleFeltusCodeRequest(req, res, url) {
     }
     if (route === "/api/code/ai/apply" && method === "POST") {
       const result = await code.applyEdit({ files: body.files, allowedPaths: body.allowed_paths });
-      await recordCodeAction(app, session, { actionType: "ai.edit.apply", summary: `Applied ${(result.files || []).length} accepted file change(s)`, details: { paths: result.files?.map(file => file.path) || [] } });
-      send(res, 200, result); return true;
+      const editActivityWarning = await recordCodeActionAfterMutation(app, session, { actionType: "ai.edit.apply", summary: `Applied ${(result.files || []).length} accepted file change(s)`, details: { paths: result.files?.map(file => file.path) || [], undo_token: result.undo_token || null } });
+      send(res, 200, editActivityWarning ? { ...result, warnings: [editActivityWarning] } : result); return true;
     }
 
     send(res, 404, { code: "CODE_ROUTE_NOT_FOUND", error: "FELTUS CODE route not found." });
@@ -4250,6 +4645,7 @@ async function handleFeltusCodeRequest(req, res, url) {
       codeAgentStream.error({
         ok: false,
         code: error?.code || "FELTUS_CODE_REQUEST_FAILED",
+        ...(error?.execution_id ? { execution_id: error.execution_id, resumable: true } : {}),
         error: status >= 500 && !["REQUEST_CANCELLED", "AI_AGENT_INVALID_RESPONSE"].includes(error?.code) ? "FELTUS CODE agent failed." : error?.message || "FELTUS CODE agent failed.",
         ...(error?.recovery ? { recovery: error.recovery } : {}),
         request_id: requestContext.getStore()?.requestId || null
@@ -4649,7 +5045,7 @@ async function loadProjectContextMap({ organizationId, appId, app }) {
   }
 
   const repoRoot = codeRepositoryRoot(appId);
-  await assertNoSymlinkTraversal(CODE_WORKSPACE_ROOT, appId);
+  await assertCodeRepositoryRoot(appId);
   const workspaceStat = await fs.promises.lstat(repoRoot).catch(error =>
     error?.code === "ENOENT" ? null : Promise.reject(error)
   );
@@ -4666,7 +5062,7 @@ async function loadProjectContextMap({ organizationId, appId, app }) {
     });
   }
 
-  const code = createFeltusCodeHandlers({ repoRoot });
+  const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
   const indexed = await code.repoIndex();
   return indexed.files;
 }
@@ -4711,7 +5107,7 @@ const handleApplicationStateApi = createApplicationStateHandler({
   validateReconciliation: async ({ applicationId, sourceCommit, sourceCheckpointId }) => {
     const repoRoot = codeRepositoryRoot(applicationId);
     if (!fs.existsSync(repoRoot)) return { ready_for_release: false, reason: "Initialize the project code workspace to validate the observed source checkpoint." };
-    const code = createFeltusCodeHandlers({ repoRoot });
+    const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
     const [head, status] = await Promise.all([code.gitHead(), code.gitStatus()]);
     const expected = String(sourceCommit || "").toLowerCase();
     if (!/^[0-9a-f]{40,64}$/.test(expected) || head.commit.toLowerCase() !== expected) {
@@ -4756,7 +5152,7 @@ const handleApplicationStateApi = createApplicationStateHandler({
       };
     }
     try {
-      const code = createFeltusCodeHandlers({ repoRoot });
+      const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
       const [current, actions] = await Promise.all([
         releaseReadinessCurrentContext({ app, code }),
         loadCodeActivity(app.id, 100)
@@ -4806,7 +5202,7 @@ const handleApplicationStateApi = createApplicationStateHandler({
     const repoRoot = codeRepositoryRoot(app.id);
     if (!fs.existsSync(repoRoot)) return { ready_for_release: false, reason: "Initialize the project code workspace and evaluate release readiness before building." };
     try {
-      const code = createFeltusCodeHandlers({ repoRoot });
+      const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
       const [current, actions] = await Promise.all([
         releaseReadinessCurrentContext({ app, code }),
         loadCodeActivity(app.id, 100)
@@ -4847,7 +5243,7 @@ const handleApplicationStateApi = createApplicationStateHandler({
   loadCodeWorkspaceSource: async ({ appId }) => {
     const repoRoot = codeRepositoryRoot(appId);
     if (!fs.existsSync(repoRoot)) return { available: false, clean: false, commit: null };
-    const code = createFeltusCodeHandlers({ repoRoot });
+    const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
     const [head, status] = await Promise.all([code.gitHead(), code.gitStatus()]);
     const statusLines = String(status.stdout || "").split(/\r?\n/);
     const branchLine = statusLines[0] || "";

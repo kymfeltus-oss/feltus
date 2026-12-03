@@ -1,5 +1,6 @@
 import path from "node:path";
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
 import os from "node:os";
 
 const SENSITIVE_FILE_NAME = /^(?:\.env(?:\..*)?|credentials?(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)|known_hosts|authorized_keys)(?:$)/i;
@@ -113,7 +114,9 @@ export function redactSecrets(text = "") {
     .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:live_|test_|proj-)?[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|sb_(?:publishable|secret)_[A-Za-z0-9_-]{16,})\b/g, "[REDACTED TOKEN]")
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED JWT]")
     .replace(/(authorization:\s*bearer\s+)[^\s]+/gi, "$1[REDACTED]")
-    .replace(/((["'`]?(?:[a-z0-9]+[._-])*?(?:api[_-]?key|key|secret|password|token|private[_-]?key|credentials?|auth|bearer)["'`]?)\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s"'`},;]+)/gi, "$1[REDACTED]")
+    // Prefix segments are bounded ({1,64}, at most 8): the former unbounded `[a-z0-9]+` inside a
+    // repeated group backtracked quadratically on long alphanumeric runs (minified files).
+    .replace(/((["'`]?(?:[a-z0-9]{1,64}[._-]){0,8}?(?:api[_-]?key|key|secret|password|token|private[_-]?key|credentials?|auth|bearer)["'`]?)\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s"'`},;]+)/gi, "$1[REDACTED]")
     .replace(/(postgres(?:ql)?:\/\/[^:\s/]+:)[^@\s/]+(@)/gi, "$1[REDACTED]$2");
 }
 
@@ -127,7 +130,9 @@ export function safeProjectEnvironment({ extra = {} } = {}) {
   for (const [key, value] of Object.entries(process.env)) {
     if (allowed.has(key.toUpperCase()) && typeof value === "string") env[key] = value;
   }
-  const nullConfig = name => { const file = path.join(os.tmpdir(), `feltus-${process.pid}-${name}.npmrc`); try { fs.writeFileSync(file, "", { flag: "a" }); } catch {} return file; };
+  // Empty npm config files so project tasks never read the server user's npmrc credentials.
+  // Best-effort: npm treats a missing config file as empty, so a write failure is not fatal.
+  const nullConfig = name => { const file = path.join(os.tmpdir(), `feltus-${process.pid}-${name}.npmrc`); try { fsSync.writeFileSync(file, "", { flag: "a" }); } catch {} return file; };
   Object.assign(env, {
     CI: "1",
     NO_COLOR: "1",

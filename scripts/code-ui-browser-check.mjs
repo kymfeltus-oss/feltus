@@ -32,6 +32,7 @@ const VIEWPORTS = [
   { name: "narrow", width: 960, height: 800 }
 ];
 const MIN_CONTRAST = 4.5;
+const UI_EXECUTION_ID = "11111111-2222-4333-8444-555555555555";
 const failures = [];
 
 function skipOrFail(reason) {
@@ -282,11 +283,37 @@ async function run() {
               ["turn.error", { ok: false, code: "AI_AGENT_INVALID_RESPONSE", error: "UI check: simulated agent protocol failure." }]
             ])
           });
+        } else if (agentMode === "interrupted") {
+          await route.fulfill({
+            status: 200,
+            headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform" },
+            body: sseBody([
+              ["thread.started", { execution_id: UI_EXECUTION_ID, approval_mode: "auto_edit" }],
+              ["tool.call", { execution_id: UI_EXECUTION_ID, call_id: "1-w", tool: "write_file", path: "hours.txt" }],
+              ["file.diff", { execution_id: UI_EXECUTION_ID, call_id: "1-w-diff", tool: "write_file", path: "hours.txt", operation: "create", added: 1, removed: 0, diff: "+++ b/hours.txt\n+Open 7am" }],
+              ["turn.completed", { execution_id: UI_EXECUTION_ID, status: "interrupted", result: { execution_id: UI_EXECUTION_ID, status: "interrupted", resumable: true, blocker_code: "PROVIDER_TIMEOUT", blocker: "UI check: the AI provider did not respond within the turn time budget.", summary: "UI check: interrupted.", counts: { proposed: 1, staged: 1, validated: 0, applied: 0, pending_approval: 1 } } }]
+            ])
+          });
         } else if (agentMode === "http-error") {
           await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ ok: false, code: "FELTUS_AI_UNAVAILABLE", error: "UI check: simulated AI runtime outage." }) });
         } else {
           await route.abort("failed");
         }
+      });
+
+      let resumeRequests = 0;
+      await context.route("**/api/code/ai/resume**", async route => {
+        resumeRequests += 1;
+        const resumeBody = JSON.parse(route.request().postData() || "{}");
+        await route.fulfill({
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform" },
+          body: sseBody([
+            ["thread.started", { execution_id: resumeBody.execution_id, resumed: true }],
+            ["file.diff", { execution_id: "99999999-9999-4999-8999-999999999999", call_id: "stale-diff", tool: "write_file", path: "stale-from-old-execution.js", operation: "create", diff: "+stale" }],
+            ["turn.completed", { execution_id: resumeBody.execution_id, status: "completed", result: { execution_id: resumeBody.execution_id, status: "completed", summary: "UI check: resumed and finished.", no_changes: true, counts: { proposed: 0, staged: 0, validated: 0, applied: 0, pending_approval: 0 } } }]
+          ])
+        });
       });
 
       try {
@@ -332,6 +359,24 @@ async function run() {
         agentMode = "network-abort";
         await submitAndExpectBanner(frame, { prompt: `${prompt} (network)`, expectedMessage: "REQUEST_FAILED", label: "Network abort" });
         check(agentRequests === 3, `every agent request was intercepted in the browser (${agentRequests} of 3)`);
+
+        // Interrupted execution: honest status, saved-work notice, and a working Resume.
+        agentMode = "interrupted";
+        await frame.locator("#prompt").fill(`${prompt} (interrupted)`);
+        await frame.locator("#send-ai").click();
+        const executionBanner = frame.locator(".agent-execution-banner");
+        await executionBanner.waitFor({ state: "visible", timeout: 15000 });
+        const stateLabel = await frame.locator("#agent-execution-state").innerText();
+        check(/^Interrupted/.test(stateLabel) && !/Complete/.test(stateLabel), `Interrupted execution is never labelled Complete ("${stateLabel}")`);
+        const bannerText = await executionBanner.innerText();
+        check(/PROVIDER_TIMEOUT/.test(bannerText) && /staged file change\(s\) were saved/.test(bannerText), "Interrupted banner names the blocker and the saved staged work");
+        check(await executionBanner.locator("button.agent-execution-resume", { hasText: "Resume" }).count() === 1, "Interrupted banner offers Resume");
+        check(await frame.locator("#prompt").inputValue() === "", "Interrupted: #prompt stays empty");
+        await executionBanner.locator("button.agent-execution-resume").click();
+        await frame.waitForFunction(() => /^Complete/.test(document.getElementById("agent-execution-state")?.textContent || ""), null, { timeout: 15000 });
+        check(resumeRequests === 1, `Resume calls the resume endpoint for the saved execution (${resumeRequests})`);
+        check(await frame.locator(".chat-message.user", { hasText: "(interrupted)" }).count() === 1, "Resume does not duplicate the user message");
+        check(await frame.locator("#agent-execution-list", { hasText: "stale-from-old-execution.js" }).count() === 0, "events from a different execution are ignored");
 
         const previewVisible = await frame.locator("#chat-start-preview").isVisible();
         if (previewVisible) await checkContrast(frame, "#chat-start-preview", "Visible \"Preview my app\" after messages");

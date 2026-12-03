@@ -1395,6 +1395,23 @@ await unavailableExistingAppHandler({ method: "POST", body: { app_name: "Unavail
   unavailableExistingAppResponse, new URL("http://feltus.test/api/apps"));
 assert.equal(unavailableExistingAppResponse.status, 503);
 assert.equal(unavailableExistingAppResponse.json().error_code, "GITHUB_INTEGRATION_UNAVAILABLE");
+// Importing by repository address or from a folder does not need the GitHub sign-in app.
+for (const importSource of ["repository_url", "local_folder"]) {
+  const importResponse = response();
+  await unavailableExistingAppHandler({ method: "POST", body: { app_name: `Import ${importSource}`, creation_path: "existing_application", import_source: importSource } },
+    importResponse, new URL("http://feltus.test/api/apps"));
+  assert.equal(importResponse.status, 201, `${importSource} projects can be created without GitHub integration settings`);
+  assert.equal(importResponse.json().app.setup_data.import_source, importSource);
+  assert.equal(importResponse.json().app.setup_data.product_path, "existing_application");
+}
+const unsupportedImportResponse = response();
+await unavailableExistingAppHandler({ method: "POST", body: { app_name: "Bad source", creation_path: "existing_application", import_source: "ftp" } },
+  unsupportedImportResponse, new URL("http://feltus.test/api/apps"));
+assert.equal(unsupportedImportResponse.status, 400);
+const explicitAccountResponse = response();
+await unavailableExistingAppHandler({ method: "POST", body: { app_name: "Account import", creation_path: "existing_application", import_source: "github_account" } },
+  explicitAccountResponse, new URL("http://feltus.test/api/apps"));
+assert.equal(explicitAccountResponse.status, 503, "connecting a GitHub account still requires GitHub integration settings");
 
 const standaloneCodeResponse = await dispatch("POST", "/api/apps", {
   app_name: "Standalone CODE Workspace",

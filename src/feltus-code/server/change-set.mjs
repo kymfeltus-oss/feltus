@@ -297,7 +297,7 @@ async function backupPath(repoRoot, token) {
   return path.join(folder, `${token}.json`);
 }
 
-async function ensureBackupIgnored(repoRoot) {
+export async function ensureBackupIgnored(repoRoot) {
   const gitDirectory = path.join(repoRoot, ".git");
   const gitStat = await fs.lstat(gitDirectory).catch(error => error?.code === "ENOENT" ? null : Promise.reject(error));
   if (!gitStat?.isDirectory()) return;
@@ -395,11 +395,26 @@ function errorDetails(error) {
   };
 }
 
+// Atomic replace of a backup snapshot. On Windows, antivirus or the search indexer can
+// briefly hold the just-written target open, so rename fails with EPERM/EBUSY/EACCES;
+// retry a few times with short backoff before treating it as a real failure.
+export async function replaceFileAtomically(temporary, target) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.rename(temporary, target);
+      return;
+    } catch (error) {
+      if (process.platform !== "win32" || attempt >= 8 || !["EPERM", "EBUSY", "EACCES"].includes(error?.code)) throw error;
+      await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
+}
+
 async function persistBackupSnapshot(target, snapshot) {
   const temporary = `${target}.${crypto.randomUUID()}.tmp`;
   try {
     await fs.writeFile(temporary, JSON.stringify(snapshot), { encoding: "utf8", flag: "wx", mode: 0o600 });
-    await fs.rename(temporary, target);
+    await replaceFileAtomically(temporary, target);
   } catch (error) {
     await fs.rm(temporary, { force: true }).catch(cleanupError => {
       error.cleanupError = cleanupError;
@@ -565,7 +580,7 @@ export async function undoChangeSet({ repoRoot, token, confirm = false }) {
   snapshot.used_at = new Date().toISOString();
   const temporary = `${target}.${crypto.randomUUID()}.tmp`;
   await fs.writeFile(temporary, JSON.stringify(snapshot), { encoding: "utf8", flag: "wx", mode: 0o600 });
-  await fs.rename(temporary, target);
+  await replaceFileAtomically(temporary, target);
   return {
     change_set_id: snapshot.change_set_id,
     summary: snapshot.summary,
@@ -617,5 +632,38 @@ export async function updateDesignUndoMetadata({ repoRoot, token, metadata }) {
   snapshot.feltus_design = JSON.parse(JSON.stringify(metadata));
   const temporary = `${target}.${crypto.randomUUID()}.tmp`;
   await fs.writeFile(temporary, JSON.stringify(snapshot), { encoding: "utf8", flag: "wx", mode: 0o600 });
-  await fs.rename(temporary, target);
+  await replaceFileAtomically(temporary, target);
+}
+
+// Idempotent Apply: returns the existing result when this exact change set and selection was
+// already applied and its files are still in the applied state (a retried request, a double
+// click, or a resume after the apply completed). Returns null otherwise.
+export async function findAppliedChangeSet({ repoRoot, changeSetId, selectedIds = null, limit = 200 }) {
+  if (!changeSetId) return null;
+  const folder = resolveInside(repoRoot, BACKUP_FOLDER);
+  let names;
+  try {
+    await assertNoSymlinkTraversal(repoRoot, BACKUP_FOLDER);
+    names = (await fs.readdir(folder)).filter(name => /^[0-9a-f-]{36}\.json$/i.test(name));
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+  const stats = await Promise.all(names.map(async name => ({ name, mtime: (await fs.stat(path.join(folder, name)).catch(() => null))?.mtimeMs || 0 })));
+  const wanted = selectedIds ? [...new Set(selectedIds.map(String))].sort().join("|") : null;
+  for (const { name } of stats.sort((a, b) => b.mtime - a.mtime).slice(0, limit)) {
+    let snapshot;
+    try { snapshot = JSON.parse(await fs.readFile(path.join(folder, name), "utf8")); } catch { continue; }
+    if (snapshot.change_set_id !== changeSetId || snapshot.used_at || snapshot.recovery?.status !== "applied") continue;
+    if (wanted && (snapshot.operations || []).map(operation => operation.id).sort().join("|") !== wanted) continue;
+    try { await verifyUndoSnapshot(repoRoot, snapshot); } catch { continue; }
+    return {
+      change_set_id: snapshot.change_set_id,
+      summary: snapshot.summary,
+      applied: (snapshot.operations || []).map(({ before: _before, after_sha256: _after, ...operation }) => operation),
+      undo_token: snapshot.token,
+      idempotent_replay: true
+    };
+  }
+  return null;
 }

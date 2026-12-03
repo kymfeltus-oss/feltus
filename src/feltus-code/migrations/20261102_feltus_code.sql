@@ -1,3 +1,8 @@
+-- SUPERSEDED SCAFFOLD SCHEMA - NOT APPLIED.
+-- The authoritative FELTUS CODE schema is supabase/migrations/20261102010000_feltus_code.sql
+-- (app_id, created_by, RLS via feltus_can_access_app). This file is excluded from the
+-- production build (.dockerignore) and kept only as historical scaffold reference.
+
 -- FELTUS CODE additive schema.
 -- Adapt RLS policies to the existing FELTUS project-membership conventions.
 

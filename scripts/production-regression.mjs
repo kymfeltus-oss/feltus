@@ -120,7 +120,12 @@ check("FELTUS CODE is mounted behind FELTUS auth and project scope", () => {
   assert.match(html, /id="feltusCodeFrame"/);
   assert.match(server, /authorizedCodeProject\(appId, permission\)/);
   assert.match(server, /const repoRoot = codeRepositoryRoot\(app\.id\)/);
-  assert.match(server, /return path\.join\(CODE_WORKSPACE_ROOT, appId\)/);
+  // In production every project root is the private workspace: linked local folders exist only
+  // in local development and FELTUS_CODE_LOCAL_ROOTS is refused at startup in production.
+  assert.match(server, /return codeLocalFolders\.cachedPath\(appId\) \|\| path\.join\(CODE_WORKSPACE_ROOT, appId\)/);
+  assert.match(server, /if \(IS_PRODUCTION && CODE_LOCAL_ROOTS\.length\) \{\s*throw new Error/, "local folders are refused in production");
+  assert.match(server, /enabled: isLocalFolderAccessEnabled\(\{ environment: FELTUS_ENV, localDevMode: LOCAL_DEV_MODE, roots: CODE_LOCAL_ROOTS \}\)/, "local folders require local development mode");
+  assert.match(server, /await assertCodeRepositoryRoot\(app\.id\);/, "the repository root is verified on every CODE request");
   assert.match(server, /consumeOperationRateLimit\(req, "feltus-code"/);
   assert.match(server, /FELTUS_CODE_WORKSPACE_ROOT/);
   assert.match(compose, /feltus_code_workspaces:\/data\/feltus-code/);
@@ -838,7 +843,12 @@ check("current API route inventory covers server handlers", () => {
 
 check("production Docker runtime and build-context exclusions", () => {
   assert.match(dockerfile, /^FROM node:22-alpine/m);
-  assert.match(dockerfile, /^RUN apk add --no-cache git$/m);
+  assert.match(dockerfile, /^RUN apk add --no-cache git docker-cli$/m, "runtime packages are exactly git and the Docker CLI (for a remote mTLS engine only)");
+  assert.doesNotMatch(compose, /docker\.sock/, "no Docker socket is mounted into any service");
+  assert.match(compose, /DOCKER_HOST: \$\{FELTUS_CODE_DOCKER_HOST:-\}/, "the FELTUS CODE Docker engine is opt-in and remote");
+  assert.match(compose, /- \/data\/feltus-code-docker\/client-certs:\/run\/feltus-code-docker:ro/, "Docker client certificates are mounted read-only");
+  assert.match(server, /DOCKER_HOST over TCP requires DOCKER_TLS_VERIFY=1/, "remote Docker without mTLS is refused in production");
+  assert.match(server, /const CODE_VALIDATION_TEMP_ROOT = path\.join\(CODE_WORKSPACE_ROOT, "\.validation-workspaces"\)/, "validation snapshots stay off the small noexec /tmp");
   assert.match(dockerfile, /^RUN git --version$/m);
   assert.match(compose, /^  app:[\s\S]{0,150}dockerfile: Dockerfile/m);
   assert.match(compose, /^  worker:[\s\S]{0,150}dockerfile: Dockerfile/m);

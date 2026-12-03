@@ -424,7 +424,7 @@ try {
   assert.ok(tasks.list().includes("git-status"));
   assert.ok(tasks.list().includes("git-diff"));
   assert.deepEqual(tasks.list(), ["git-status", "git-diff"]);
-  assert.deepEqual(Object.keys(DEFAULT_TASKS), ["git-status", "git-diff", "npm-check", "npm-test-core", "npm-regression", "compose-config"]);
+  assert.deepEqual(Object.keys(DEFAULT_TASKS), ["git-status", "git-diff", "npm-check", "npm-test", "npm-build", "npm-test-core", "npm-regression", "compose-config"]);
   assert.ok(Object.values(DEFAULT_TASKS).every(task => typeof task.command === "string" && !task.shell));
   const statusTask = await tasks.run("git-status");
   assert.equal(statusTask.code, 0);
