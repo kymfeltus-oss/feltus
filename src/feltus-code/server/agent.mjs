@@ -181,7 +181,7 @@ function finalSummary(value) {
 }
 
 function finalDecision(thought, source, title = "", noChangesNeeded = false) {
-  return { thought, final: { summary: String(source || "Agent turn complete.").slice(0, 3000), title: String(title || "").slice(0, 240), ...(noChangesNeeded ? { no_changes_needed: true } : {}) } };
+  return { thought, final: { summary: source.trim().slice(0, 3000), title: String(title || "").slice(0, 240), ...(noChangesNeeded ? { no_changes_needed: true } : {}) } };
 }
 
 function callFromObject(call, index) {

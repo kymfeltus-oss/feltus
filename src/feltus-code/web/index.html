@@ -129,7 +129,7 @@
                 <button id="chat-start-preview" class="primary" type="button">Preview my app</button>
               </article>
             </div>
-            <section id="plan-card" class="plan-card" hidden>
+            <section id="plan-card" class="plan-card" tabindex="-1" hidden>
               <div class="mini-heading"><div><p class="eyebrow">Plan</p><h2 id="plan-title">Implementation plan</h2></div><span id="plan-state" class="status-pill">Ready</span></div>
               <p id="plan-summary"></p><ol id="plan-steps" class="plan-steps"></ol><div id="plan-files" class="plan-files"></div>
               <div class="action-row"><button id="start-build" class="primary" type="button">Continue</button><button id="dismiss-plan" type="button">Dismiss</button></div>
@@ -141,7 +141,7 @@
                   <div class="agent-roster" aria-label="Agent plan state"><span data-agent="app-architect">Architect</span><span data-agent="project-agent">Project</span><span data-agent="code-agent">Code</span><span data-agent="devops-agent">DevOps</span><span id="ai-runtime-status" class="state-dot large" role="status" title="Checking AI"></span></div>
                   <button id="run-agent" type="button">Run agent with validation</button>
                   <p class="assistant-note">FELTUS reads only relevant project files, blocks secrets, and shows every proposed change for review before applying it.</p>
-                  <div id="context-chips" class="context-chips" aria-label="Technical context included"><span>App context</span><span>Safe changes</span></div>
+                  <div id="context-chips" class="context-chips" aria-label="Technical context included"><button id="view-project-map" type="button" disabled>View project map</button><span>App context</span><span>Safe changes</span></div>
                 </div>
               </details>
               <div id="assistant-error" class="assistant-error" role="alert" aria-live="assertive" hidden></div>
@@ -179,7 +179,10 @@
             <aside class="project-panel panel" aria-label="Project files and tools">
               <div class="panel-title"><div><p class="eyebrow">Project</p><h2>Files</h2></div><button id="refresh-tree" class="icon-button" type="button" title="Refresh files">↻</button></div>
               <div class="project-actions"><button id="new-file" type="button">＋ File</button><button id="new-folder" type="button">＋ Folder</button><button id="go-to-file" type="button">Go to</button></div>
-              <label class="search-field"><span>⌕</span><input id="search" type="search" placeholder="Search project" autocomplete="off" /></label>
+              <form id="project-search" class="action-row" role="search">
+                <label class="search-field"><span aria-hidden="true">⌕</span><input id="search" type="search" aria-label="Search project" placeholder="Search project" autocomplete="off" /></label>
+                <div class="action-row"><button type="submit">Search</button><button id="clear-search" type="button" disabled>Clear search</button></div>
+              </form>
               <div id="search-results" class="search-results" aria-live="polite"></div>
               <div class="tree-heading"><button id="tree-up" type="button">↑</button><span id="tree-path">.</span></div>
               <div id="tree" class="tree" aria-label="Project files"></div>
@@ -261,7 +264,7 @@
                   <section class="design-card design-canvas-card" aria-labelledby="design-canvas-heading">
                     <div class="mini-heading"><div><strong id="design-canvas-heading">Canvas and Responsive Preview</strong><small>Actual isolated application preview</small></div><div class="design-viewports" role="group" aria-label="Responsive preview size"><button type="button" data-design-viewport="desktop" class="active">Desktop</button><button type="button" data-design-viewport="tablet">Tablet</button><button type="button" data-design-viewport="mobile">Mobile</button></div></div>
                     <div class="design-canvas-toolbar"><label for="design-page">Page</label><select id="design-page"></select><label for="design-component">Selected component</label><select id="design-component"><option value="">Choose a managed component</option></select><button id="design-start-preview" type="button">Start actual Preview</button><button id="design-refresh-preview" type="button">Refresh Preview</button></div>
-                    <p id="design-canvas-help" class="assistant-note">Choose a component or select a tagged component in the running Preview. The Canvas uses component identity; it does not reposition arbitrary elements.</p>
+                    <div id="design-component-targets" class="design-canvas-toolbar" role="group" aria-label="Select a canvas component" hidden></div>
                     <div class="design-preview-shell"><iframe id="design-preview-frame" title="Actual application responsive preview" hidden sandbox="allow-scripts allow-forms allow-modals allow-popups allow-same-origin"></iframe><div id="design-preview-empty" class="preview-empty"><span>◧</span><strong>Actual Preview is not running</strong><p>Start Preview to inspect this app's current source.</p></div></div>
                   </section>
 
@@ -304,13 +307,13 @@
           <section id="pane-data" class="workspace-pane" data-pane="data" hidden>
             <div class="pane-heading"><div><p class="eyebrow">App data</p><h1>Information and permissions</h1><p>See what this app remembers. Ask App Architect to propose additions in everyday language before anything changes.</p></div><button id="refresh-data" type="button">Refresh</button></div>
             <div id="schema-content" class="schema-grid"><div class="skeleton-card"></div><div class="skeleton-card"></div></div>
-            <section id="schema-proposal" class="schema-proposal" hidden><div class="mini-heading"><strong>Proposed data changes</strong><span class="status-pill">Review required</span></div><div id="schema-proposal-content"></div><button id="apply-schema" class="primary" type="button">Apply approved data changes</button></section>
+            <section id="schema-proposal" class="schema-proposal" hidden><div class="mini-heading"><strong>Proposed data changes</strong><span class="status-pill">Review required</span></div><div id="schema-proposal-content"></div><div class="action-row"><button id="apply-schema" class="primary" type="button">Apply approved data changes</button><button id="review-schema-plan" type="button">Review plan</button></div></section>
           </section>
 
           <section id="pane-terminal" class="workspace-pane terminal-pane" data-pane="terminal" hidden>
             <div class="pane-toolbar"><div><strong>Tasks</strong><small>Controlled project commands only</small></div><div><select id="agent-task" aria-label="Project task"></select><button id="run-task" class="primary" type="button">Run</button><button id="cancel-task" type="button" hidden>Cancel</button></div></div>
             <div class="task-presets"><button type="button" data-task="npm-check">Run check</button><button type="button" data-task="npm-test-core">Run tests</button><button type="button" data-task="npm-regression">Run regression</button><button type="button" data-task="git-diff">Show Git diff</button></div>
-            <div class="terminal-output"><div class="mini-heading"><strong id="output-title">No task running</strong><span id="task-result" class="status-pill">Ready</span></div><pre id="output">Choose an available project task. FELTUS never opens an unrestricted host shell.</pre></div>
+            <div class="terminal-output"><div class="mini-heading"><strong id="output-title">No task running</strong><div class="action-row"><span id="task-result" class="status-pill">Ready</span><button id="copy-output" type="button" disabled>Copy output</button></div></div><pre id="output">Choose an available project task. FELTUS never opens an unrestricted host shell.</pre></div>
           </section>
 
           <section id="pane-changes" class="workspace-pane" data-pane="changes" hidden>

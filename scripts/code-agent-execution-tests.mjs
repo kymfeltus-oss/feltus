@@ -387,15 +387,86 @@ try {
     assert.equal(h.spy.runs.length, 3, "initial attempt plus two repairs");
   });
 
-  await test("verified no-op and analysis requests complete; false zero-change completion is blocked", async () => {
+  await test("Build completes with verified inspection findings and zero file changes", async () => {
     const root = await workspace({ add: "a + b" });
-    const verified = await run(root, [call("read_file", { path: "app.js" }), finish("add() already returns the sum.", { no_changes_needed: true })], { prompt: "Fix the add function" });
-    assert.equal(verified.result.status, "completed");
-    assert.equal(verified.result.no_changes, true);
+    const summary = "In app.js, add() already returns a + b, so the arithmetic fix is present.";
+    const { result, h, checkpoints } = await run(root, [
+      call("read_file", { path: "app.js" }),
+      finish(summary)
+    ], { prompt: "Check whether the arithmetic fix is already present in app.js." });
+    assert.equal(result.intent, "change", "inspection still works when the prompt mentions a fix");
+    assert.equal(result.status, "completed");
+    assert.equal(result.no_changes, true);
+    assert.equal(result.blocker_code, undefined);
+    assert.equal(result.summary, summary);
+    assert.equal(result.changeSet, null);
+    assert.equal(h.spy.applies, 0);
+    assert.equal(checkpoints.at(-1).status, "completed");
+    assert.deepEqual(checkpoints.at(-1).snapshot.staged, []);
+  });
+
+  await test("Build accepts a successful verification command as zero-edit evidence", async () => {
+    const root = await workspace({ add: "a + b" });
+    const { result, h } = await run(root, [
+      call("run_command", { task_or_cmd: "node-check" }),
+      finish("Check passed.")
+    ], { prompt: "Verify the arithmetic fix by running the check." });
+    assert.deepEqual(h.spy.runs, ["node-check"]);
+    assert.equal(result.validation.status, "passed");
+    assert.equal(result.status, "completed");
+    assert.equal(result.no_changes, true);
+    assert.equal(result.blocker_code, undefined);
+  });
+
+  await test("Build accepts a substantive explanation for completing without edits", async () => {
+    const root = await workspace({ add: "a + b" });
+    const { result } = await run(root, [
+      finish("No files changed because the request was for a comparison. A function declaration gets its this from the call site, while an arrow function captures this from its enclosing scope.")
+    ], { prompt: "Compare how the two function forms create their this bindings. Give a written explanation." });
+    assert.equal(result.intent, "change");
+    assert.equal(result.tool_calls, 0);
+    assert.equal(result.status, "completed");
+    assert.equal(result.no_changes, true);
+    assert.equal(result.blocker_code, undefined);
     const analysis = await run(root, [finish("It adds two numbers.")], { prompt: "What does app.js do?" });
     assert.equal(analysis.result.status, "completed");
-    const unjustified = await run(root, [finish("Done!", { no_changes_needed: true })], { prompt: "Add a subtract function" });
-    assert.equal(unjustified.result.blocker_code, "NO_IMPLEMENTATION_EVIDENCE", "no_changes_needed without investigation is rejected");
+  });
+
+  await test("Build blocks hollow zero-edit completions for change and inspection requests", async () => {
+    const root = await workspace();
+    for (const { replies, prompt } of [
+      { replies: [finish("Done!", { no_changes_needed: true })], prompt: "Add a subtract function" },
+      { replies: [finish("")], prompt: "Explain what the arithmetic function does." },
+      { replies: [finish("I have completed the task successfully.")], prompt: "Explain what the arithmetic function does." },
+      { replies: [finish("I couldn't complete the request.")], prompt: "Explain what the arithmetic function does." },
+      { replies: [finish("No edits were needed because all tests passed successfully.")], prompt: "Fix the add function" },
+      { replies: [finish("Reviewed the previous turn; no further changes required.")], prompt: "Add a subtract function" },
+      { replies: [call("read_file", { path: "app.js" }), finish("Fixed the arithmetic function.")], prompt: "Fix the add function" },
+      { replies: [call("run_command", { task_or_cmd: "node-check" }), finish("Done.")], prompt: "Verify the arithmetic fix by running the check." }
+    ]) {
+      const { result } = await run(root, replies, { prompt });
+      assert.equal(result.status, "blocked");
+      assert.equal(result.blocker_code, "NO_IMPLEMENTATION_EVIDENCE");
+      assert.equal(result.no_changes, false);
+      assert.equal(result.changeSet, null);
+    }
+  });
+
+  await test("Build edits still enter change-set review before suggest-mode approval", async () => {
+    const root = await workspace();
+    const { result, h, checkpoints } = await run(root, [
+      call("read_file", { path: "app.js" }),
+      call("edit_file", { path: "app.js", old_text: "return a - b;", new_text: "return a + b;" }),
+      finish("Fixed add().")
+    ], { mode: "suggest" });
+    assert.equal(result.status, "awaiting_approval");
+    assert.equal(result.blocker_code, undefined);
+    assert.equal(result.no_changes, false);
+    assert.equal(result.review.operations[0].path, "app.js");
+    assert.deepEqual(result.pending_approval.change_set.operations.map(operation => operation.path), ["app.js"]);
+    assert.deepEqual(checkpoints.at(-1).snapshot.staged.map(file => file.path), ["app.js"]);
+    assert.equal(h.spy.applies, 0);
+    assert.match(await read(root, "app.js"), /return a - b;/);
   });
 
   await test("no_changes_needed requires reading the files the request names", async () => {

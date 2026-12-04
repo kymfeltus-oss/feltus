@@ -11,6 +11,7 @@
 //   - cancellation of Preview startup and dependency installation
 //   - file conflict recovery, draft confirmations, and closing file tabs
 //   - remaining-change review, exact checkpoint selection, and the Builds handoff
+//   - search recovery, selection handoff, assistant retries, and keyboard workspace actions
 //
 // Agent requests are intercepted in the browser, so the check never calls the AI model
 // and never changes workspace files. It only runs against a loopback host.
@@ -326,7 +327,10 @@ async function checkEditorDraftSafety(page, frame) {
     const tabs = frame.locator("#file-tabs");
     const tab = path => tabs.locator(".file-tab", { hasText: path });
     const closeTab = path => tabs.getByRole("button", { name: `Close ${path}`, exact: true });
-    const openFile = path => frame.locator("#tree .tree-item", { hasText: path }).click();
+    const openFile = async path => {
+      await frame.locator("#tree .tree-item", { hasText: path }).click();
+      await frame.locator("#active-file", { hasText: path }).waitFor({ state: "visible" });
+    };
     const conflictDraft = "<h1>Unsaved draft</h1>\n";
     const compare = frame.getByRole("button", { name: "Compare with saved file" });
     const reload = frame.getByRole("button", { name: "Reload saved file" });
@@ -574,6 +578,175 @@ async function checkWorkflowCompletion(page, frame) {
     await builds.waitFor({ state: "hidden" });
     check(!(await builds.isVisible()), "Launch hides Open Builds once a matching verified artifact is available");
   } finally {
+    for (const [pattern, handler] of Object.entries(routes)) await context.unroute(pattern, handler);
+  }
+}
+
+async function checkWorkspaceActions(page, frame) {
+  const context = page.context();
+  const filePath = "index.html";
+  const source = "<h1>Hello</h1>\n";
+  const slowSearch = Promise.withResolvers();
+  const clearedSearch = Promise.withResolvers();
+  const requests = new Map();
+  const preview = { status: "running", available: true, script: "dev", errors: [] };
+  const stopped = { ...preview, status: "stopped" };
+  const component = (id, name) => ({ id, name, page_id: "home", type: "section", ownership_state: "FELTUS_MANAGED", reconciliation_state: "synchronized", sync_state: "synchronized", content: null });
+  const bodyFor = (route, mode) => {
+    const bodies = requests.get(mode) || [];
+    bodies.push(route.request().postDataJSON());
+    requests.set(mode, bodies);
+    return bodies.length;
+  };
+  const fail = route => route.fulfill({ status: 503, json: { ok: false, code: "UI_ASSISTANT_FAILURE", error: "UI check: simulated assistant failure." } });
+  const routes = {
+    "**/api/code/search?**": async route => {
+      const query = new URL(route.request().url()).searchParams.get("q");
+      if (query === "slow") await slowSearch.promise;
+      if (query === "cleared") await clearedSearch.promise;
+      return route.fulfill({ json: { ok: true, results: [{ path: filePath, line: 1, preview: `${query} match` }] } });
+    },
+    "**/api/code/file?**": route => route.fulfill({ json: { ok: true, content: source, sha256: "a".repeat(64) } }),
+    "**/api/code/ai/architect?**": route => bodyFor(route, "plan") === 1 ? fail(route) : route.fulfill({ json: {
+      ok: true, result: { title: "Data plan", summary: "Add customer data", steps: [{ title: "Design customer data" }], data_models: [{ name: "customers" }] }
+    } }),
+    "**/api/code/ai/plan/stream?**": route => {
+      const { mode } = route.request().postDataJSON();
+      const first = bodyFor(route, mode) === 1;
+      const event = first ? { error: { code: "UI_ASSISTANT_FAILURE", message: "UI check: simulated assistant failure." } } : { delta: `${mode} retry succeeded.` };
+      return route.fulfill({ contentType: "application/x-ndjson", body: `${JSON.stringify(event)}\n` });
+    },
+    "**/api/code/ai/change-set?**": route => {
+      const { mode } = route.request().postDataJSON();
+      return bodyFor(route, mode) === 1 ? fail(route) : route.fulfill({ json: {
+        ok: true, result: { id: UI_EXECUTION_ID, summary: `${mode} retry succeeded.`, operations: [{ id: "heading", type: "update", path: filePath, content: source }] }
+      } });
+    },
+    "**/api/code/repo-map?**": route => route.fulfill({ json: { ok: true, map: "index.html\nsrc/main.js symbols: init" } }),
+    "**/api/code/design?**": route => route.fulfill({ json: {
+      initialized: true, design_state: { pages: [{ id: "home", title: "Home" }], components: [component("hero", "Hero"), component("footer", "Footer")] }
+    } }),
+    "**/api/code/preview/start?**": route => route.fulfill({ json: { ok: true, preview } }),
+    "**/api/code/preview/heartbeat?**": route => route.fulfill({ json: { ok: true, preview } }),
+    "**/api/code/preview/stop?**": route => route.fulfill({ json: { ok: true, preview: stopped } }),
+    "**/api/code/preview/frame?**": route => route.fulfill({ contentType: "text/html", body: '<!doctype html><a data-feltus-id="hero" href="#destination">Follow preview link</a><section id="destination" data-feltus-id="footer">Footer</section>' })
+  };
+  for (const [pattern, handler] of Object.entries(routes)) await context.route(pattern, handler);
+  try {
+    const tabs = frame.locator("#panel-tabs");
+    const files = tabs.locator('[data-workspace-tab="code"]');
+    const prompt = frame.locator("#prompt");
+    await prompt.fill("");
+    await files.click();
+    const search = frame.getByRole("searchbox", { name: "Search project" });
+    const searchButton = frame.getByRole("button", { name: "Search", exact: true });
+    const clear = frame.getByRole("button", { name: "Clear search", exact: true });
+    const results = frame.locator("#search-results");
+    const isSearch = (request, query) => {
+      const url = new URL(request.url());
+      return url.pathname === "/api/code/search" && url.searchParams.get("q") === query;
+    };
+    const releaseSearch = async (query, pending) => {
+      const response = page.waitForResponse(value => isSearch(value.request(), query));
+      pending.resolve();
+      await (await response).finished();
+      await frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    };
+    await search.fill("slow");
+    const slow = page.waitForRequest(request => isSearch(request, "slow"));
+    await searchButton.click();
+    await slow;
+    await search.fill("latest");
+    await search.press("Enter");
+    await results.getByRole("button", { name: /latest match/ }).waitFor();
+    await releaseSearch("slow", slowSearch);
+    check(await results.getByRole("button", { name: /latest match/ }).count() === 1 && !((await results.innerText()).includes("slow match")), "Search and Enter work, and an older response cannot replace the latest results");
+    await search.fill("cleared");
+    const clearing = page.waitForRequest(request => isSearch(request, "cleared"));
+    await searchButton.click();
+    await clearing;
+    await clear.click();
+    await releaseSearch("cleared", clearedSearch);
+    check(await search.inputValue() === "" && await results.innerText() === "", "Clear search empties the field and rejects an in-flight response");
+    await search.fill("native clear");
+    await searchButton.click();
+    await results.getByRole("button", { name: /native clear match/ }).waitFor();
+    await search.evaluate(input => { input.value = ""; input.dispatchEvent(new Event("search", { bubbles: true })); });
+    check(await results.innerText() === "", "The native search clear event removes previous results");
+    await search.fill("Hello");
+    await searchButton.click();
+    await results.getByRole("button", { name: /Hello match/ }).click();
+    await frame.locator("#active-file", { hasText: filePath }).waitFor({ state: "visible" });
+
+    for (const mode of ["Explain", "Review", "Edit", "Fix", "Plan"]) {
+      const key = mode.toLowerCase();
+      if (mode !== "Plan") {
+        await files.click();
+        const editor = frame.locator("#code");
+        await editor.evaluate(textarea => textarea.setSelectionRange(4, 9));
+        await frame.locator(`[data-selection-action="${mode}"]`).click();
+        check(await prompt.evaluate(element => element === document.activeElement) && (await prompt.inputValue()).includes(filePath) && (await frame.locator("#send-ai").innerText()).includes(`Send ${key}`), `${mode} hands the file selection to the focused Create composer`);
+      } else {
+        await frame.locator('[data-ai-mode="Plan"]').click();
+      }
+      const original = `Retry ${mode} with the original request.`;
+      await submitAndExpectBanner(frame, { prompt: original, expectedMessage: "UI check: simulated assistant failure.", label: mode });
+      await frame.locator('[data-ai-mode="Build"]').click();
+      await prompt.fill("An unsent draft");
+      const matching = page.waitForResponse(response => response.request().method() === "POST" && /\/api\/code\/ai\/(architect|plan\/stream|change-set)$/.test(new URL(response.url()).pathname));
+      await frame.locator(".agent-error-banner").getByRole("button", { name: "Retry", exact: true }).click();
+      await (await matching).finished();
+      await frame.locator("#send-ai:enabled").waitFor();
+      const [first, retry] = requests.get(key);
+      check(JSON.stringify(first) === JSON.stringify(retry) && (mode === "Plan" || first.selected_text === "Hello" && first.paths[0] === filePath), `${mode} Retry resends the original mode, prompt, and source context`);
+      check(await prompt.inputValue() === "An unsent draft" && await frame.locator(`.composer-modes [data-ai-mode="${mode}"].active`).count() === 1 && await frame.locator(".chat-message.user", { hasText: original }).count() === 1, `${mode} Retry restores the mode and preserves the unsent draft without duplicating the message`);
+      await prompt.fill("");
+    }
+
+    await tabs.locator('[data-workspace-tab="data"]').click();
+    await frame.locator("#schema-proposal").getByRole("button", { name: "Review plan" }).click();
+    check(await frame.locator("#plan-card").isVisible() && await frame.locator("#plan-card").evaluate(element => element === document.activeElement), "Review plan returns to Create and focuses the plan");
+
+    await frame.locator(".advanced-controls > summary").click();
+    await frame.getByRole("button", { name: "View project map" }).click();
+    const output = frame.locator("#output");
+    await frame.locator("#output-title", { hasText: "Project map" }).waitFor({ state: "visible" });
+    check((await output.innerText()).includes("src/main.js symbols: init"), "View project map displays authenticated repository output in Terminal");
+    await frame.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+      async writeText(text) {
+        if (document.body.dataset.rejectClipboard) throw new Error("Clipboard unavailable");
+        document.body.dataset.copiedOutput = text;
+      }
+    } }));
+    const copy = frame.getByRole("button", { name: "Copy output" });
+    await copy.click();
+    await frame.locator("#status", { hasText: "Output copied to clipboard." }).waitFor();
+    check(await frame.locator("body").getAttribute("data-copied-output") === await output.textContent(), "Copy output writes the exact rendered Terminal content");
+    await frame.evaluate(() => { document.body.dataset.rejectClipboard = "true"; });
+    await copy.click();
+    const clipboardError = frame.locator("#status[data-error=true]", { hasText: /couldn’t copy/ });
+    await clipboardError.waitFor();
+    check(await clipboardError.isVisible(), "Copy output announces clipboard failures");
+
+    await tabs.locator('[data-workspace-tab="design"]').click();
+    const footer = frame.getByRole("button", { name: "Select Footer" });
+    await footer.focus();
+    await footer.press("Enter");
+    check(await footer.getAttribute("aria-pressed") === "true" && await frame.locator("#design-component").inputValue() === "footer", "A keyboard-operated native Design target updates the component selector");
+    await frame.locator("#design-component").selectOption("hero");
+    check(await frame.getByRole("button", { name: "Select Hero" }).getAttribute("aria-pressed") === "true", "The Design component selector updates the native target selection");
+    await footer.press("Space");
+    await frame.locator("#design-start-preview").click();
+    const canvas = frame.frameLocator("#design-preview-frame");
+    await canvas.getByRole("link", { name: "Follow preview link" }).click();
+    check(await canvas.locator("section#destination").evaluate(element => location.hash === "#destination" && getComputedStyle(element).outlineStyle === "dashed") && await frame.locator("#design-component").inputValue() === "footer", "The Design target highlights its component while preview links keep their own interaction");
+    await tabs.locator('[data-workspace-tab="preview"]').click();
+    await frame.locator("#stop-preview").click();
+    await frame.locator("#preview-status", { hasText: "Not running" }).waitFor();
+  } finally {
+    slowSearch.resolve();
+    clearedSearch.resolve();
+    await frame.evaluate(() => { delete navigator.clipboard; }).catch(() => {});
     for (const [pattern, handler] of Object.entries(routes)) await context.unroute(pattern, handler);
   }
 }
@@ -1020,6 +1193,7 @@ async function run() {
         if (viewport.name === VIEWPORTS[0].name) {
           await checkEditorDraftSafety(page, frame);
           await checkWorkflowCompletion(page, frame);
+          await checkWorkspaceActions(page, frame);
           await checkPreviewCancellation(page, frame);
           await checkPreviewFramesStayLoaded(page, frame);
         }
@@ -1042,7 +1216,7 @@ async function run() {
     console.error(`\nFAIL FELTUS CODE browser UI check: ${failures.length} assertion(s) failed.`);
     process.exit(1);
   }
-  console.log("\nPASS FELTUS CODE browser UI check: navigation, layout, contrast, stream-failure handling, workspace retry, cancellation, editor draft safety, and review, checkpoint, and Builds workflows");
+  console.log("\nPASS FELTUS CODE browser UI check: navigation, layout, contrast, stream-failure handling, recovery, and workspace workflows and controls");
 }
 
 await run();

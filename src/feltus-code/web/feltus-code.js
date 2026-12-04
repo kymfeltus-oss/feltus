@@ -21,6 +21,8 @@ const state = {
   activePath: null,
   files: new Map(),
   expanded: new Set(),
+  searchGeneration: 0,
+  projectMapBusy: false,
   capabilities: {},
   role: "viewer",
   isAppOwner: false,
@@ -45,6 +47,7 @@ const state = {
   executionStatus: null,
   executionPollTimer: null,
   codeThreadId: null,
+  threadPresentationGeneration: 0,
   codeThreads: [],
   executionSteps: new Map(),
   aiRequest: null,
@@ -149,6 +152,13 @@ function updateAssistantAction() {
   icon.textContent = "↑";
   icon.setAttribute("aria-hidden", "true");
   button.replaceChildren(document.createTextNode(label), icon);
+  button.setAttribute("aria-label", state.aiMode === "Build" ? "Run FELTUS CODE agent" : label);
+}
+
+function setAssistantMode(mode) {
+  state.aiMode = mode;
+  $$('[data-ai-mode]').forEach(button => button.classList.toggle("active", button.dataset.aiMode === mode));
+  updateAssistantAction();
 }
 
 function errorMessage(error) {
@@ -317,9 +327,7 @@ function setAgentState(agent = null) {
 }
 
 function prepareAppChange() {
-  state.aiMode = "Build";
-  $$("[data-ai-mode]").forEach(item => item.classList.toggle("active", item.dataset.aiMode === state.aiMode));
-  updateAssistantAction();
+  setAssistantMode("Build");
   switchPane("chat");
   $("prompt").value = `Update ${state.appName}: `;
   $("prompt").focus();
@@ -379,6 +387,7 @@ function applyPermissions() {
   $("replace-code").disabled = !can.canEditCode || !state.activePath || state.files.get(state.activePath)?.editable === false;
   $("send-ai").disabled = !can.canRunAgent || Boolean(state.aiRequest);
   $("run-agent").disabled = $("send-ai").disabled;
+  $("view-project-map").disabled = !can.canViewCode || state.projectMapBusy;
   $("start-build").disabled = $("send-ai").disabled || !state.planPrompt;
   $("dismiss-plan").disabled = Boolean(state.aiRequest);
   $("run-task").disabled = !can.canUseTerminal || !state.tasks.length;
@@ -701,8 +710,8 @@ async function refreshGitStatus({ prefetched = null } = {}) {
 
 function updateContextChips() {
   const chips = $("context-chips");
-  chips.replaceChildren();
-  const values = ["Project map", "Git state", "Data model"];
+  for (const chip of $$(":scope > span", chips)) chip.remove();
+  const values = ["Git state", "Data model"];
   if (state.activePath) values.unshift(state.activePath);
   if (selectedText()) values.unshift("Selected code");
   values.unshift(...state.contextReferences.map(reference =>
@@ -713,6 +722,21 @@ function updateContextChips() {
     const chip = document.createElement("span");
     chip.textContent = value;
     chips.append(chip);
+  }
+}
+
+async function viewProjectMap() {
+  const button = $("view-project-map");
+  if (!state.capabilities.canViewCode || button.disabled) return;
+  state.projectMapBusy = true;
+  button.disabled = true;
+  try {
+    const result = await api(projectQuery("/api/code/repo-map"));
+    showTaskOutput({ task: "Project map", stdout: result.map || "No project files found." }, "Ready");
+    switchPane("terminal");
+  } finally {
+    state.projectMapBusy = false;
+    button.disabled = !state.capabilities.canViewCode;
   }
 }
 
@@ -1013,8 +1037,9 @@ function renderCodeThreads() {
 }
 
 function clearThreadPresentation() {
+  state.threadPresentationGeneration += 1;
   const conversation = $("conversation");
-  conversation?.querySelectorAll(".chat-message, #chat-progress").forEach(node => node.remove());
+  conversation?.querySelectorAll(".chat-message, #chat-progress, .agent-error-banner").forEach(node => node.remove());
   resetExecutionTimeline();
   renderPlan(null);
   renderChangeSet(null);
@@ -1364,6 +1389,7 @@ function renderAgentErrorBanner(error, retryAction) {
     retry.className = "agent-error-retry";
     retry.textContent = "Retry";
     retry.onclick = () => {
+      if (state.aiRequest) return;
       banner.remove();
       retryAction().catch(showError);
     };
@@ -1407,19 +1433,19 @@ function finishAI(controller) {
   applyPermissions();
 }
 
-async function requestArchitectPlan(prompt) {
+async function requestArchitectPlan(body, retry) {
   const controller = beginAI("app-architect");
   if (!controller) return;
-  appendMessage("user", "You", prompt);
+  if (!retry) appendMessage("user", "You", body.prompt);
   setChatProgress("Understanding your idea and organizing the first steps…");
   setStatus("FELTUS is organizing your idea…");
   try {
     const result = await api(projectQuery("/api/code/ai/architect"), {
       method: "POST",
       signal: controller.signal,
-      body: JSON.stringify(requestBody(prompt))
+      body: JSON.stringify(body)
     });
-    renderPlan(result.result, prompt);
+    renderPlan(result.result, body.prompt);
     appendMessage("assistant", "App Architect", result.result.summary || result.result.title);
     setStatus("Plan ready for review.");
     switchPane("chat");
@@ -1428,11 +1454,11 @@ async function requestArchitectPlan(prompt) {
   }
 }
 
-async function streamFileAction(mode, prompt) {
-  if (!state.activePath) throw new Error(`Open a file before using ${mode}.`);
+async function streamFileAction(mode, body, retry) {
   const controller = beginAI("code-agent");
   if (!controller) return;
-  appendMessage("user", "You", `${mode}: ${prompt}`);
+  const prompt = `${mode}: ${body.prompt}`;
+  if (!retry) appendMessage("user", "You", prompt);
   setChatProgress(`Reading the relevant app details to ${mode.toLowerCase()}…`);
   try {
     const response = await fetch(projectQuery("/api/code/ai/plan/stream"), {
@@ -1441,7 +1467,7 @@ async function streamFileAction(mode, prompt) {
       cache: "no-store",
       signal: controller.signal,
       headers: { Accept: "application/x-ndjson", "Content-Type": "application/json" },
-      body: JSON.stringify({ ...requestBody(`${mode}: ${prompt}`), mode: mode.toLowerCase() })
+      body: JSON.stringify({ ...body, prompt, mode: mode.toLowerCase() })
     });
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
@@ -1472,17 +1498,17 @@ async function streamFileAction(mode, prompt) {
   }
 }
 
-async function requestChangeSet(prompt, mode = "build") {
-  const controller = beginAI(mode === "fix" ? "code-agent" : "project-agent");
+async function requestChangeSet(body, retry) {
+  const controller = beginAI(body.mode === "fix" ? "code-agent" : "project-agent");
   if (!controller) return;
-  appendMessage("user", "You", prompt);
+  if (!retry) appendMessage("user", "You", body.prompt);
   setChatProgress("Preparing app changes for your review…");
   setStatus("Preparing app changes for your review…");
   try {
     const result = await api(projectQuery("/api/code/ai/change-set"), {
       method: "POST",
       signal: controller.signal,
-      body: JSON.stringify({ ...requestBody(prompt), plan: state.plan, mode })
+      body: JSON.stringify(body)
     });
     const reviewed = await api(projectQuery("/api/code/change-set/review"), {
       method: "POST",
@@ -1490,7 +1516,7 @@ async function requestChangeSet(prompt, mode = "build") {
       body: JSON.stringify({ app_id: projectId, change_set: result.result })
     });
     renderChangeSet(reviewed.result);
-    appendMessage("assistant", mode === "fix" ? "Code Agent" : "Project Agent", `${result.result.summary}\n${result.result.operations.length} file change(s) ready for review.`);
+    appendMessage("assistant", body.mode === "fix" ? "Code Agent" : "Project Agent", `${result.result.summary}\n${result.result.operations.length} file change(s) ready for review.`);
     setStatus("Change set ready. Review it before applying.");
     await refreshStudioActivity();
   } finally {
@@ -2211,18 +2237,41 @@ async function reconcileExecutions() {
   }
 }
 
+async function runAssistantRequest(mode, body, retry = false) {
+  const generation = state.threadPresentationGeneration;
+  try {
+    if (mode === "Plan") await requestArchitectPlan(body, retry);
+    else if (mode === "Explain" || mode === "Review") await streamFileAction(mode, body, retry);
+    else await requestChangeSet(body, retry);
+  } catch (error) {
+    if (error?.name === "AbortError" || generation !== state.threadPresentationGeneration) return;
+    renderAgentErrorBanner(error, async () => {
+      if (generation !== state.threadPresentationGeneration) return;
+      setAssistantMode(mode);
+      switchPane("chat");
+      await runAssistantRequest(mode, body, true);
+    });
+    setStatus(errorMessage(error), true);
+  }
+}
+
 async function handleAI() {
   const prompt = $("prompt").value.trim();
   if (!prompt) throw new Error("Describe what you want FELTUS to do.");
-  if (state.aiMode !== "Test" && !state.aiRequest) $("prompt").value = "";
-  if (state.aiMode === "Plan") return requestArchitectPlan(prompt);
-  if (state.aiMode === "Build") return runStudioAgent(prompt);
-  if (["Explain", "Review"].includes(state.aiMode)) return streamFileAction(state.aiMode, prompt);
-  if (state.aiMode === "Test") {
+  const mode = state.aiMode;
+  if (mode === "Test") {
     switchPane("terminal");
     return runTask($("agent-task").value);
   }
-  return requestChangeSet(prompt, state.aiMode === "Fix" ? "fix" : state.aiMode.toLowerCase());
+  if (state.aiRequest) return;
+  if (mode === "Build") return runStudioAgent(prompt);
+  if ((mode === "Explain" || mode === "Review") && !state.activePath) throw new Error(`Open a file before using ${mode}.`);
+  const body = structuredClone({
+    ...requestBody(prompt),
+    ...(mode === "Edit" || mode === "Fix" ? { mode: mode.toLowerCase(), plan: state.plan } : {})
+  });
+  $("prompt").value = "";
+  return runAssistantRequest(mode, body);
 }
 
 async function applyChanges(selectedOnly) {
@@ -2358,6 +2407,16 @@ function showTaskOutput(result, label) {
   $("output").textContent = result?.skipped
     ? result.reason
     : [`$ ${result?.task || "task"}`, result?.stdout || "", result?.stderr || "", `Exit code: ${result?.code ?? "not available"}`].filter(Boolean).join("\n");
+  $("copy-output").disabled = !$("output").textContent;
+}
+
+async function copyTerminalOutput() {
+  try {
+    await navigator.clipboard.writeText($("output").textContent);
+    setStatus("Output copied to clipboard.");
+  } catch {
+    setStatus("FELTUS couldn’t copy the output to the clipboard.", true);
+  }
 }
 
 async function runTask(taskName) {
@@ -2372,6 +2431,7 @@ async function runTask(taskName) {
   $("run-task").disabled = true;
   switchPane("terminal");
   $("output-title").textContent = taskName;
+  $("copy-output").disabled = true;
   $("task-result").textContent = "Running";
   $("task-result").classList.remove("success", "failed");
   $("task-result").classList.add("running");
@@ -2557,12 +2617,25 @@ function renderDesign() {
   pages.value = state.designPageId;
   const components = $("design-component");
   components.replaceChildren();
+  const targets = $("design-component-targets");
+  targets.replaceChildren();
   const placeholder = document.createElement("option"); placeholder.value = ""; placeholder.textContent = "Choose a component"; components.append(placeholder);
   for (const component of (value.components || []).filter(item => !state.designPageId || item.page_id === state.designPageId)) {
     const option = document.createElement("option"); option.value = component.id;
     option.textContent = `${component.name} · ${component.type} · ${component.ownership_state === "FELTUS_MANAGED" ? "FELTUS Managed" : "Developer Managed"}`;
     components.append(option);
+    const target = document.createElement("button");
+    target.type = "button";
+    target.dataset.designSelection = component.id;
+    target.textContent = `Select ${component.name}`;
+    target.onclick = () => {
+      if (components.value === component.id) return;
+      components.value = component.id;
+      components.dispatchEvent(new Event("change"));
+    };
+    targets.append(target);
   }
+  targets.hidden = !targets.childElementCount;
   components.value = state.designComponentId;
   $("design-sync-details").replaceChildren();
   for (const component of value.components || []) {
@@ -2590,6 +2663,12 @@ function renderDesign() {
 
 function renderDesignSelection() {
   const component = selectedDesignComponent();
+  for (const target of $$('[data-design-selection]', $("design-component-targets"))) {
+    const selected = target.dataset.designSelection === component?.id;
+    target.classList.toggle("primary", selected);
+    target.setAttribute("aria-pressed", String(selected));
+  }
+  highlightDesignSelection($("design-preview-frame").contentDocument);
   const managed = component?.ownership_state === "FELTUS_MANAGED";
   $("design-owner-state").textContent = component ? `${component.ownership_state.replaceAll("_", " ")} · ${component.sync_state.replaceAll("_", " ")}` : "No component selected";
   $("design-toggle-ownership").textContent = managed ? "Detach from Design Studio" : "Reconnect visual editing";
@@ -2639,26 +2718,28 @@ function designPaneOpen() {
   return Boolean(pane && !pane.hidden);
 }
 
+function highlightDesignSelection(doc) {
+  if (!doc?.head) return;
+  const id = selectedDesignComponent()?.id;
+  let overlay = doc.getElementById("feltus-design-selection-style");
+  if (!id) {
+    overlay?.remove();
+    return;
+  }
+  if (!overlay) {
+    overlay = doc.createElement("style");
+    overlay.id = "feltus-design-selection-style";
+    doc.head.append(overlay);
+  }
+  overlay.textContent = `[data-feltus-id="${CSS.escape(id)}"] { outline: 2px dashed #7467dd !important; outline-offset: 2px !important; }`;
+}
+
 function wireDesignPreviewFrame() {
   const frame = $("design-preview-frame");
   try {
     const doc = frame.contentDocument;
     if (!doc) return;
-    let overlay = doc.getElementById("feltus-design-selection-style");
-    if (!overlay) { overlay = doc.createElement("style"); overlay.id = "feltus-design-selection-style"; doc.head?.append(overlay); }
-    overlay.textContent = "[data-feltus-id]:hover { outline: 2px dashed #7467dd !important; outline-offset: 2px !important; cursor: pointer; }";
-    if (!doc.documentElement.dataset.feltusDesignCanvasBound) {
-      doc.documentElement.dataset.feltusDesignCanvasBound = "true";
-      doc.addEventListener("click", event => {
-        const node = event.target?.closest?.("[data-feltus-id]");
-        if (!node) return;
-        const id = node.getAttribute("data-feltus-id");
-        if (designState()?.components?.some(item => item.id === id)) {
-          state.designComponentId = id; state.designPageId = node.getAttribute("data-feltus-page") || designState()?.components?.find(item => item.id === id)?.page_id || state.designPageId; $("design-page").value = state.designPageId; $("design-component").value = id; renderDesignSelection();
-          $("design-canvas-help").textContent = `Selected ${id}. Component properties are scoped to this identity.`;
-        } else $("design-canvas-help").textContent = `Component ${id} is not registered in this Design State. Registering new structure is not available through this visual contract.`;
-      }, true);
-    }
+    highlightDesignSelection(doc);
     if (state.designProposal?.proposal?.preview_css) {
       let draft = doc.getElementById("feltus-design-draft");
       if (!draft) { draft = doc.createElement("style"); draft.id = "feltus-design-draft"; doc.head?.append(draft); }
@@ -2675,7 +2756,7 @@ function wireDesignPreviewFrame() {
       if (state.designDraftVisible) { state.designDraftVisible = false; refreshDesignPreview(); }
     }
   } catch {
-    $("design-canvas-help").textContent = "This app's Preview does not allow Canvas selection. Use the managed component list; visual changes still apply through FELTUS CODE.";
+    // The component controls remain usable if the embedded app leaves the preview origin.
   }
 }
 
@@ -3918,17 +3999,38 @@ async function createProjectFile(kind) {
   if (kind === "file") await openFile(name);
 }
 
-async function searchProject(query = $("search").value.trim()) {
-  if (!query) return;
-  const result = await api(projectQuery(`/api/code/search?q=${encodeURIComponent(query)}`));
+function clearProjectSearch() {
+  state.searchGeneration += 1;
+  $("search").value = "";
   $("search-results").replaceChildren();
+  $("clear-search").disabled = true;
+  setStatus("Project search cleared.");
+}
+
+async function searchProject() {
+  const query = $("search").value.trim();
+  if (!query) return clearProjectSearch();
+  const generation = ++state.searchGeneration;
+  const results = $("search-results");
+  results.textContent = "Searching project…";
+  $("clear-search").disabled = false;
+  let result;
+  try {
+    result = await api(projectQuery(`/api/code/search?q=${encodeURIComponent(query)}`));
+  } catch (error) {
+    if (generation !== state.searchGeneration) return;
+    results.replaceChildren();
+    throw error;
+  }
+  if (generation !== state.searchGeneration) return;
+  results.replaceChildren();
   for (const item of result.results || []) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "search-result";
     button.textContent = `${item.path}:${item.line}  ${item.preview}`;
-    button.onclick = async () => { await openFile(item.path); goToLine(item.line); };
-    $("search-results").append(button);
+    button.onclick = () => openFile(item.path).then(() => goToLine(item.line)).catch(showError);
+    results.append(button);
   }
   setStatus(`${result.results?.length || 0} search result(s).`);
 }
@@ -4009,15 +4111,12 @@ function bindEvents() {
       $("toggle-sidebar").focus();
     }
   }));
-  $$('[data-ai-mode]').forEach(button => button.addEventListener("click", () => {
-    state.aiMode = button.dataset.aiMode;
-    $$('[data-ai-mode]').forEach(item => item.classList.toggle("active", item === button));
-    updateAssistantAction();
-  }));
+  $$('[data-ai-mode]').forEach(button => button.addEventListener("click", () => setAssistantMode(button.dataset.aiMode)));
   $$('[data-selection-action]').forEach(button => button.addEventListener("click", () => {
-    state.aiMode = button.dataset.selectionAction;
-    $$('[data-ai-mode]').forEach(item => item.classList.toggle("active", item.dataset.aiMode === state.aiMode));
+    if (!state.activePath) return;
+    setAssistantMode(button.dataset.selectionAction);
     $("prompt").value ||= `${state.aiMode} the selected code in ${state.activePath}.`;
+    switchPane("chat");
     $("prompt").focus();
   }));
   $$('[data-task]').forEach(button => button.addEventListener("click", () => runTask(button.dataset.task).catch(showError)));
@@ -4035,7 +4134,20 @@ function bindEvents() {
   $("new-file").onclick = () => createProjectFile("file").catch(showError);
   $("new-folder").onclick = () => createProjectFile("folder").catch(showError);
   $("go-to-file").onclick = () => { const name = window.prompt("Open project file:"); if (name) openFile(name).catch(showError); };
-  $("search").addEventListener("keydown", event => { if (event.key === "Enter") searchProject().catch(showError); });
+  $("project-search").onsubmit = event => {
+    event.preventDefault();
+    searchProject().catch(showError);
+  };
+  $("clear-search").onclick = () => { clearProjectSearch(); $("search").focus(); };
+  $("search").addEventListener("input", () => {
+    if (!$("search").value) { clearProjectSearch(); return; }
+    state.searchGeneration += 1;
+    $("search-results").replaceChildren();
+    $("clear-search").disabled = false;
+  });
+  $("search").addEventListener("search", () => { if (!$("search").value.trim()) clearProjectSearch(); });
+  $("view-project-map").onclick = () => viewProjectMap().catch(showError);
+  $("copy-output").onclick = copyTerminalOutput;
   $("rename-file").onclick = async () => {
     if (!state.activePath) return;
     const previous = state.activePath;
@@ -4151,6 +4263,11 @@ function bindEvents() {
     runStudioAgent(prompt).catch(showError);
   };
   $("refresh-data").onclick = () => refreshContext().catch(showError);
+  $("review-schema-plan").onclick = () => {
+    if (!state.plan) return;
+    switchPane("chat");
+    $("plan-card").focus();
+  };
   $("apply-schema").onclick = () => applySchemaProposal().catch(showError);
   $("refresh-version").onclick = () => loadVersion().catch(showError);
   $("run-release-checks").onclick = () => runReleaseChecks().catch(showError);
