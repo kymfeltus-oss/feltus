@@ -203,7 +203,7 @@
 
           <section id="pane-preview" class="workspace-pane" data-pane="preview" hidden>
             <div class="pane-toolbar"><div><strong>Live Preview</strong><small id="preview-status">Not running</small></div><div><button id="start-preview" class="primary" type="button">Start Preview</button><button id="reload-preview" type="button" disabled>Restart</button><button id="refresh-preview" type="button" disabled>Refresh</button><button id="open-preview" type="button" disabled>Open</button><button id="stop-preview" type="button" disabled>Stop</button></div></div>
-            <div id="preview-empty" class="preview-empty"><span>◧</span><strong>No preview running</strong><p>Start Preview to run this project’s safe development script.</p><button id="install-dependencies" class="primary" type="button" hidden>Install dependencies</button></div>
+            <div id="preview-empty" class="preview-empty"><span>◧</span><strong>No preview running</strong><p>Start Preview to run this project’s safe development script.</p><div class="action-row"><button id="install-dependencies" class="primary" type="button" hidden>Install dependencies</button><button id="cancel-dependency-install" type="button" aria-label="Cancel dependency installation" hidden>Cancel</button></div></div>
             <iframe id="preview-frame" title="Current app preview" hidden sandbox="allow-scripts allow-forms allow-modals allow-popups allow-same-origin"></iframe>
             <section class="error-tray"><div class="mini-heading"><strong>Runtime and browser errors</strong><button id="fix-preview-errors" type="button" disabled>Ask FELTUS to fix</button></div><div id="preview-errors" class="error-list"><p>No preview errors recorded.</p></div></section>
           </section>

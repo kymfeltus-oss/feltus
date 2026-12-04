@@ -244,6 +244,7 @@ export function createPreviewManager({
 } = {}) {
   if (!repoRoot) throw new TypeError("Preview manager requires repoRoot.");
   let processState = null;
+  let startup = null;
   let idleTimer = null;
   // Set when the last start found package.json dependencies without node_modules. A clean,
   // non-failed state: nothing was launched, and installing dependencies resolves it.
@@ -326,10 +327,13 @@ export function createPreviewManager({
   // One probe at a time, allowed to wait until the startup deadline: a dev server that compiles
   // the page on first request (next dev: 80s+ in the sandbox) would otherwise be flooded with
   // abandoned probes that each queue another render.
-  async function reachable(timeoutMs) {
+  async function reachable(timeoutMs, signal) {
     if (!processState?.port) return false;
     try {
-      const response = await fetchImpl(`http://127.0.0.1:${processState.port}/`, { redirect: "manual", signal: AbortSignal.timeout(Math.max(1000, timeoutMs)) });
+      const response = await fetchImpl(`http://127.0.0.1:${processState.port}/`, {
+        redirect: "manual",
+        signal: AbortSignal.any([signal, AbortSignal.timeout(Math.max(1000, timeoutMs))])
+      });
       // Any response from the project's own server means it is up, including a 500: the app's
       // error then shows in Preview instead of being hidden behind a startup timeout. Only the
       // proxy's own "nothing is listening yet" answer means not ready.
@@ -339,53 +343,27 @@ export function createPreviewManager({
     }
   }
 
-  async function start() {
-    if (processState && ["starting", "running"].includes(processState.status)) return publicState();
-    if (processState?.child && !processState.childClosed && processState.status !== "stopped") await stop();
+  async function start({ restart = false } = {}) {
+    if (startup) return startup.promise;
+    if (!restart && processState?.status === "running") return publicState();
     if (typeof launchIsolatedPreview !== "function") {
       throw previewError("Secure preview is not available in this workspace yet.", "PREVIEW_ISOLATION_UNAVAILABLE", 503);
     }
+    const controller = new AbortController();
+    startup = { controller, promise: startAttempt(controller.signal, restart).finally(() => { startup = null; }) };
+    return startup.promise;
+  }
+
+  async function startAttempt(signal, restart) {
+    clearIdleTimer();
+    if (processState?.child && !processState.childClosed && processState.status !== "stopped") await stopProcess();
+    if (signal.aborted) return publicState();
     dependencyBlock = null;
-    const port = await allocate();
-    const script = await readPreviewScript(repoRoot, port);
-    if (script.name !== "static") {
-      const dependencies = inspectDependencies(repoRoot, { dependencyVolumes });
-      if (dependencies.missing) {
-        dependencyBlock = { script: script.name, dependencies };
-        return dependencyState();
-      }
-    }
-    let launch;
-    try {
-      launch = await launchIsolatedPreview({
-      cwd: repoRoot,
-      repoRoot,
-      command: script.command,
-      args: script.args,
-      port,
-      script: script.name,
-      staticRoot: script.staticRoot || null,
-      env: safeProjectEnvironment({ extra: {
-        HOST: "0.0.0.0",
-        PORT: String(port),
-        BROWSER: "none",
-        FELTUS_PREVIEW: "1"
-      } })
-      });
-    } catch (error) {
-      if (error?.code !== DEPENDENCIES_NOT_INSTALLED) throw error;
-      dependencyBlock = { script: script.name, dependencies: error.dependencies || inspectDependencies(repoRoot, { dependencyVolumes }) };
-      return dependencyState();
-    }
-    if (!launch || launch.isolated !== true || launch.port !== port || !launch.child || typeof launch.child.kill !== "function") {
-      launch?.child?.kill?.("SIGTERM");
-      throw previewError("The configured preview runner did not confirm an isolated project container.", "PREVIEW_ISOLATION_UNAVAILABLE", 503);
-    }
-    const child = launch.child;
+    if (restart) errors.splice(0, errors.length);
     processState = {
-      child,
-      port,
-      script: script.name,
+      child: null,
+      port: null,
+      script: null,
       status: "starting",
       startedAt: new Date().toISOString(),
       exitCode: null,
@@ -396,6 +374,50 @@ export function createPreviewManager({
       failureReason: null,
       childClosed: false
     };
+    let script;
+    let child;
+    try {
+      const port = await allocate();
+      if (signal.aborted) { processState = null; return publicState(); }
+      script = await readPreviewScript(repoRoot, port);
+      if (signal.aborted) { processState = null; return publicState(); }
+      if (script.name !== "static") {
+        const dependencies = inspectDependencies(repoRoot, { dependencyVolumes });
+        if (dependencies.missing) {
+          dependencyBlock = { script: script.name, dependencies };
+          processState = null;
+          return dependencyState();
+        }
+      }
+      processState.port = port;
+      processState.script = script.name;
+      const launch = await launchIsolatedPreview({
+        cwd: repoRoot,
+        repoRoot,
+        command: script.command,
+        args: script.args,
+        port,
+        script: script.name,
+        staticRoot: script.staticRoot || null,
+        env: safeProjectEnvironment({ extra: {
+          HOST: "0.0.0.0",
+          PORT: String(port),
+          BROWSER: "none",
+          FELTUS_PREVIEW: "1"
+        } })
+      });
+      if (!launch || launch.isolated !== true || launch.port !== port || !launch.child || typeof launch.child.kill !== "function") {
+        launch?.child?.kill?.("SIGTERM");
+        throw previewError("The configured preview runner did not confirm an isolated project container.", "PREVIEW_ISOLATION_UNAVAILABLE", 503);
+      }
+      child = processState.child = launch.child;
+    } catch (error) {
+      processState = null;
+      if (signal.aborted) return publicState();
+      if (error?.code !== DEPENDENCIES_NOT_INSTALLED) throw error;
+      dependencyBlock = { script: script.name, dependencies: error.dependencies || inspectDependencies(repoRoot, { dependencyVolumes }) };
+      return dependencyState();
+    }
     const record = (stream, chunk) => {
       if (processState?.child !== child) return;
       processState[stream] = appendOutput(processState[stream], chunk);
@@ -405,8 +427,10 @@ export function createPreviewManager({
     child.stderr?.on("data", chunk => record("stderr", chunk));
     child.once("error", error => {
       if (processState?.child === child) {
-        processState.status = "failed";
-        processState.failureReason = sanitizeErrorText(error.message, 2000);
+        if (processState.status !== "stopping") {
+          processState.status = "failed";
+          processState.failureReason = sanitizeErrorText(error.message, 2000);
+        }
         processState.stderr = appendOutput(processState.stderr, error.message);
         processState.output = appendOutput(processState.output, error.message);
       }
@@ -424,22 +448,22 @@ export function createPreviewManager({
     });
     const startupLimitMs = startupLimitFor(script, readyTimeoutMs);
     const deadline = Date.now() + startupLimitMs;
-    while (Date.now() < deadline && processState?.child === child && processState.status === "starting") {
-      if (await reachable(deadline - Date.now())) {
+    while (!signal.aborted && Date.now() < deadline && processState.status === "starting") {
+      const ready = await reachable(deadline - Date.now(), signal);
+      if (signal.aborted || processState.status !== "starting") break;
+      if (ready) {
         processState.status = "running";
         scheduleIdleCleanup();
         return publicState();
       }
       await wait(250);
     }
-    if (processState?.status === "starting") {
-      processState.status = "stopping";
+    if (signal.aborted) return stopProcess();
+    if (processState.status === "starting") {
       const seconds = Math.max(1, Math.round(startupLimitMs / 1000));
       processState.failureReason = withOutput(`Preview did not answer within the ${seconds}s startup limit.`, processState.output);
-      child.kill("SIGTERM");
-      const stopDeadline = Date.now() + 3000;
-      while (Date.now() < stopDeadline && processState?.status === "stopping") await wait(50);
-      if (processState?.status === "stopping") child.kill("SIGKILL");
+      await stopProcess();
+      if (signal.aborted) return publicState();
       processState.status = "failed";
       // A slow or broken project is not a FELTUS outage: 409 keeps the message (5xx text is
       // replaced with a generic one) so the project's own output reaches the person.
@@ -455,24 +479,42 @@ export function createPreviewManager({
   async function stop() {
     clearIdleTimer();
     dependencyBlock = null;
-    const child = processState?.child;
-    if (!child || processState.childClosed) return publicState();
-    if (!["starting", "running", "stopping", "failed"].includes(processState.status)) return publicState();
-    processState.status = "stopping";
-    child.kill("SIGTERM");
-    if (!await waitForChildClose(child, 3500)) {
-      child.kill("SIGKILL");
-      if (!await waitForChildClose(child, 15000)) {
-        throw previewError("Preview cleanup did not finish before the stop limit.", "PREVIEW_STOP_TIMEOUT", 504);
-      }
+    const pending = startup;
+    if (pending) {
+      pending.controller.abort();
+      // A launch already in progress must attach its child before it can tear it down.
+      if (processState?.child) await stopProcess();
+      else if (processState) processState.status = "stopping";
+      return pending.promise;
     }
-    return publicState();
+    return stopProcess();
+  }
+
+  async function stopProcess() {
+    const current = processState;
+    const child = current?.child;
+    if (!child || current.childClosed) return publicState();
+    if (current.stopPromise) return current.stopPromise;
+    current.status = "stopping";
+    current.stopPromise = (async () => {
+      child.kill("SIGTERM");
+      if (!await waitForChildClose(child, 3500)) {
+        child.kill("SIGKILL");
+        if (!await waitForChildClose(child, 15000)) {
+          throw previewError("Preview cleanup did not finish before the stop limit.", "PREVIEW_STOP_TIMEOUT", 504);
+        }
+      }
+      return publicState();
+    })();
+    try {
+      return await current.stopPromise;
+    } finally {
+      current.stopPromise = null;
+    }
   }
 
   async function restart() {
-    await stop();
-    errors.splice(0, errors.length);
-    return start();
+    return start({ restart: true });
   }
 
   function heartbeat() {

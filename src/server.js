@@ -3119,7 +3119,9 @@ function requestAbortController(req, res) {
   const controller = new AbortController();
   const abort = () => { if (!controller.signal.aborted) controller.abort(); };
   req.once("aborted", abort);
+  req.once("close", () => { if (!req.complete) abort(); });
   res.once("close", () => { if (!res.writableEnded) abort(); });
+  if ((req.destroyed && !req.complete) || (res.destroyed && !res.writableEnded)) abort();
   return controller;
 }
 
@@ -4109,14 +4111,21 @@ async function handleFeltusCodeRequest(req, res, url, { internal = false } = {})
         send(res, 403, { code: "DEPENDENCY_INSTALL_DISABLED", error: "Dependency installation is not enabled for this deployment." }); return true;
       }
       const installer = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(appId), dependencySandbox: codeDependencySandboxInstance() });
-      const result = await installer.installDependencies({ confirm: body.confirm === true });
+      let result;
+      try {
+        result = await installer.installDependencies({ confirm: body.confirm === true }, { signal: requestSignal });
+      } catch (error) {
+        if (requestSignal.aborted) return true;
+        throw error;
+      }
       await recordCodeAction(app, session, {
         actionType: "dependencies.install",
         summary: `${result.result.command} exited ${result.result.code}`,
         resultStatus: result.result.code === 0 ? "complete" : "failed",
         details: { command: result.result.command, code: result.result.code, sandbox: result.result.sandbox, dependencies: result.result.dependencies }
       });
-      send(res, 200, result); return true;
+      if (!res.destroyed) send(res, 200, result);
+      return true;
     }
 
     const preview = codePreviewManager(app.id);
@@ -4132,12 +4141,12 @@ async function handleFeltusCodeRequest(req, res, url, { internal = false } = {})
     }
     if (route === "/api/code/preview/start" && method === "POST") {
       const result = await preview.start();
-      await recordCodeAction(app, session, { actionType: "preview.start", summary: result.status === "dependencies_not_installed" ? "Preview waiting for dependencies to be installed" : `Started project preview with npm run ${result.script}` });
+      if (result.status !== "stopped") await recordCodeAction(app, session, { actionType: "preview.start", summary: result.status === "dependencies_not_installed" ? "Preview waiting for dependencies to be installed" : `Started project preview with npm run ${result.script}` });
       send(res, 200, { ok: true, preview: withFrameUrl(result), frame_url: frameUrl }); return true;
     }
     if (route === "/api/code/preview/reload" && method === "POST") {
       const result = await preview.restart();
-      await recordCodeAction(app, session, { actionType: "preview.reload", summary: result.status === "dependencies_not_installed" ? "Preview waiting for dependencies to be installed" : `Restarted project preview with npm run ${result.script}` });
+      if (result.status !== "stopped") await recordCodeAction(app, session, { actionType: "preview.reload", summary: result.status === "dependencies_not_installed" ? "Preview waiting for dependencies to be installed" : `Restarted project preview with npm run ${result.script}` });
       send(res, 200, { ok: true, preview: withFrameUrl(result), frame_url: frameUrl }); return true;
     }
     if (route === "/api/code/preview/stop" && method === "POST") {

@@ -840,6 +840,65 @@ try {
   };
   const proxyNotListening = () => ({ status: 502, headers: new Headers({ "x-feltus-preview-proxy": "upstream-unavailable" }) });
 
+  await test("Preview Stop cancels startup before and during spawn and rejects late readiness", async () => {
+    const { createPreviewManager } = await import("../src/feltus-code/server/preview-manager.mjs");
+    const root = await workspace({ files: { "index.html": "<h1>Preview</h1>" } });
+    const allocation = Promise.withResolvers();
+    let launches = 0;
+    const beforeSpawn = createPreviewManager({
+      repoRoot: root,
+      allocate: () => allocation.promise,
+      launchIsolatedPreview: () => { launches += 1; throw new Error("Cancelled startup ran the launcher"); }
+    });
+    const allocating = beforeSpawn.start();
+    assert.equal(beforeSpawn.status().status, "starting");
+    const stopAllocating = beforeSpawn.stop();
+    allocation.resolve(4180);
+    assert.deepEqual((await Promise.all([allocating, stopAllocating])).map(result => result.status), ["stopped", "stopped"]);
+    assert.equal(launches, 0);
+
+    const spawnEntered = Promise.withResolvers();
+    const spawnResult = Promise.withResolvers();
+    const kills = [];
+    let probes = 0;
+    const duringSpawn = createPreviewManager({
+      repoRoot: root,
+      allocate: async () => 4181,
+      fetchImpl: async () => { probes += 1; return { status: 200 }; },
+      launchIsolatedPreview: async options => {
+        spawnEntered.resolve();
+        const launch = await spawnResult.promise;
+        return { ...launch, port: options.port };
+      }
+    });
+    const spawning = duringSpawn.start();
+    await spawnEntered.promise;
+    const stopSpawning = duringSpawn.stop();
+    assert.equal(duringSpawn.status().status, "stopping");
+    const child = new EventEmitter();
+    child.kill = signal => { kills.push(signal); queueMicrotask(() => child.emit("close", 143)); };
+    spawnResult.resolve({ child, isolated: true });
+    assert.deepEqual((await Promise.all([spawning, stopSpawning])).map(result => result.status), ["stopped", "stopped"]);
+    assert.deepEqual(kills, ["SIGTERM"], "the late child is torn down once");
+    assert.equal(probes, 0, "a cancelled child is never probed for readiness");
+
+    const readyProbe = Promise.withResolvers();
+    const probeEntered = Promise.withResolvers();
+    const duringProbe = createPreviewManager({
+      repoRoot: root,
+      allocate: async () => 4182,
+      launchIsolatedPreview: scriptedPreview({}),
+      fetchImpl: (_url, { signal }) => { probeEntered.resolve(signal); return readyProbe.promise; }
+    });
+    const probing = duringProbe.start();
+    const probeSignal = await probeEntered.promise;
+    const stopProbing = duringProbe.stop();
+    assert.equal(probeSignal.aborted, true, "Stop aborts the readiness request");
+    readyProbe.resolve({ status: 200 });
+    assert.deepEqual((await Promise.all([probing, stopProbing])).map(result => result.status), ["stopped", "stopped"]);
+    assert.equal(duringProbe.status().status, "stopped");
+  });
+
   await test("Preview counts any response from the app, including a 500, as started, but not the proxy's own 502", async () => {
     const { createPreviewManager } = await import("../src/feltus-code/server/preview-manager.mjs");
     const root = await workspace({ files: { "package.json": dependencyManifest({ dev: "next dev" }) } });
@@ -1000,6 +1059,53 @@ try {
     const yarnRoot = await workspace({ files: { "package.json": dependencyManifest(), "yarn.lock": "# yarn\n" } });
     await assert.rejects(createFeltusCodeHandlers({ repoRoot: yarnRoot, validationTempRoot, dependencySandbox: fakeSandbox }).installDependencies({ confirm: true }), { code: "DEPENDENCY_MANAGER_UNSUPPORTED" });
     await assert.rejects(createFeltusCodeHandlers({ repoRoot: root, validationTempRoot }).installDependencies({ confirm: true }), { code: "TASK_SANDBOX_UNAVAILABLE" }, "there is no unsandboxed fallback");
+  });
+
+  await test("dependency install cancellation flows from the HTTP request through the handler to Docker cleanup", async () => {
+    const server = await fs.readFile(new URL("../src/server.js", import.meta.url), "utf8");
+    assert.match(server, /req\.once\("close", \(\) => \{ if \(!req\.complete\) abort\(\); \}\)/);
+    assert.match(server, /res\.once\("close", \(\) => \{ if \(!res\.writableEnded\) abort\(\); \}\)/, "disconnect after the body is complete must still abort");
+    assert.match(server, /const requestSignal = requestAbortController\(req, res\)\.signal/);
+    assert.match(server, /installer\.installDependencies\(\{ confirm: body\.confirm === true \}, \{ signal: requestSignal \}\)/);
+
+    const root = await workspace({ files: { "package.json": dependencyManifest() } });
+    const runStarted = Promise.withResolvers();
+    const calls = [];
+    const kills = [];
+    const sandbox = createDockerValidationSandbox({ spawnImpl(_command, args) {
+      calls.push(args);
+      const child = new EventEmitter();
+      child.kill = signal => { kills.push(signal); };
+      if (args[0] === "run") runStarted.resolve(args[args.indexOf("--name") + 1]);
+      else queueMicrotask(() => child.emit("close", 0));
+      return child;
+    } });
+    const handler = createFeltusCodeHandlers({ repoRoot: root, validationTempRoot, dependencySandbox: sandbox });
+    const controller = new AbortController();
+    const installing = handler.installDependencies({ confirm: true }, { signal: controller.signal });
+    const containerName = await runStarted.promise;
+    controller.abort();
+    await assert.rejects(installing, { code: "REQUEST_CANCELLED" });
+    assert.deepEqual(kills, ["SIGKILL"]);
+    assert.deepEqual(calls.at(-1), ["rm", "--force", containerName]);
+
+    const inspection = Promise.withResolvers();
+    const setupCalls = [];
+    const preparingSandbox = createDockerValidationSandbox({ spawnImpl(_command, args) {
+      setupCalls.push(args[0]);
+      const child = new EventEmitter();
+      inspection.resolve(child);
+      if (args[0] !== "image") queueMicrotask(() => child.emit("close", 0));
+      return child;
+    } });
+    const preparingHandler = createFeltusCodeHandlers({ repoRoot: root, validationTempRoot, dependencySandbox: preparingSandbox });
+    const preparingController = new AbortController();
+    const preparing = preparingHandler.installDependencies({ confirm: true }, { signal: preparingController.signal });
+    const inspecting = await inspection.promise;
+    preparingController.abort();
+    inspecting.emit("close", 0);
+    await assert.rejects(preparing, { code: "REQUEST_CANCELLED" });
+    assert.ok(!setupCalls.includes("run"), "an abort during image preparation never launches npm");
   });
 
   await test("the Docker install container is hardened and refuses to run package scripts", async () => {

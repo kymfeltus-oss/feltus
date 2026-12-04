@@ -239,6 +239,7 @@ export function createDockerValidationSandbox({ dockerCommand = "docker", image 
   if (!/^node:22(?:\.[0-9]+)?-alpine[\w.-]*(?:@sha256:[a-f0-9]{64})?$/i.test(image)) throw new TypeError("Validation image must be an official Node 22 Alpine image reference.");
   function docker(args, { timeoutMs = 15000, signal } = {}) {
     return new Promise(resolve => {
+      if (signal?.aborted) { resolve({ code: null, stdout: "", stderr: "", aborted: true }); return; }
       let stdout = "";
       let stderr = "";
       let settled = false;

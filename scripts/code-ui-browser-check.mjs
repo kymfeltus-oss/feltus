@@ -8,6 +8,7 @@
 //   - a submitted prompt stays cleared when the agent stream fails, and the thread
 //     shows the exact error with a Retry button (turn.error, HTTP error, network drop)
 //   - workspace boot retries and cancellation of an agent execution after reconnect
+//   - cancellation of Preview startup and dependency installation
 //
 // Agent requests are intercepted in the browser, so the check never calls the AI model
 // and never changes workspace files. It only runs against a loopback host.
@@ -255,6 +256,96 @@ async function checkWorkspaceNavigation(page, frame, viewport) {
 // app must be served at clean root-relative paths on its own origin (no proxy prefix). Preview
 // endpoints and the preview origin are fulfilled in the browser; no container is started.
 const PREVIEW_CHECK_APP_ID = "11111111-2222-4333-8444-555555555555";
+
+async function checkPreviewCancellation(page, frame) {
+  const context = page.context();
+  const stopped = { status: "stopped", available: true, errors: [] };
+  const running = { ...stopped, status: "running", script: "dev" };
+  const dependencies = { ...stopped, status: "dependencies_not_installed", dependencies: { declared: 2 } };
+  const lateStart = Promise.withResolvers();
+  const pendingStop = Promise.withResolvers();
+  const pendingInstall = Promise.withResolvers();
+  let preview = stopped;
+  let starts = 0;
+  let stops = 0;
+  let statusReads = 0;
+  const routes = {
+    "**/api/code/preview/status?**": route => {
+      statusReads += 1;
+      return route.fulfill({ json: { ok: true, preview } });
+    },
+    "**/api/code/preview/heartbeat?**": route => route.fulfill({ json: { ok: true, preview } }),
+    "**/api/code/preview/start?**": async route => {
+      if (++starts === 1) {
+        preview = { ...stopped, status: "starting" };
+        await lateStart.promise;
+        return route.fulfill({ json: { ok: true, preview: running } });
+      }
+      preview = dependencies;
+      return route.fulfill({ json: { ok: true, preview } });
+    },
+    "**/api/code/preview/stop?**": async route => {
+      if (route.request().method() === "POST") stops += 1;
+      await pendingStop.promise;
+      preview = stopped;
+      return route.fulfill({ json: { ok: true, preview } });
+    },
+    "**/api/code/dependencies/install?**": async route => {
+      await pendingInstall.promise;
+      await route.fulfill({ json: { ok: true, result: { code: 0 } } }).catch(() => {});
+    }
+  };
+  for (const [pattern, handler] of Object.entries(routes)) await context.route(pattern, handler);
+  try {
+    const panelTabs = frame.locator("#panel-tabs");
+    if (!(await panelTabs.isVisible())) await frame.locator("#toggle-panel").click();
+    await panelTabs.locator('[data-workspace-tab="preview"]').click();
+    await frame.locator("#refresh-studio").click();
+    const start = frame.locator("#start-preview");
+    const stop = frame.locator("#stop-preview");
+    const startingStatus = frame.locator("#preview-status", { hasText: "Starting the project…" });
+    await start.click();
+    await startingStatus.waitFor({ state: "visible" });
+    check(await start.isDisabled() && await stop.isEnabled(), "Preview startup disables Start and enables Stop before Start responds");
+    await stop.click();
+    await frame.locator("#preview-status", { hasText: "Stopping project preview…" }).waitFor({ state: "visible" });
+    pendingStop.resolve();
+    await frame.locator("#preview-status", { hasText: "Not running" }).waitFor({ state: "visible" });
+    const statusReadsBeforeLateStart = statusReads;
+    const reconciled = page.waitForResponse(response => new URL(response.url()).pathname === "/api/code/preview/status");
+    lateStart.resolve();
+    await reconciled;
+    check(stops === 1 && statusReads > statusReadsBeforeLateStart, "Stop posts once and the late Start response triggers status reconciliation");
+    check(await stop.isDisabled() && await start.isEnabled() && !(await frame.locator("#preview-frame").isVisible()), "A late Running response leaves Preview stopped");
+
+    await start.click();
+    const install = frame.locator("#install-dependencies");
+    const cancel = frame.getByRole("button", { name: "Cancel dependency installation" });
+    const installation = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === "/api/code/dependencies/install");
+    page.once("dialog", dialog => dialog.accept());
+    await install.click();
+    await installation;
+    await cancel.waitFor({ state: "visible" });
+    check(await install.isDisabled() && await cancel.isEnabled(), "Dependency installation disables Install and exposes Cancel");
+    const aborted = page.waitForEvent("requestfailed", request => new URL(request.url()).pathname === "/api/code/dependencies/install");
+    await cancel.click();
+    check((await aborted).failure()?.errorText === "net::ERR_ABORTED", "Cancel aborts the in-flight dependency install request");
+    await cancel.waitFor({ state: "hidden" });
+    const status = frame.locator("#status", { hasText: /^Dependency installation cancelled\.$/ });
+    check(await status.getAttribute("data-error") === "false" && await install.isEnabled(), "Cancellation shows a notice and restores Install for retry");
+    check(starts === 2, "Cancelling an install does not start Preview");
+    preview = stopped;
+    await frame.locator("#refresh-studio").click();
+    await start.waitFor({ state: "visible" });
+    await frame.locator("#close-panel").click();
+  } finally {
+    lateStart.resolve();
+    pendingStop.resolve();
+    pendingInstall.resolve();
+    for (const [pattern, handler] of Object.entries(routes)) await context.unroute(pattern, handler);
+  }
+}
+
 async function checkPreviewFramesStayLoaded(page, frame) {
   const context = page.context();
   const origin = `http://${PREVIEW_CHECK_APP_ID}.preview.localhost:${BASE_URL.port || 80}`;
@@ -264,6 +355,7 @@ async function checkPreviewFramesStayLoaded(page, frame) {
   const designRequests = [];
   await context.route("**/api/code/preview/start**", route => route.fulfill({ json: { ok: true, preview: running, frame_url: frameUrl } }));
   await context.route("**/api/code/preview/reload**", route => route.fulfill({ json: { ok: true, preview: running, frame_url: frameUrl } }));
+  await context.route("**/api/code/preview/stop**", route => route.fulfill({ json: { ok: true, preview: { status: "stopped", available: true, errors: [] } } }));
   await context.route("**/api/code/preview/heartbeat**", route => route.fulfill({ json: { ok: true, preview: running } }));
   await context.route("**/api/code/preview/status**", route => route.fulfill({ json: { ok: true, preview: running } }));
   await context.route("**/api/code/preview/frame**", route => {
@@ -599,7 +691,10 @@ async function run() {
         const previewVisible = await frame.locator("#chat-start-preview").isVisible();
         if (previewVisible) await checkContrast(frame, "#chat-start-preview", "Visible \"Preview my app\" after messages");
         await checkNoOverflow(frame, "workspace iframe after messages");
-        if (viewport.name === VIEWPORTS[0].name) await checkPreviewFramesStayLoaded(page, frame);
+        if (viewport.name === VIEWPORTS[0].name) {
+          await checkPreviewCancellation(page, frame);
+          await checkPreviewFramesStayLoaded(page, frame);
+        }
         check(pageErrors.length === 0, `no uncaught page errors${pageErrors.length ? `: ${pageErrors.join(" | ")}` : ""}`);
       } catch (error) {
         failures.push(`${viewport.name}: ${error.message}`);
@@ -619,7 +714,7 @@ async function run() {
     console.error(`\nFAIL FELTUS CODE browser UI check: ${failures.length} assertion(s) failed.`);
     process.exit(1);
   }
-  console.log("\nPASS FELTUS CODE browser UI check: navigation, layout, contrast, stream-failure handling, workspace retry, and reconnect cancellation");
+  console.log("\nPASS FELTUS CODE browser UI check: navigation, layout, contrast, stream-failure handling, workspace retry, and agent, Preview, and dependency cancellation");
 }
 
 await run();

@@ -48,6 +48,9 @@ const state = {
   taskRequest: null,
   context: null,
   preview: { status: "stopped", errors: [] },
+  previewGeneration: 0,
+  previewOperation: null,
+  dependencyInstallRequest: null,
   undo: null,
   approvedCheckpoints: [],
   lastAppliedPaths: [],
@@ -257,6 +260,11 @@ function syncPreviewFrame(frame, url) {
   else if (previewIsGone()) clearPreviewFrame(frame);
 }
 
+function previewStartDisabled() {
+  return !state.capabilities.canUseTerminal || state.preview.available === false ||
+    Boolean(state.previewOperation || state.dependencyInstallRequest) || ["starting", "stopping"].includes(state.preview.status);
+}
+
 // Adds a node to the conversation just above the chat preview card, which stays in place.
 function appendToConversation(node) {
   const conversation = $("conversation");
@@ -284,7 +292,7 @@ function renderChatPreviewCard() {
       : "See your app as it comes together.";
   frame.hidden = !running;
   start.hidden = running;
-  start.disabled = !state.capabilities.canUseTerminal || state.preview.available === false;
+  start.disabled = previewStartDisabled();
   syncPreviewFrame(frame, previewFrameUrl());
   // Placed once; never moved afterwards (moving an iframe reloads it).
   if (card.parentElement !== conversation) conversation.append(card);
@@ -370,8 +378,8 @@ function applyPermissions() {
   $("start-build").disabled = $("send-ai").disabled || !state.planPrompt;
   $("dismiss-plan").disabled = Boolean(state.aiRequest);
   $("run-task").disabled = !can.canUseTerminal || !state.tasks.length;
-  $("start-preview").disabled = !can.canUseTerminal || state.preview.available === false;
-  $("chat-start-preview").disabled = !can.canUseTerminal || state.preview.available === false;
+  $("start-preview").disabled = previewStartDisabled();
+  $("chat-start-preview").disabled = previewStartDisabled();
   $("apply-all").disabled = !can.canApplyAIChanges;
   $("apply-selected").disabled = !can.canApplyAIChanges;
   $("create-checkpoint").disabled = !can.canEditCode;
@@ -2209,26 +2217,35 @@ async function runTask(taskName) {
 function renderPreview() {
   const running = state.preview.status === "running";
   const available = state.preview.available !== false;
+  const starting = state.preview.status === "starting" || ["starting", "restarting"].includes(state.previewOperation);
+  const stopping = state.previewOperation === "stopping" || (!state.previewOperation && state.preview.status === "stopping");
+  const installing = Boolean(state.dependencyInstallRequest);
   $("preview-dot").className = `state-dot ${running ? "running" : state.preview.status === "failed" ? "failed" : ""}`;
   const needsDependencies = state.preview.status === "dependencies_not_installed";
-  $("preview-status").textContent = running ? `Running · npm run ${state.preview.script}` : state.preview.status === "failed" ? "Startup failed" : needsDependencies ? "Dependencies not installed" : !available ? "Preview unavailable" : "Not running";
-  $("install-dependencies").hidden = !needsDependencies;
-  $("install-dependencies").disabled = !state.capabilities.canUseTerminal || state.dependencyInstallBusy === true;
+  let status = running ? `Running · npm run ${state.preview.script}` : state.preview.status === "failed" ? "Startup failed" : needsDependencies ? "Dependencies not installed" : !available ? "Preview unavailable" : "Not running";
+  if (stopping) status = "Stopping project preview…";
+  else if (starting) status = state.previewOperation === "restarting" ? "Restarting…" : "Starting the project…";
+  else if (installing) status = "Installing dependencies…";
+  $("preview-status").textContent = status;
+  $("install-dependencies").hidden = !needsDependencies && !installing;
+  $("install-dependencies").disabled = previewStartDisabled();
+  $("cancel-dependency-install").hidden = !installing;
+  $("cancel-dependency-install").disabled = state.dependencyInstallRequest?.signal.aborted === true;
   $("preview-empty").hidden = running;
   $("preview-frame").hidden = !running;
   syncPreviewFrame($("preview-frame"), previewFrameUrl());
   $("start-preview").hidden = running || needsDependencies;
-  $("start-preview").disabled = !available || !state.capabilities.canUseTerminal;
+  $("start-preview").disabled = previewStartDisabled();
   const previewMessage = $("preview-empty").querySelector("p");
   if (previewMessage) {
     previewMessage.textContent = state.preview.reason || "Start Preview to run this project’s isolated development script.";
     // A failure reason carries the project's last output lines; keep its line breaks.
     previewMessage.style.whiteSpace = "pre-line";
   }
-  $("reload-preview").disabled = !running || !state.capabilities.canUseTerminal;
+  $("reload-preview").disabled = !running || previewStartDisabled();
   $("refresh-preview").disabled = !running;
   $("open-preview").disabled = !running;
-  $("stop-preview").disabled = !running || !state.capabilities.canUseTerminal;
+  $("stop-preview").disabled = stopping || (!running && !starting) || !state.capabilities.canUseTerminal;
   const errors = state.preview.errors || [];
   $("preview-errors").replaceChildren();
   if (!errors.length) {
@@ -2427,7 +2444,7 @@ function renderDesignPreview() {
   const running = state.preview.status === "running";
   frame.hidden = !running;
   $("design-preview-empty").hidden = running;
-  $("design-start-preview").disabled = !state.capabilities.canUseTerminal || state.preview.available === false || state.designBusy;
+  $("design-start-preview").disabled = previewStartDisabled() || state.designBusy;
   $("design-refresh-preview").disabled = !running;
   const widths = { desktop: "100%", tablet: "768px", mobile: "390px" };
   frame.style.width = widths[state.designViewport] || "100%";
@@ -2641,7 +2658,9 @@ async function initializeDesign() {
 }
 
 async function loadPreviewStatus({ prefetched = null } = {}) {
+  const { previewGeneration, previewOperation } = state;
   const result = prefetched || await api(projectQuery("/api/code/preview/status"));
+  if (previewGeneration !== state.previewGeneration || previewOperation !== state.previewOperation) return;
   state.preview = result.preview;
   renderPreview();
   syncPreviewHeartbeat();
@@ -2650,14 +2669,17 @@ async function loadPreviewStatus({ prefetched = null } = {}) {
 function syncPreviewHeartbeat() {
   if (previewHeartbeatTimer) clearInterval(previewHeartbeatTimer);
   previewHeartbeatTimer = null;
-  if (state.preview.status !== "running") return;
+  if (state.previewOperation || !["running", "starting", "stopping"].includes(state.preview.status)) return;
+  const generation = state.previewGeneration;
   previewHeartbeatTimer = setInterval(async () => {
     if (previewHeartbeatBusy) return;
     previewHeartbeatBusy = true;
     try {
       const result = await api(projectQuery("/api/code/preview/heartbeat"));
+      if (generation !== state.previewGeneration) return;
       state.preview = result.preview;
       renderPreview();
+      if (previewIsGone()) syncPreviewHeartbeat();
     } catch {
       // The server's idle lease still cleans up if the browser loses its connection.
     } finally {
@@ -2666,75 +2688,95 @@ function syncPreviewHeartbeat() {
   }, 5000);
 }
 
-async function startPreview() {
-  $("start-preview").disabled = true;
-  $("preview-status").textContent = "Starting the project…";
-  setStatus("Starting the controlled project preview…");
+async function startPreview({ restart = false } = {}) {
+  if (previewStartDisabled()) return;
+  const generation = ++state.previewGeneration;
+  state.previewOperation = restart ? "restarting" : "starting";
+  syncPreviewHeartbeat();
+  renderPreview();
+  setStatus(restart ? "Restarting project preview…" : "Starting the controlled project preview…");
   try {
-    const result = await api(projectQuery("/api/code/preview/start"), { method: "POST", body: JSON.stringify({ app_id: projectId }) });
+    const route = restart ? "/api/code/preview/reload" : "/api/code/preview/start";
+    const result = await api(projectQuery(route), { method: "POST", body: JSON.stringify({ app_id: projectId }) });
+    if (generation !== state.previewGeneration) return;
     state.preview = result.preview;
     if (result.frame_url) state.previewFrameUrl = result.frame_url;
     reloadPreviewFrames();
-    renderPreview();
-    syncPreviewHeartbeat();
-    setStatus(result.preview.status === "dependencies_not_installed" ? "Preview needs this project’s dependencies. Use Install dependencies to add them." : "Preview is running.");
+    if (result.preview.status === "dependencies_not_installed") setStatus("Preview needs this project’s dependencies. Use Install dependencies to add them.");
+    else if (result.preview.status === "running") setStatus(restart ? "Preview restarted with current project files." : "Preview is running.");
+    else if (result.preview.status === "stopped") setStatus("Preview stopped.");
   } catch (error) {
+    if (generation !== state.previewGeneration) return;
     // Show the failed state and its reason (which carries the project's last output).
-    const latest = await api(projectQuery("/api/code/preview/status")).catch(() => null);
-    if (latest?.preview) {
-      state.preview = latest.preview;
-      renderPreview();
-    }
-    throw error;
+    await loadPreviewStatus().catch(() => {});
+    if (generation === state.previewGeneration) throw error;
   } finally {
-    applyPermissions();
+    if (generation === state.previewGeneration) {
+      state.previewOperation = null;
+      renderPreview();
+      syncPreviewHeartbeat();
+    } else if (generation + 1 === state.previewGeneration && !state.previewOperation) {
+      await loadPreviewStatus().catch(() => {});
+    }
   }
 }
 
 async function restartPreview() {
-  $("preview-status").textContent = "Restarting…";
-  const result = await api(projectQuery("/api/code/preview/reload"), { method: "POST", body: JSON.stringify({ app_id: projectId }) });
-  state.preview = result.preview;
-  if (result.frame_url) state.previewFrameUrl = result.frame_url;
-  reloadPreviewFrames();
-  renderPreview();
-  syncPreviewHeartbeat();
-  setStatus(result.preview.status === "dependencies_not_installed" ? "Preview needs this project’s dependencies. Use Install dependencies to add them." : "Preview restarted with current project files.");
+  return startPreview({ restart: true });
 }
 
 // Explicit, user-approved install: npm runs with --ignore-scripts in an isolated container,
 // so no package install script executes. Preview starts again once it succeeds.
 async function installDependencies() {
+  if (previewStartDisabled()) return;
   const declared = state.preview.dependencies?.declared;
   const wording = `Install ${declared ? `${declared} package(s) declared in` : "the packages declared in"} package.json?\n\n` +
     "FELTUS downloads them from the public npm registry and runs npm with --ignore-scripts in an isolated container, so no package install scripts run. The packages go into this project's own isolated dependency volume; the project's files are not changed.";
   if (!window.confirm(wording)) return;
-  state.dependencyInstallBusy = true;
+  const controller = new AbortController();
+  state.dependencyInstallRequest = controller;
   renderPreview();
-  $("preview-status").textContent = "Installing dependencies…";
   setStatus("Installing dependencies in an isolated container…");
   try {
-    const { result } = await api(projectQuery("/api/code/dependencies/install"), { method: "POST", body: JSON.stringify({ app_id: projectId, confirm: true }) });
+    const { result } = await api(projectQuery("/api/code/dependencies/install"), { method: "POST", signal: controller.signal, body: JSON.stringify({ app_id: projectId, confirm: true }) });
+    controller.signal.throwIfAborted();
     if (result.code !== 0) {
       const detail = String(result.stderr || result.stdout || "").trim().split("\n").slice(-3).join(" ");
       throw Object.assign(new Error(`Dependency installation failed (${result.command} exited ${result.code}).${detail ? ` ${detail}` : ""}`), { code: "DEPENDENCY_INSTALL_FAILED" });
     }
-    setStatus("Dependencies installed. Starting Preview…");
-    state.dependencyInstallBusy = false;
-    await startPreview();
+  } catch (error) {
+    if (!controller.signal.aborted || error?.name !== "AbortError") throw error;
+    setStatus("Dependency installation cancelled.");
+    return;
   } finally {
-    state.dependencyInstallBusy = false;
+    state.dependencyInstallRequest = null;
     renderPreview();
   }
+  setStatus("Dependencies installed. Starting Preview…");
+  await startPreview();
 }
 
 async function stopPreview() {
-  const result = await api(projectQuery("/api/code/preview/stop"), { method: "POST", body: JSON.stringify({ app_id: projectId }) });
-  state.preview = result.preview;
+  if ($("stop-preview").disabled) return;
+  const cancellingStartup = Boolean(state.previewOperation) || state.preview.status === "starting";
+  state.previewGeneration += 1;
+  state.previewOperation = "stopping";
   syncPreviewHeartbeat();
-  clearPreviewFrame($("preview-frame"));
   renderPreview();
-  setStatus("Preview stopped.");
+  setStatus("Stopping project preview…");
+  try {
+    const result = await api(projectQuery("/api/code/preview/stop"), { method: "POST", body: JSON.stringify({ app_id: projectId }) });
+    state.preview = result.preview;
+    if (cancellingStartup) await loadPreviewStatus().catch(() => {});
+    if (state.preview.status === "stopped") setStatus("Preview stopped.");
+  } catch (error) {
+    await loadPreviewStatus().catch(() => {});
+    throw error;
+  } finally {
+    state.previewOperation = null;
+    renderPreview();
+    syncPreviewHeartbeat();
+  }
 }
 
 function renderSchema() {
@@ -3765,6 +3807,7 @@ function bindEvents() {
   $("create-checkpoint").onclick = () => createCheckpoint().catch(showError);
   $("start-preview").onclick = () => startPreview().catch(showError);
   $("install-dependencies").onclick = () => installDependencies().catch(showError);
+  $("cancel-dependency-install").onclick = () => state.dependencyInstallRequest?.abort();
   $("reload-preview").onclick = () => restartPreview().catch(showError);
   $("refresh-preview").onclick = () => { if (state.preview.status === "running") showPreviewFrame($("preview-frame"), previewFrameUrl(), { force: true }); };
   $("open-preview").onclick = () => window.open(projectQuery("/api/code/preview/frame"), "_blank", "noopener,noreferrer");
@@ -3832,7 +3875,7 @@ function bindEvents() {
     if (event.origin === location.origin && event.data?.type === "feltus-preview-ready") setStatus("Preview loaded successfully.");
   });
   window.addEventListener("pagehide", () => {
-    if (!["running", "starting"].includes(state.preview.status)) return;
+    if (!state.previewOperation && !["running", "starting"].includes(state.preview.status)) return;
     if (previewHeartbeatTimer) clearInterval(previewHeartbeatTimer);
     previewHeartbeatTimer = null;
     fetch(projectQuery("/api/code/preview/stop"), {
