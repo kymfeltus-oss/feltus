@@ -6,11 +6,20 @@
 // FELTUS appends its own host/port flags last; both Vite (filterDuplicateOptions) and Next.js
 // keep the last value of a repeated option, so the sandbox binding always wins.
 
+// readyTimeoutMs: how long Preview waits for the first HTTP response when longer than the
+// manager's general default (null = use that default). `next dev` must boot and then compile the
+// first page inside a 1-CPU sandbox reading node_modules through a bind mount; on a mid-sized app
+// on Docker Desktop for Windows that measured 43–162s to "Ready" plus 83s for the first page,
+// so it gets 300s.
+// memory: the project container's memory (and swap) limit; Next.js's dev compiler needs more.
+export const DEFAULT_PREVIEW_MEMORY = "512m";
+const viteArgs = port => ["--host", "0.0.0.0", "--port", String(port), "--strictPort"];
+const nextArgs = port => ["--hostname", "0.0.0.0", "--port", String(port)];
 const FRAMEWORK_SCRIPTS = Object.freeze([
-  { script: "dev", base: "vite", previewArgs: port => ["--host", "0.0.0.0", "--port", String(port), "--strictPort"] },
-  { script: "preview", base: "vite preview", previewArgs: port => ["--host", "0.0.0.0", "--port", String(port), "--strictPort"] },
-  { script: "dev", base: "next dev", previewArgs: port => ["--hostname", "0.0.0.0", "--port", String(port)] },
-  { script: "start", base: "next start", previewArgs: port => ["--hostname", "0.0.0.0", "--port", String(port)] }
+  Object.freeze({ script: "dev", base: "vite", previewArgs: viteArgs, readyTimeoutMs: null, memory: DEFAULT_PREVIEW_MEMORY }),
+  Object.freeze({ script: "preview", base: "vite preview", previewArgs: viteArgs, readyTimeoutMs: null, memory: DEFAULT_PREVIEW_MEMORY }),
+  Object.freeze({ script: "dev", base: "next dev", previewArgs: nextArgs, readyTimeoutMs: 300000, memory: "1024m" }),
+  Object.freeze({ script: "start", base: "next start", previewArgs: nextArgs, readyTimeoutMs: null, memory: "1024m" })
 ]);
 
 const MAX_SCRIPT_LENGTH = 300;
@@ -51,10 +60,19 @@ export function matchFrameworkPreviewScript(scriptName, scriptValue) {
   return null;
 }
 
-// Every argument list FELTUS may append for a given npm script name (used before the manifest
-// is read, so the launcher can reject anything it would never have produced).
-export function frameworkPreviewArgSets(scriptName, port) {
-  return FRAMEWORK_SCRIPTS.filter(entry => entry.script === scriptName).map(entry => entry.previewArgs(port));
+// Every framework entry for a given npm script name (used before the manifest is read, so the
+// launcher can reject any argument list FELTUS would never have produced).
+export function frameworkPreviewEntries(scriptName) {
+  return FRAMEWORK_SCRIPTS.filter(entry => entry.script === scriptName);
+}
+
+// FELTUS_PREVIEW_READY_TIMEOUT_MS: an operator override for every script, clamped to 5s–10min.
+// Anything unset or invalid means "use each script's own default" (null).
+export function readyTimeoutFromEnvironment(value) {
+  if (value === undefined || value === null || String(value).trim() === "") return null;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  return Math.min(600000, Math.max(5000, Math.round(parsed)));
 }
 
 export const STATIC_PREVIEW_CANDIDATES = Object.freeze(["index.html", "src/index.html", "public/index.html"]);

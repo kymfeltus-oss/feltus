@@ -186,6 +186,8 @@ function switchPane(name, { showPanel = name !== "chat" || !compactPanel.matches
   if (name === "data") renderSchema();
   if (showPanel && inspectionPane === "preview") renderPreview();
   if (showPanel && name === "design") loadDesign().catch(showError);
+  // Load or unload the Design canvas as its pane opens or closes.
+  renderDesignPreview();
 }
 
 function closeSidePanel() {
@@ -207,8 +209,62 @@ function setChatProgress(message) {
     progress.append(label, body);
   }
   progress.lastElementChild.textContent = message;
-  $("conversation").append(progress);
+  appendToConversation(progress);
   progress.scrollIntoView({ block: "nearest" });
+}
+
+// ---- Preview iframes ----------------------------------------------------------------------
+// A running preview iframe is never reloaded by a status refresh or re-render: its src changes
+// only when the preview URL changes, or when the user asks (Refresh / Restart / Start).
+// Moving an iframe in the DOM also reloads it, so the chat preview card is never re-parented;
+// new conversation nodes are inserted above it instead.
+
+// Where the app is served (the server's frame_url: the project's dedicated preview origin in
+// development, the same-origin path proxy otherwise).
+function previewFrameUrl() {
+  return state.preview?.frame_url || state.previewFrameUrl || projectQuery("/api/code/preview/frame");
+}
+
+// The Design Studio canvas edits the preview's DOM, so it always uses the same-origin proxy.
+function designPreviewFrameUrl() {
+  return projectQuery("/api/code/preview/frame");
+}
+
+function showPreviewFrame(frame, url, { force = false } = {}) {
+  if (!frame || !url) return false;
+  if (!force && frame.dataset.previewUrl === url && frame.hasAttribute("src")) return false;
+  frame.dataset.previewUrl = url;
+  // Setting src (even to the same value) navigates the frame: a forced reload.
+  frame.setAttribute("src", url);
+  return true;
+}
+
+function clearPreviewFrame(frame) {
+  if (!frame) return;
+  if (frame.hasAttribute("src")) frame.removeAttribute("src");
+  delete frame.dataset.previewUrl;
+}
+
+// Statuses that mean there is no app to show. ("starting"/"stopping" during a restart keep the
+// current frame until the restart finishes and sets the new one.)
+function previewIsGone() {
+  return ["stopped", "failed", "unavailable", "dependencies_not_installed"].includes(state.preview?.status);
+}
+
+function syncPreviewFrame(frame, url) {
+  if (state.preview?.status === "running") showPreviewFrame(frame, url);
+  else if (previewIsGone()) clearPreviewFrame(frame);
+}
+
+// Adds a node to the conversation just above the chat preview card, which stays in place.
+function appendToConversation(node) {
+  const conversation = $("conversation");
+  const previewCard = $("chat-preview-card");
+  if (previewCard && node !== previewCard && previewCard.parentElement === conversation) {
+    conversation.insertBefore(node, previewCard);
+  } else {
+    conversation.append(node);
+  }
 }
 
 function renderChatPreviewCard() {
@@ -228,12 +284,9 @@ function renderChatPreviewCard() {
   frame.hidden = !running;
   start.hidden = running;
   start.disabled = !state.capabilities.canUseTerminal || state.preview.available === false;
-  if (running && (!frame.src || !frame.src.includes("/api/code/preview/frame"))) {
-    frame.src = projectQuery("/api/code/preview/frame");
-  } else if (!running && frame.hasAttribute("src")) {
-    frame.removeAttribute("src");
-  }
-  conversation.append(card);
+  syncPreviewFrame(frame, previewFrameUrl());
+  // Placed once; never moved afterwards (moving an iframe reloads it).
+  if (card.parentElement !== conversation) conversation.append(card);
 }
 
 function renderApplicationResult() {
@@ -243,7 +296,7 @@ function renderApplicationResult() {
   $("application-result-name").textContent = state.appName;
   $("application-result-summary").textContent = state.appliedSummary || state.appDescription || "Your approved app changes are ready.";
   $("application-result-status").textContent = state.preview.status === "running" ? "Preview is running" : "Changes applied";
-  $("conversation").append(card);
+  appendToConversation(card);
 }
 
 function setAgentState(agent = null) {
@@ -293,7 +346,7 @@ function appendMessage(kind, label, content) {
     actions.append(requestChange);
     message.append(actions);
   }
-  conversation.append(message);
+  appendToConversation(message);
   renderApplicationResult();
   renderChatPreviewCard();
   message.scrollIntoView({ block: "nearest" });
@@ -650,12 +703,13 @@ function renderConversationFromActivity() {
   const executionPanel = $("agent-execution");
   const resultCard = $("application-result-card");
   const previewCard = $("chat-preview-card");
-  conversation.replaceChildren();
-  // Keep the welcome view and live panels mounted when rebuilding the thread from activity.
-  conversation.append(welcome);
-  if (executionPanel) conversation.append(executionPanel);
-  if (resultCard) conversation.append(resultCard);
-  if (previewCard) conversation.append(previewCard);
+  // Keep the welcome view and live panels mounted when rebuilding the thread from activity. The
+  // chat preview card stays attached (detaching or moving its iframe would reload the app).
+  for (const child of [...conversation.children]) if (child !== previewCard) child.remove();
+  if (previewCard && previewCard.parentElement !== conversation) conversation.append(previewCard);
+  appendToConversation(welcome);
+  if (executionPanel) appendToConversation(executionPanel);
+  if (resultCard) appendToConversation(resultCard);
   for (const action of [...actions].reverse().slice(-12)) {
     if (!action.summary) continue;
     appendMessage(action.action_type?.startsWith("ai.") ? "assistant" : "system", action.action_type || "Activity", action.summary);
@@ -897,8 +951,9 @@ function resetExecutionTimeline() {
   if (list) list.replaceChildren();
   if (panel) {
     panel.hidden = true;
-    // Keep the live timeline directly under the newest prompt so steps read chronologically.
-    $("conversation")?.append(panel);
+    // Keep the live timeline directly under the newest prompt so steps read chronologically
+    // (above the chat preview card, which never moves).
+    if ($("conversation")) appendToConversation(panel);
   }
   const label = $("agent-execution-state");
   if (label) label.textContent = "Waiting";
@@ -1178,7 +1233,7 @@ function renderAgentErrorBanner(error, retryAction) {
     };
     banner.append(retry);
   }
-  conversation.append(banner);
+  appendToConversation(banner);
   banner.scrollIntoView({ block: "nearest" });
   return banner;
 }
@@ -1836,7 +1891,7 @@ function renderExecutionBanner(execution, retryAction = null) {
     retry.onclick = () => { banner.remove(); retryAction().catch(showError); };
     banner.append(retry);
   }
-  conversation.append(banner);
+  appendToConversation(banner);
   banner.scrollIntoView({ block: "nearest" });
   return banner;
 }
@@ -2101,18 +2156,15 @@ function renderPreview() {
   $("install-dependencies").disabled = !state.capabilities.canUseTerminal || state.dependencyInstallBusy === true;
   $("preview-empty").hidden = running;
   $("preview-frame").hidden = !running;
-  const frame = $("preview-frame");
-  const wasRunning = frame.dataset.previewRunning === "true";
-  if (running && (!wasRunning || !frame.src || !frame.src.includes("/api/code/preview/frame"))) {
-    frame.src = `${projectQuery("/api/code/preview/frame")}&refresh=${Date.now()}`;
-  } else if (!running && wasRunning) {
-    frame.removeAttribute("src");
-  }
-  frame.dataset.previewRunning = String(running);
+  syncPreviewFrame($("preview-frame"), previewFrameUrl());
   $("start-preview").hidden = running || needsDependencies;
   $("start-preview").disabled = !available || !state.capabilities.canUseTerminal;
   const previewMessage = $("preview-empty").querySelector("p");
-  if (previewMessage) previewMessage.textContent = state.preview.reason || "Start Preview to run this project’s isolated development script.";
+  if (previewMessage) {
+    previewMessage.textContent = state.preview.reason || "Start Preview to run this project’s isolated development script.";
+    // A failure reason carries the project's last output lines; keep its line breaks.
+    previewMessage.style.whiteSpace = "pre-line";
+  }
   $("reload-preview").disabled = !running || !state.capabilities.canUseTerminal;
   $("refresh-preview").disabled = !running;
   $("open-preview").disabled = !running;
@@ -2319,19 +2371,15 @@ function renderDesignPreview() {
   $("design-refresh-preview").disabled = !running;
   const widths = { desktop: "100%", tablet: "768px", mobile: "390px" };
   frame.style.width = widths[state.designViewport] || "100%";
-  const wasDesignRunning = frame.dataset.previewRunning === "true";
+  // Lazy: the canvas loads the app only while the Design tab is open, and unloads when it
+  // closes, so the app never runs in a hidden canvas (or reports its errors from there).
+  if (designPaneOpen()) syncPreviewFrame(frame, designPreviewFrameUrl());
+  else clearPreviewFrame(frame);
+}
 
-  if (running && (!wasDesignRunning || !frame.src || !frame.src.includes("/api/code/preview/frame"))) {
-
-    frame.src = `${projectQuery("/api/code/preview/frame")}&refresh=${Date.now()}`;
-
-  } else if (!running && wasDesignRunning) {
-
-    frame.removeAttribute("src");
-
-  }
-
-  frame.dataset.previewRunning = String(running);
+function designPaneOpen() {
+  const pane = $("pane-design");
+  return Boolean(pane && !pane.hidden);
 }
 
 function wireDesignPreviewFrame() {
@@ -2415,8 +2463,16 @@ function renderDesignProposal() {
 
 function refreshDesignPreview() {
   const frame = $("design-preview-frame");
-  if (state.preview.status !== "running" || !frame) return;
-  frame.src = `${projectQuery("/api/code/preview/frame")}&refresh=${Date.now()}`;
+  if (state.preview.status !== "running" || !frame || !designPaneOpen()) return;
+  showPreviewFrame(frame, designPreviewFrameUrl(), { force: true });
+}
+
+// Start / Restart: the app was (re)launched, so every frame that shows it loads it again.
+function reloadPreviewFrames() {
+  if (state.preview.status !== "running") return;
+  showPreviewFrame($("preview-frame"), previewFrameUrl(), { force: true });
+  if ($("chat-preview-frame")?.hasAttribute("src")) showPreviewFrame($("chat-preview-frame"), previewFrameUrl(), { force: true });
+  if ($("design-preview-frame")?.hasAttribute("src")) showPreviewFrame($("design-preview-frame"), designPreviewFrameUrl(), { force: true });
 }
 
 async function submitDesignActions(actions, summary) {
@@ -2557,10 +2613,19 @@ async function startPreview() {
   try {
     const result = await api(projectQuery("/api/code/preview/start"), { method: "POST", body: JSON.stringify({ app_id: projectId }) });
     state.preview = result.preview;
-    if (result.preview.status === "running") $("preview-frame").src = `${result.frame_url}&refresh=${Date.now()}`;
+    if (result.frame_url) state.previewFrameUrl = result.frame_url;
+    reloadPreviewFrames();
     renderPreview();
     syncPreviewHeartbeat();
     setStatus(result.preview.status === "dependencies_not_installed" ? "Preview needs this project’s dependencies. Use Install dependencies to add them." : "Preview is running.");
+  } catch (error) {
+    // Show the failed state and its reason (which carries the project's last output).
+    const latest = await api(projectQuery("/api/code/preview/status")).catch(() => null);
+    if (latest?.preview) {
+      state.preview = latest.preview;
+      renderPreview();
+    }
+    throw error;
   } finally {
     applyPermissions();
   }
@@ -2570,7 +2635,8 @@ async function restartPreview() {
   $("preview-status").textContent = "Restarting…";
   const result = await api(projectQuery("/api/code/preview/reload"), { method: "POST", body: JSON.stringify({ app_id: projectId }) });
   state.preview = result.preview;
-  if (result.preview.status === "running") $("preview-frame").src = `${result.frame_url}&refresh=${Date.now()}`;
+  if (result.frame_url) state.previewFrameUrl = result.frame_url;
+  reloadPreviewFrames();
   renderPreview();
   syncPreviewHeartbeat();
   setStatus(result.preview.status === "dependencies_not_installed" ? "Preview needs this project’s dependencies. Use Install dependencies to add them." : "Preview restarted with current project files.");
@@ -2581,7 +2647,7 @@ async function restartPreview() {
 async function installDependencies() {
   const declared = state.preview.dependencies?.declared;
   const wording = `Install ${declared ? `${declared} package(s) declared in` : "the packages declared in"} package.json?\n\n` +
-    "FELTUS downloads them from the public npm registry and runs npm with --ignore-scripts in an isolated container, so no package install scripts run. Only node_modules is written to this project.";
+    "FELTUS downloads them from the public npm registry and runs npm with --ignore-scripts in an isolated container, so no package install scripts run. The packages go into this project's own isolated dependency volume; the project's files are not changed.";
   if (!window.confirm(wording)) return;
   state.dependencyInstallBusy = true;
   renderPreview();
@@ -2606,7 +2672,7 @@ async function stopPreview() {
   const result = await api(projectQuery("/api/code/preview/stop"), { method: "POST", body: JSON.stringify({ app_id: projectId }) });
   state.preview = result.preview;
   syncPreviewHeartbeat();
-  $("preview-frame").removeAttribute("src");
+  clearPreviewFrame($("preview-frame"));
   renderPreview();
   setStatus("Preview stopped.");
 }
@@ -3620,7 +3686,7 @@ function bindEvents() {
   $("start-preview").onclick = () => startPreview().catch(showError);
   $("install-dependencies").onclick = () => installDependencies().catch(showError);
   $("reload-preview").onclick = () => restartPreview().catch(showError);
-  $("refresh-preview").onclick = () => { $("preview-frame").src = `${projectQuery("/api/code/preview/frame")}&refresh=${Date.now()}`; };
+  $("refresh-preview").onclick = () => { if (state.preview.status === "running") showPreviewFrame($("preview-frame"), previewFrameUrl(), { force: true }); };
   $("open-preview").onclick = () => window.open(projectQuery("/api/code/preview/frame"), "_blank", "noopener,noreferrer");
   $("stop-preview").onclick = () => stopPreview().catch(showError);
   $("design-refresh").onclick = () => loadDesign().catch(showError);

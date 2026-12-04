@@ -58,6 +58,7 @@ import {
   FELTUS_PLATFORM_SERVICE_COMPONENTS,
   FELTUS_SUPPORTED_PLATFORM_SERVICE_IDS
 } from "./feltus-app-wizard-shared.js";
+import { normalizeSupabaseConnection, supabaseConnectionSummary } from "./feltus-supabase-connection.js";
 export {
   FELTUS_FULL_PLATFORM_SERVICE_IDS,
   FELTUS_PLATFORM_SERVICE_COMPONENTS,
@@ -376,7 +377,8 @@ export function resolveInfrastructureContract({
   appAuthenticationReady = false,
   deploymentWorkerReady = false,
   deploymentWorkerEnvironments = [],
-  backupState = null
+  backupState = null,
+  supabaseLocalAllowed = false
 }) {
   const saved = plainObject(app?.setup_data?.infrastructure) ? app.setup_data.infrastructure : null;
   let explicit = null;
@@ -601,8 +603,20 @@ export function resolveInfrastructureContract({
     configuration_status: configurationError ? "INVALID" : explicit ? "CONFIGURED" : "INFERRED",
     ...(configurationError ? { error_code: configurationError } : {}),
     components,
-    ...(registrations ? { registrations } : {})
+    ...(registrations ? { registrations } : {}),
+    ...supabaseConnectionEvidence(app?.setup_data?.supabase_connection, supabaseLocalAllowed)
   };
+}
+
+// The project's registered Supabase connection, reported alongside the registrations. It is
+// evidence only (no key material) and does not change component ownership.
+function supabaseConnectionEvidence(stored, allowLocal) {
+  if (stored == null) return {};
+  try {
+    return { supabase_connection: supabaseConnectionSummary(normalizeSupabaseConnection(stored, { allowLocal })) };
+  } catch (error) {
+    return { supabase_connection: { connected: false, error_code: /^[A-Z0-9_]{1,64}$/.test(error?.code || "") ? error.code : "SUPABASE_CONNECTION_INVALID" } };
+  }
 }
 
 export function applyInfrastructureRepositoryVerification(contract, result) {

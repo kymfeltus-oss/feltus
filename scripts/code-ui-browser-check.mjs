@@ -250,6 +250,76 @@ async function checkWorkspaceNavigation(page, frame, viewport) {
   if (viewport.width > 850) await panelToggle.click();
 }
 
+// Regression: a running Preview iframe must not reload on status refreshes or re-renders, and the
+// app must be served at clean root-relative paths on its own origin (no proxy prefix). Preview
+// endpoints and the preview origin are fulfilled in the browser; no container is started.
+const PREVIEW_CHECK_APP_ID = "11111111-2222-4333-8444-555555555555";
+async function checkPreviewFramesStayLoaded(page, frame) {
+  const context = page.context();
+  const origin = `http://${PREVIEW_CHECK_APP_ID}.preview.localhost:${BASE_URL.port || 80}`;
+  const frameUrl = `${origin}/`;
+  const running = { status: "running", available: true, script: "dev", port: 4321, url: "http://127.0.0.1:4321", stdout: "", stderr: "", errors: [], frame_url: frameUrl };
+  const originRequests = [];
+  const designRequests = [];
+  await context.route("**/api/code/preview/start**", route => route.fulfill({ json: { ok: true, preview: running, frame_url: frameUrl } }));
+  await context.route("**/api/code/preview/reload**", route => route.fulfill({ json: { ok: true, preview: running, frame_url: frameUrl } }));
+  await context.route("**/api/code/preview/heartbeat**", route => route.fulfill({ json: { ok: true, preview: running } }));
+  await context.route("**/api/code/preview/status**", route => route.fulfill({ json: { ok: true, preview: running } }));
+  await context.route("**/api/code/preview/frame**", route => {
+    designRequests.push(route.request().url());
+    return route.fulfill({ contentType: "text/html", body: "<!doctype html><title>design canvas</title><p>canvas</p>" });
+  });
+  await context.route(`${origin}/**`, route => {
+    originRequests.push(new URL(route.request().url()).pathname);
+    return route.fulfill({ contentType: "text/html", body: "<!doctype html><title>preview app</title><a href=\"/feed\">Feed</a>" });
+  });
+
+  const panelTabs = frame.locator("#panel-tabs");
+  if (!(await panelTabs.isVisible())) await frame.locator("#toggle-panel").click();
+  await panelTabs.locator('[data-workspace-tab="preview"]').click();
+  // Start (or, if a real preview for this project is already running, Restart): both are mocked.
+  const startButton = frame.locator("#start-preview");
+  await (await startButton.isVisible() ? startButton : frame.locator("#reload-preview")).click();
+  await frame.waitForFunction(url => document.getElementById("preview-frame")?.getAttribute("src") === url, frameUrl, { timeout: 15000 });
+  await page.waitForTimeout(1500);
+  const mainSrc = await frame.locator("#preview-frame").getAttribute("src");
+  check(mainSrc === frameUrl, `Preview loads the app on its own origin at "/" (src ${mainSrc})`);
+  check(originRequests.length >= 1 && originRequests.every(pathname => pathname === "/"), `the app receives clean root-relative paths (${originRequests.join(", ")})`);
+  check(!originRequests.some(pathname => pathname.includes("/api/code/preview/proxy")), "the proxy prefix never reaches the app");
+  const baselineOrigin = originRequests.length;
+  const baselineDesign = designRequests.length;
+  check(baselineDesign === 0 && !(await frame.locator("#design-preview-frame").getAttribute("src")), `the Design canvas does not load the app while Design is closed (${baselineDesign} load(s))`);
+
+  // Two heartbeat cycles (every 5s) plus re-renders from switching panels.
+  await panelTabs.locator('[data-workspace-tab="code"]').click();
+  await panelTabs.locator('[data-workspace-tab="preview"]').click();
+  await page.waitForTimeout(11000);
+  await panelTabs.locator('[data-workspace-tab="changes"]').click();
+  await panelTabs.locator('[data-workspace-tab="preview"]').click();
+  await page.waitForTimeout(1000);
+  check(originRequests.length === baselineOrigin, `status refreshes and re-renders never reload the preview (${originRequests.length - baselineOrigin} extra load(s))`);
+  check(designRequests.length === baselineDesign, `the closed Design canvas stays unloaded through refreshes (${designRequests.length - baselineDesign} load(s))`);
+  check(await frame.locator("#preview-frame").getAttribute("src") === frameUrl, "the preview iframe src is unchanged");
+
+  await frame.locator("#refresh-preview").click();
+  await page.waitForTimeout(1500);
+  check(originRequests.length === baselineOrigin + 1, `Refresh reloads the preview exactly once (${originRequests.length - baselineOrigin})`);
+  check(await frame.locator("#preview-frame").getAttribute("src") === frameUrl, "Refresh keeps the same clean URL (no cache-busting query)");
+
+  // Lazy Design canvas: loads once when the Design tab opens, unloads when it closes.
+  await panelTabs.locator('[data-workspace-tab="design"]').click();
+  await frame.waitForFunction(() => document.getElementById("design-preview-frame")?.hasAttribute("src"), null, { timeout: 15000 });
+  await page.waitForTimeout(1500);
+  check(designRequests.length === baselineDesign + 1, `opening Design loads the canvas exactly once (${designRequests.length - baselineDesign})`);
+  await panelTabs.locator('[data-workspace-tab="preview"]').click();
+  await page.waitForTimeout(500);
+  check(!(await frame.locator("#design-preview-frame").getAttribute("src")), "closing Design unloads the canvas");
+  check(originRequests.length === baselineOrigin + 1, `switching to and from Design does not reload the Preview (${originRequests.length - baselineOrigin - 1} extra)`);
+  await page.waitForTimeout(6000);
+  check(designRequests.length === baselineDesign + 1, "a closed Design canvas is not reloaded by status refreshes");
+  await frame.locator("#close-panel").click();
+}
+
 function sseBody(frames) {
   return frames.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`).join("");
 }
@@ -461,6 +531,7 @@ async function run() {
         const previewVisible = await frame.locator("#chat-start-preview").isVisible();
         if (previewVisible) await checkContrast(frame, "#chat-start-preview", "Visible \"Preview my app\" after messages");
         await checkNoOverflow(frame, "workspace iframe after messages");
+        if (viewport.name === VIEWPORTS[0].name) await checkPreviewFramesStayLoaded(page, frame);
         check(pageErrors.length === 0, `no uncaught page errors${pageErrors.length ? `: ${pageErrors.join(" | ")}` : ""}`);
       } catch (error) {
         failures.push(`${viewport.name}: ${error.message}`);

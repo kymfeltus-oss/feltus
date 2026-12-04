@@ -640,12 +640,18 @@ try {
     const launch = await launcher({ repoRoot, command: "npm", args: ["run", "dev", "--ignore-scripts", "--", "--host", "0.0.0.0", "--port", "4177", "--strictPort"], script: "dev", port: 4177 });
     assert.equal(launch.isolated, true, "a project whose node_modules exceeds the copy limit still launches (no PREVIEW_WORKSPACE_TOO_LARGE)");
     const appRun = runs.find(args => args.includes("com.feltus.preview.role=app"));
+    assert.equal(appRun[appRun.indexOf("--memory") + 1], "512m", "Vite containers keep 512m");
     const mounts = appRun.flatMap((arg, index) => appRun[index - 1] === "--mount" ? [arg] : []);
     assert.match(mounts[0], /source=.*preview-[a-f0-9]+,target=\/workspace$/, "the scratch snapshot is still the workspace mount");
     const realModules = await fs.realpath(path.join(repoRoot, "node_modules"));
     assert.ok(mounts.includes(`type=bind,source=${realModules},target=/workspace/node_modules,readonly`), "node_modules is bind-mounted read-only");
     assert.ok(mounts.includes("type=tmpfs,destination=/workspace/node_modules/.vite,tmpfs-size=268435456"), "Vite's cache gets a private tmpfs");
     assert.equal(mounts.length, 3, "nothing else from the project is mounted");
+    // Google Fonts downloads (next/font/google) fail at once instead of hanging on the
+    // no-internet app network until the startup limit.
+    const pinnedHosts = appRun.flatMap((arg, index) => appRun[index - 1] === "--add-host" ? [arg] : []);
+    assert.deepEqual(pinnedHosts, ["fonts.googleapis.com:127.0.0.1", "fonts.gstatic.com:127.0.0.1"]);
+    assert.equal(appRun[appRun.indexOf("--network") + 1].startsWith("feltus-preview-net-"), true, "the app stays on its internal network");
     const snapshot = mounts[0].match(/source=(.*),target=\/workspace$/)[1];
     assert.deepEqual(await fs.readdir(path.join(snapshot, "node_modules")), [], "packages are not copied into the snapshot");
     assert.equal(await fs.readFile(path.join(snapshot, "index.html"), "utf8"), "<h1>Mounted modules</h1>\n");
@@ -780,6 +786,13 @@ try {
     assert.deepEqual(appRun.slice(-nextArgs.length), nextArgs, "the container runs exactly the approved npm arguments");
     assert.ok(appRun.includes("NPM_CONFIG_USERCONFIG=/tmp/.feltus-user-npmrc"), "the preview container uses a private user npmrc");
     assert.ok(appRun.includes("NPM_CONFIG_GLOBALCONFIG=/tmp/.feltus-global-npmrc"), "the preview container uses a distinct global npmrc");
+    const flagValue = (args, flag) => args[args.indexOf(flag) + 1];
+    assert.equal(flagValue(appRun, "--memory"), "1024m", "Next.js containers get 1024m");
+    assert.equal(flagValue(appRun, "--memory-swap"), "1024m");
+    assert.ok(appRun.includes("NEXT_TELEMETRY_DISABLED=1"));
+    const proxyRun = runs.find(args => args.includes("com.feltus.preview.role=connection"));
+    assert.equal(flagValue(proxyRun, "--memory"), "128m", "the proxy limit is unchanged");
+    assert.match(proxyRun.at(-1), /"x-feltus-preview-proxy": "upstream-unavailable"/, "the proxy marks its own not-listening answer");
     nextLaunch.child.kill("SIGTERM");
 
     const tampered = await project("11111111-2222-4333-8444-dddddddddddd", { "package.json": dependencyManifest({ dev: "next dev --turbopack; curl evil.example" }) });
@@ -811,6 +824,149 @@ try {
       publicSite.launcher({ repoRoot: publicSite.repoRoot, command: "feltus-static", args: [], script: "static", staticRoot: "../public", port: 4182 }),
       error => error.code === "PREVIEW_COMMAND_UNSAFE"
     );
+  });
+
+  // Fake preview launch whose container prints `lines` and optionally exits with `exitCode`.
+  const scriptedPreview = ({ lines = [], exitCode = null }) => async options => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => { queueMicrotask(() => child.emit("close", 143)); return true; };
+    queueMicrotask(async () => {
+      for (const [stream, text] of lines) { child[stream].write(`${text}\n`); await new Promise(resolve => setImmediate(resolve)); }
+      if (exitCode !== null) setTimeout(() => child.emit("close", exitCode), 20);
+    });
+    return { child, port: options.port, isolated: true };
+  };
+  const proxyNotListening = () => ({ status: 502, headers: new Headers({ "x-feltus-preview-proxy": "upstream-unavailable" }) });
+
+  await test("Preview counts any response from the app, including a 500, as started, but not the proxy's own 502", async () => {
+    const { createPreviewManager } = await import("../src/feltus-code/server/preview-manager.mjs");
+    const root = await workspace({ files: { "package.json": dependencyManifest({ dev: "next dev" }) } });
+    await fs.mkdir(path.join(root, "node_modules"), { recursive: true });
+    let probes = 0;
+    const manager = createPreviewManager({
+      repoRoot: root,
+      allocate: async () => 4183,
+      fetchImpl: async () => (++probes <= 2 ? proxyNotListening() : { status: 500, headers: new Headers({ "content-type": "text/html" }) }),
+      launchIsolatedPreview: scriptedPreview({}),
+      readyTimeoutMs: 5000
+    });
+    const started = await manager.start();
+    assert.equal(started.status, "running", "an app answering 500 is up, so its error shows in Preview");
+    assert.equal(probes, 3, "the proxy's not-listening answers were not taken as ready");
+    await manager.stop();
+
+    const forged = createPreviewManager({
+      repoRoot: root,
+      allocate: async () => 4184,
+      fetchImpl: async () => ({ status: 502, headers: new Headers({ "x-feltus-preview-proxy": "something-else" }) }),
+      launchIsolatedPreview: scriptedPreview({}),
+      readyTimeoutMs: 5000
+    });
+    assert.equal((await forged.start()).status, "running", "only the exact proxy marker means not listening");
+    await forged.stop();
+
+    // A first-request compile must not be flooded with abandoned probes.
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let slowProbes = 0;
+    const compiling = createPreviewManager({
+      repoRoot: root,
+      allocate: async () => 4188,
+      fetchImpl: async (url, { signal }) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          if (++slowProbes === 1) return proxyNotListening();
+          // The "page compile": far longer than one polling interval.
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(resolve, 1500);
+            signal?.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+          });
+          return { status: 200, headers: new Headers() };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+      launchIsolatedPreview: scriptedPreview({}),
+      readyTimeoutMs: 10000
+    });
+    assert.equal((await compiling.start()).status, "running");
+    assert.equal(maxInFlight, 1, "only one readiness probe is ever open");
+    assert.equal(slowProbes, 2, "the slow first render was waited for, not re-requested");
+    await compiling.stop();
+  });
+
+  await test("Preview startup failures are 409s carrying the last lines of container output, not the first", async () => {
+    const { createPreviewManager, outputTail } = await import("../src/feltus-code/server/preview-manager.mjs");
+    const root = await workspace({ files: { "package.json": dependencyManifest({ dev: "next dev" }) } });
+    await fs.mkdir(path.join(root, "node_modules"), { recursive: true });
+    const noisyLines = [
+      ["stderr", "TypeError: fetch failed (offline version check)"],
+      ...Array.from({ length: 30 }, (_, index) => ["stdout", `compile step ${index + 1}`]),
+      ["stdout", "\u001b[31m⨯ ./middleware.ts\u001b[0m"],
+      ["stderr", "Error: the name `NextResponse` is defined multiple times"]
+    ];
+
+    const slow = createPreviewManager({
+      repoRoot: root,
+      allocate: async () => 4185,
+      fetchImpl: async () => proxyNotListening(),
+      launchIsolatedPreview: scriptedPreview({ lines: noisyLines }),
+      readyTimeoutMs: 400,
+      idleTimeoutMs: 0
+    });
+    const timeout = await slow.start().then(() => null, error => error);
+    assert.equal(timeout?.code, "PREVIEW_START_TIMEOUT");
+    assert.equal(timeout.status, 409, "a slow project is not a FELTUS 5xx, so its message is not replaced");
+    assert.match(timeout.message, /did not answer within the 1s startup limit/);
+    assert.match(timeout.message, /Last output from the project:\n[\s\S]*⨯ \.\/middleware\.ts\nError: the name `NextResponse` is defined multiple times$/);
+    assert.doesNotMatch(timeout.message, /fetch failed/, "the first (noise) line is not reported");
+    assert.doesNotMatch(timeout.message, /\u001b\[/, "terminal colour codes are stripped");
+    assert.equal(slow.status().status, "failed");
+    assert.match(slow.status().reason, /NextResponse/, "the status endpoint carries the same reason");
+
+    const crashed = createPreviewManager({
+      repoRoot: root,
+      allocate: async () => 4186,
+      fetchImpl: async () => proxyNotListening(),
+      launchIsolatedPreview: scriptedPreview({ lines: noisyLines, exitCode: 1 }),
+      readyTimeoutMs: 5000,
+      idleTimeoutMs: 0
+    });
+    const failure = await crashed.start().then(() => null, error => error);
+    assert.equal(failure?.code, "PREVIEW_START_FAILED");
+    assert.equal(failure.status, 409);
+    assert.match(failure.message, /^Preview stopped during startup \(exit code 1\)\./);
+    assert.match(failure.message, /defined multiple times$/);
+    assert.doesNotMatch(failure.message, /fetch failed/);
+
+    assert.equal(outputTail("a\n\n  \nb\r\nc", 2), "b\nc", "blank lines are dropped and only the tail is kept");
+  });
+
+  await test("Preview startup limits: 300s for next dev, the general default otherwise, and an operator override", async () => {
+    const { resolvePreviewScript, startupLimitFor, readyTimeoutFromEnvironment } = await import("../src/feltus-code/server/preview-manager.mjs");
+    const limitFor = async scripts => {
+      const root = await workspace({ files: { "package.json": dependencyManifest(scripts) } });
+      return startupLimitFor(await resolvePreviewScript(root, 4187));
+    };
+    assert.equal(await limitFor({ dev: "next dev --turbopack" }), 300000);
+    const general = await limitFor({ dev: "vite" });
+    assert.ok(general >= 30000 && general < 300000, "Vite uses the general default");
+    assert.equal(await limitFor({ start: "next start" }), general);
+    assert.equal(startupLimitFor({ readyTimeoutMs: 300000 }, 45000), 45000, "an explicit override wins");
+
+    assert.equal(readyTimeoutFromEnvironment(undefined), null, "unset keeps per-script defaults");
+    assert.equal(readyTimeoutFromEnvironment(""), null);
+    assert.equal(readyTimeoutFromEnvironment("abc"), null);
+    assert.equal(readyTimeoutFromEnvironment("-5"), null);
+    assert.equal(readyTimeoutFromEnvironment("180000"), 180000);
+    assert.equal(readyTimeoutFromEnvironment("100"), 5000, "clamped to at least 5s");
+    assert.equal(readyTimeoutFromEnvironment("99999999"), 600000, "clamped to at most 10 minutes");
+
+    const server = await fs.readFile(path.join(process.cwd(), "src", "server.js"), "utf8");
+    assert.match(server, /readyTimeoutMs: readyTimeoutFromEnvironment\(process\.env\.FELTUS_PREVIEW_READY_TIMEOUT_MS\)/, "the server wires the operator override");
   });
 
   await test("dependency installation needs explicit approval and always runs npm with --ignore-scripts in the sandbox", async () => {
@@ -887,6 +1043,635 @@ try {
     assert.ok(runArgs.includes("--read-only") && runArgs.includes("--rm"));
     assert.deepEqual(runArgs.slice(-3), ["npm", "ci", "--ignore-scripts"], "npm runs with the approved arguments only");
     assert.ok(!runArgs.some(arg => /SERVICE_ROLE|SECRET|TOKEN=/.test(arg)), "no server credentials are forwarded");
+  });
+
+  // ---- Dependency volumes -------------------------------------------------------------------
+  // A scriptable fake `docker` CLI: each call is recorded; `respond(args)` returns
+  // { code, stdout, stderr } (default success) or { spawnError } to simulate a missing CLI.
+  const fakeDockerCli = (respond = () => ({})) => {
+    const calls = [];
+    const spawnImpl = (command, args) => {
+      calls.push([...args]);
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      const outcome = respond(args) || {};
+      queueMicrotask(() => {
+        if (outcome.spawnError) {
+          child.emit("error", Object.assign(new Error("spawn docker ENOENT"), { code: outcome.spawnError }));
+          return;
+        }
+        if (outcome.stdout) child.stdout.write(outcome.stdout);
+        if (outcome.stderr) child.stderr.write(outcome.stderr);
+        child.stdout.end();
+        child.stderr.end();
+        setImmediate(() => child.emit("close", outcome.code ?? 0));
+      });
+      return child;
+    };
+    return { calls, spawnImpl };
+  };
+  const depsAppId = "22222222-3333-4444-8555-666666666666";
+  const lockManifest = (deps = { next: "14.2.3" }, scripts = { dev: "next dev" }) => JSON.stringify({ name: "deps", private: true, scripts, dependencies: deps });
+
+  await test("dependency volumes are keyed by project ID and the lockfile hash, not unrelated package.json edits", async () => {
+    const { dependencyKey, dependencyVolumeName } = await import("../src/feltus-code/server/dependency-volumes.mjs");
+    const root = await workspace({ files: { "package.json": lockManifest(), "package-lock.json": '{"lockfileVersion":3,"packages":{"node_modules/next":{"version":"14.2.3"}}}' } });
+    const first = dependencyKey(root);
+    assert.equal(first.source, "package-lock.json");
+    assert.match(first.hash, /^[0-9a-f]{16}$/);
+    await fs.writeFile(path.join(root, "package.json"), lockManifest({ next: "14.2.3" }, { dev: "next dev --turbopack", lint: "next lint" }));
+    assert.equal(dependencyKey(root).hash, first.hash, "editing scripts keeps the same volume");
+    await fs.writeFile(path.join(root, "package-lock.json"), '{"lockfileVersion":3,"packages":{"node_modules/next":{"version":"14.2.4"}}}');
+    assert.notEqual(dependencyKey(root).hash, first.hash, "a lockfile change selects a new volume");
+
+    const unlocked = await workspace({ files: { "package.json": lockManifest({ a: "1.0.0", b: "2.0.0" }) } });
+    const unlockedKey = dependencyKey(unlocked);
+    assert.equal(unlockedKey.source, "package.json");
+    await fs.writeFile(path.join(unlocked, "package.json"), JSON.stringify({ scripts: { dev: "vite" }, dependencies: { b: "2.0.0", a: "1.0.0" }, name: "renamed" }));
+    assert.equal(dependencyKey(unlocked).hash, unlockedKey.hash, "without a lockfile, only the dependency fields count (order-independent)");
+    await fs.writeFile(path.join(unlocked, "package.json"), lockManifest({ a: "1.0.1", b: "2.0.0" }));
+    assert.notEqual(dependencyKey(unlocked).hash, unlockedKey.hash);
+
+    const bare = await workspace();
+    await fs.rm(path.join(bare, "package.json"));
+    assert.equal(dependencyKey(bare), null, "no package.json, no key");
+
+    assert.equal(dependencyVolumeName(depsAppId.toUpperCase(), first.hash), `feltus-deps-${depsAppId}-${first.hash}`);
+    assert.throws(() => dependencyVolumeName("../../etc", first.hash), TypeError);
+    assert.throws(() => dependencyVolumeName(depsAppId, "not-a-hash"), TypeError);
+  });
+
+  await test("a dependency volume is created fresh, handed to the sandbox user, recorded only once complete, and older ones are pruned", async () => {
+    const { createDependencyVolumes, dependencyKey } = await import("../src/feltus-code/server/dependency-volumes.mjs");
+    const root = await workspace({ files: { "package.json": lockManifest(), "package-lock.json": '{"lockfileVersion":3}' } });
+    const stateRoot = path.join(tempRoot, "dependency-volume-state");
+    const { hash } = dependencyKey(root);
+    const volume = `feltus-deps-${depsAppId}-${hash}`;
+    const stale = `feltus-deps-${depsAppId}-0123456789abcdef`;
+    const docker = fakeDockerCli(args => {
+      if (args[0] === "volume" && args[1] === "ls") return { stdout: `${volume}\n${stale}\nfeltus-deps-99999999-3333-4444-8555-666666666666-0123456789abcdef\n` };
+      if (args[0] === "volume" && args[1] === "inspect") return { stdout: `${depsAppId}\n` };
+      return {};
+    });
+    const volumes = createDependencyVolumes({ appId: depsAppId, stateRoot, spawnImpl: docker.spawnImpl });
+
+    const target = await volumes.prepare(root);
+    assert.deepEqual(target, { volume, hash, source: "package-lock.json" });
+    assert.deepEqual(docker.calls[0], ["volume", "rm", "--force", volume], "any previous volume of the same key is replaced");
+    const create = docker.calls[1];
+    assert.deepEqual(create.slice(0, 2), ["volume", "create"]);
+    for (const label of ["com.feltus.deps.managed=true", `com.feltus.deps.app-id=${depsAppId}`, `com.feltus.deps.hash=${hash}`]) assert.ok(create.includes(label), label);
+    const chown = docker.calls[2];
+    assert.equal(chown[chown.indexOf("--user") + 1], "0:0");
+    assert.deepEqual(chown.filter((arg, index) => chown[index - 1] === "--cap-add"), ["CHOWN"], "only CAP_CHOWN is granted");
+    for (const flag of ["--network", "none", "--read-only", "--rm", "no-new-privileges:true"]) assert.ok(chown.includes(flag), flag);
+    assert.ok(chown.includes(`type=volume,source=${volume},target=/deps`));
+    assert.deepEqual(chown.slice(-3), ["chown", "1000:1000", "/deps"]);
+    assert.equal(volumes.readyVolume(root), null, "nothing is recorded before npm succeeds");
+
+    await volumes.complete(target);
+    const finalize = docker.calls.find(args => args.includes("mkdir"));
+    assert.equal(finalize[finalize.indexOf("--user") + 1], "1000:1000");
+    assert.ok(!finalize.includes("--cap-add"));
+    assert.deepEqual(finalize.slice(-3), ["mkdir", "-p", "/deps/.vite"], "the Vite cache mount point exists in the read-only volume");
+    assert.equal(volumes.readyVolume(root), volume);
+    assert.equal(volumes.record().volume, volume);
+    const removed = docker.calls.filter(args => args[0] === "volume" && args[1] === "rm" && args[2] !== "--force").map(args => args[2]);
+    assert.deepEqual(removed, [stale], "only this project's older volume is pruned; the current one and other projects' are kept");
+
+    assert.equal(await volumes.usableVolume(root), volume);
+    await fs.writeFile(path.join(root, "package-lock.json"), '{"lockfileVersion":3,"changed":true}');
+    assert.equal(volumes.readyVolume(root), null, "a lockfile change makes the recorded volume stale");
+  });
+
+  await test("a recorded dependency volume that no longer exists is forgotten, never trusted", async () => {
+    const { createDependencyVolumes } = await import("../src/feltus-code/server/dependency-volumes.mjs");
+    const root = await workspace({ files: { "package.json": lockManifest(), "package-lock.json": "{}" } });
+    const stateRoot = path.join(tempRoot, "dependency-volume-stale-state");
+    let exists = true;
+    const docker = fakeDockerCli(args => {
+      if (args[0] === "volume" && args[1] === "inspect") return exists ? { stdout: `${depsAppId}\n` } : { code: 1, stderr: "no such volume" };
+      if (args[0] === "volume" && args[1] === "ls") return { stdout: "" };
+      return {};
+    });
+    const volumes = createDependencyVolumes({ appId: depsAppId, stateRoot, spawnImpl: docker.spawnImpl });
+    await volumes.complete(await volumes.prepare(root));
+    assert.ok(await volumes.usableVolume(root));
+    exists = false;
+    assert.equal(await volumes.usableVolume(root), null);
+    assert.equal(volumes.record(), null, "the stale record is removed");
+
+    await fs.mkdir(stateRoot, { recursive: true });
+    await fs.writeFile(path.join(stateRoot, `${depsAppId}.json`), JSON.stringify({ app_id: depsAppId, volume: "feltus-deps-other", hash: "0123456789abcdef" }));
+    assert.equal(volumes.record(), null, "a tampered record naming another volume is ignored");
+  });
+
+  await test("removing a project removes all its dependency volumes and its record, and retries while one is in use", async () => {
+    const { createDependencyVolumes } = await import("../src/feltus-code/server/dependency-volumes.mjs");
+    const root = await workspace({ files: { "package.json": lockManifest(), "package-lock.json": "{}" } });
+    const stateRoot = path.join(tempRoot, "dependency-volume-cleanup-state");
+    const owned = [`feltus-deps-${depsAppId}-0123456789abcdef`, `feltus-deps-${depsAppId}-fedcba9876543210`];
+    let busy = owned[0];
+    const docker = fakeDockerCli(args => {
+      if (args[0] === "volume" && args[1] === "ls") return { stdout: owned.join("\n") };
+      if (args[0] === "volume" && args[1] === "rm" && args[2] === busy) return { code: 1, stderr: "volume is in use" };
+      return {};
+    });
+    const volumes = createDependencyVolumes({ appId: depsAppId, stateRoot, spawnImpl: docker.spawnImpl });
+    await volumes.complete(await volumes.prepare(root));
+    const ls = docker.calls.find(args => args[1] === "ls");
+    assert.ok(ls.includes(`label=com.feltus.deps.app-id=${depsAppId}`), "only this project's volumes are listed");
+    await assert.rejects(volumes.removeAll(), error => error.code === "DEPENDENCY_VOLUME_IN_USE");
+    assert.ok(volumes.record(), "the record survives a failed cleanup so it can retry");
+    busy = null;
+    const result = await volumes.removeAll();
+    assert.deepEqual(result.removed.sort(), [...owned].sort());
+    assert.equal(volumes.record(), null);
+
+    const noDocker = createDependencyVolumes({ appId: depsAppId, stateRoot, spawnImpl: fakeDockerCli(() => ({ spawnError: "ENOENT" })).spawnImpl });
+    assert.deepEqual(await noDocker.removeAll(), { removed: [], in_use: [] }, "without a Docker CLI there is nothing to remove");
+    const daemonDown = createDependencyVolumes({ appId: depsAppId, stateRoot, spawnImpl: fakeDockerCli(() => ({ code: 1, stderr: "Cannot connect to the Docker daemon" })).spawnImpl });
+    await assert.rejects(daemonDown.removeAll(), error => error.code === "DEPENDENCY_VOLUME_UNAVAILABLE", "an unreachable daemon fails so cleanup retries");
+
+    const server = await fs.readFile(path.join(process.cwd(), "src", "server.js"), "utf8");
+    const cleanup = server.slice(server.indexOf("removeApplicationLocalFiles({"), server.indexOf("feltus_mark_application_files_removed"));
+    assert.match(cleanup, /await resetCodePreviewManager\(appId\);\s*await codeDependencyVolumes\(appId\)\.removeAll\(\);/, "project cleanup stops Preview, then removes the volumes, before recording files as removed");
+  });
+
+  // A fake dependencyVolumes service for task-runner/preview tests.
+  const fakeVolumeService = ({ ready = null, usable = ready } = {}) => {
+    const events = [];
+    return {
+      events,
+      readyVolume: () => ready,
+      // Like the real service: a recorded volume that is gone is forgotten.
+      usableVolume: async () => { if (!usable) ready = null; return usable; },
+      prepare: async () => { events.push("prepare"); return { volume: `feltus-deps-${depsAppId}-0123456789abcdef`, hash: "0123456789abcdef", source: "package-lock.json" }; },
+      complete: async target => { events.push(`complete:${target.volume}`); ready = target.volume; usable = target.volume; },
+      discard: async volume => { events.push(`discard:${volume}`); }
+    };
+  };
+
+  await test("dependency installation writes into the project's volume from a manifest-only copy and leaves the project untouched", async () => {
+    const root = await workspace({ files: { "package.json": lockManifest(), "package-lock.json": '{"lockfileVersion":3}', ".npmrc": "//registry.example/:_authToken=secret\n", "src/page.tsx": "export default 1;\n" } });
+    const service = fakeVolumeService();
+    const installs = [];
+    const sandbox = {
+      async install({ cwd, args, dependencyVolume }) {
+        installs.push({ cwd, args, dependencyVolume, files: (await fs.readdir(cwd)).sort() });
+        return { code: 0, stdout: "added 1 package", stderr: "", sandbox: "fake-docker" };
+      }
+    };
+    const runner = createTaskRunner({ repoRoot: root, validationTempRoot, installSandbox: sandbox, dependencyVolumes: service });
+    assert.equal(runner.dependencies().missing, true);
+    const result = await runner.installDependencies();
+    assert.equal(result.status, "installed");
+    assert.equal(result.volume, `feltus-deps-${depsAppId}-0123456789abcdef`);
+    assert.deepEqual(installs[0].files, ["package-lock.json", "package.json"], "npm sees only the manifest and lockfile (no .npmrc, no source)");
+    assert.equal(installs[0].dependencyVolume, result.volume);
+    assert.ok(installs[0].args.includes("ci") && installs[0].args.includes("--ignore-scripts"));
+    assert.deepEqual(service.events, ["prepare", `complete:${result.volume}`]);
+    await assert.rejects(fs.stat(installs[0].cwd), { code: "ENOENT" }, "the manifest copy is removed");
+    await assert.rejects(fs.stat(path.join(root, "node_modules")), { code: "ENOENT" }, "nothing is created in the project");
+    assert.equal(result.dependencies.installed, true);
+    assert.equal(result.dependencies.location, "volume");
+    assert.equal(runner.dependencies().missing, false);
+
+    const failing = fakeVolumeService();
+    const failedRunner = createTaskRunner({ repoRoot: root, validationTempRoot, installSandbox: { install: async () => ({ code: 1, stdout: "", stderr: "ETARGET" }) }, dependencyVolumes: failing });
+    const failed = await failedRunner.installDependencies();
+    assert.equal(failed.status, "failed");
+    assert.deepEqual(failing.events, ["prepare", `discard:feltus-deps-${depsAppId}-0123456789abcdef`], "a failed install's volume is discarded, never recorded");
+    assert.equal(failed.dependencies.missing, true);
+  });
+
+  await test("install, validation, and host tasks use the dependency volume correctly", async () => {
+    const calls = [];
+    const fakeSpawn = (command, args) => {
+      calls.push(args);
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      queueMicrotask(() => { child.stdout.end(""); child.emit("close", 0); });
+      return child;
+    };
+    const sandbox = createDockerValidationSandbox({ spawnImpl: fakeSpawn });
+    const volume = `feltus-deps-${depsAppId}-0123456789abcdef`;
+    await sandbox.install({ cwd: "/manifest", args: ["ci", "--ignore-scripts"], dependencyVolume: volume });
+    const install = calls.filter(args => args[0] === "run").at(-1);
+    const mountsOf = args => args.filter((arg, index) => args[index - 1] === "--mount");
+    assert.deepEqual(mountsOf(install), ["type=bind,source=/manifest,target=/workspace", `type=volume,source=${volume},target=/workspace/node_modules`], "npm writes into the volume");
+
+    await sandbox.run({ cwd: "/snapshot", command: "npm", args: ["test"], dependencyRoot: { volume } });
+    assert.ok(mountsOf(calls.filter(args => args[0] === "run").at(-1)).includes(`type=volume,source=${volume},target=/workspace/node_modules,readonly`), "validation mounts the volume read-only");
+    await sandbox.run({ cwd: "/snapshot", command: "npm", args: ["test"], dependencyRoot: "/project/node_modules" });
+    assert.ok(mountsOf(calls.filter(args => args[0] === "run").at(-1)).includes("type=bind,source=/project/node_modules,target=/workspace/node_modules,readonly"), "a project node_modules still works");
+
+    // A host task whose dependencies exist only in the volume runs sandboxed with the volume.
+    const root = await workspace({ files: { "package.json": JSON.stringify({ name: "v", scripts: { test: "node check.mjs" }, dependencies: { a: "1.0.0" } }) } });
+    const runs = [];
+    const recordingSandbox = { run: async options => { runs.push(options); return { code: 0, stdout: "ok", stderr: "", sandbox: "fake-docker" }; } };
+    const tasks = { "npm-test": { command: "npm", args: ["test"] } };
+    const volumeRunner = createTaskRunner({ repoRoot: root, tasks, validationTempRoot, sandbox: recordingSandbox, dependencyVolumes: fakeVolumeService({ ready: volume }) });
+    const ran = await volumeRunner.run("npm-test");
+    assert.equal(ran.code, 0);
+    assert.deepEqual(runs[0].dependencyRoot, { volume }, "the task ran in the sandbox with the volume");
+    assert.notEqual(runs[0].cwd, root, "against a snapshot, not the project");
+
+    const hostOnly = createTaskRunner({ repoRoot: root, tasks, validationTempRoot, dependencyVolumes: fakeVolumeService({ ready: volume }) });
+    await assert.rejects(hostOnly.run("npm-test"), error => error.code === "DEPENDENCIES_NOT_INSTALLED", "without a sandbox the volume cannot reach a host process");
+    assert.equal(hostOnly.dependencies().location, "volume", "status still reports the volume install");
+
+    const server = await fs.readFile(path.join(process.cwd(), "src", "server.js"), "utf8");
+    assert.equal((server.match(/createFeltusCodeHandlers\(\{ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT(?!, dependencyVolumes: codeDependencyVolumes\((?:appId|applicationId|app\.id)\))/g) || []).length, 0, "every handler gets the project's dependency volumes");
+    assert.match(server, /dependencyVolumes: codeDependencyVolumes\(appId\),\s*readyTimeoutMs/, "Preview gets them too");
+  });
+
+  await test("Preview mounts the dependency volume read-only and refuses to start on a stale record", async () => {
+    const { createDockerPreviewLauncher } = await import("../src/feltus-code/server/docker-preview-runner.mjs");
+    const workspaceRootDir = path.join(tempRoot, "volume-preview-workspaces");
+    const scratch = path.join(workspaceRootDir, ".preview-sandboxes");
+    const appId = "11111111-2222-4333-8444-121212121212";
+    const repoRoot = path.join(workspaceRootDir, appId);
+    await fs.mkdir(repoRoot, { recursive: true });
+    await fs.writeFile(path.join(repoRoot, "package.json"), dependencyManifest({ dev: "next dev" }));
+    const volume = `feltus-deps-${appId}-0123456789abcdef`;
+    const runs = [];
+    let waitMonitor = null;
+    const fakeDocker = (command, args) => {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => { queueMicrotask(() => child.emit("close", 0)); return true; };
+      if (args[0] === "run") { runs.push([...args]); queueMicrotask(() => child.emit("close", 0)); }
+      else if (args[0] === "logs") {}
+      else if (args[0] === "wait") waitMonitor = child;
+      else if (args[0] === "stop") queueMicrotask(() => { child.emit("close", 0); waitMonitor?.stdout.write("0\n"); waitMonitor?.emit("close", 0); });
+      else queueMicrotask(() => child.emit("close", 0));
+      return child;
+    };
+    const args = ["run", "dev", "--ignore-scripts", "--", "--hostname", "0.0.0.0", "--port", "4190"];
+    const launcher = createDockerPreviewLauncher({ workspaceRoot: workspaceRootDir, scratchRoot: scratch, appId, spawnImpl: fakeDocker, dependencyVolumes: fakeVolumeService({ ready: volume }) });
+    const launch = await launcher({ repoRoot, command: "npm", args, script: "dev", port: 4190 });
+    assert.equal(launch.isolated, true, "no project node_modules is needed when the volume is installed");
+    const appRun = runs.find(run => run.includes("com.feltus.preview.role=app"));
+    const mounts = appRun.filter((arg, index) => appRun[index - 1] === "--mount");
+    assert.ok(mounts.includes(`type=volume,source=${volume},target=/workspace/node_modules,readonly`), "node_modules comes from the volume, read-only");
+    assert.ok(mounts.includes("type=tmpfs,destination=/workspace/node_modules/.vite,tmpfs-size=268435456"));
+    assert.ok(!mounts.some(mount => mount.startsWith("type=bind") && mount.includes("node_modules")), "no host node_modules bind mount");
+    launch.child.kill("SIGTERM");
+
+    runs.length = 0;
+    const stale = createDockerPreviewLauncher({ workspaceRoot: workspaceRootDir, scratchRoot: scratch, appId, spawnImpl: fakeDocker, dependencyVolumes: fakeVolumeService({ ready: volume, usable: null }) });
+    await assert.rejects(stale({ repoRoot, command: "npm", args, script: "dev", port: 4190 }), error => error.code === "DEPENDENCIES_NOT_INSTALLED");
+    assert.equal(runs.length, 0, "no container starts on a missing volume");
+  });
+
+  // ---- Next.js assets inside the Preview frame ----------------------------------------------
+  await test("Preview documents may be framed by FELTUS only, and every other route still refuses framing", async () => {
+    const server = await fs.readFile(path.join(process.cwd(), "src", "server.js"), "utf8");
+    const frameRoute = server.slice(server.indexOf('if ((route === "/api/code/preview/frame" || previewProxyMatch) && method === "GET")'));
+    const frameHeaders = frameRoute.slice(0, frameRoute.indexOf("res.writeHead(result.status, headers);"));
+    assert.match(frameHeaders, /"X-Frame-Options": "SAMEORIGIN"/, "the Preview iframe is not blocked by the global DENY");
+    assert.match(frameHeaders, /"Content-Security-Policy":[^\n]*; frame-ancestors 'self'["`],?\r?\n/, "only same-origin pages may frame a Preview document");
+    assert.doesNotMatch(frameHeaders, /frame-ancestors \*|ALLOWALL/i);
+    assert.match(server, /res\.setHeader\("X-Frame-Options", "DENY"\);/, "the global default stays DENY");
+    assert.match(server, /frame-ancestors 'none'"\s*\);/, "and so does the global CSP");
+  });
+
+  await test("Preview proxy waits for first-request compiles and reports a clear timeout", async () => {
+    const { createPreviewManager, PROXY_TIMEOUT_MS } = await import("../src/feltus-code/server/preview-manager.mjs");
+    assert.equal(PROXY_TIMEOUT_MS, 120000, "long enough for Next.js to compile a route on first request");
+    const root = await workspace({ files: { "package.json": dependencyManifest({ dev: "next dev" }) } });
+    await fs.mkdir(path.join(root, "node_modules"), { recursive: true });
+    let compileMs = 0;
+    const manager = createPreviewManager({
+      repoRoot: root,
+      allocate: async () => 4191,
+      launchIsolatedPreview: scriptedPreview({}),
+      readyTimeoutMs: 5000,
+      idleTimeoutMs: 0,
+      proxyTimeoutMs: 300,
+      fetchImpl: async (url, { signal } = {}) => {
+        if (!compileMs) return { status: 200, headers: new Headers() };
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, compileMs);
+          signal?.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+        });
+        return new Response("<html><head></head><body>compiled</body></html>", { headers: { "content-type": "text/html" } });
+      }
+    });
+    assert.equal((await manager.start()).status, "running");
+    compileMs = 100;
+    const page = await manager.proxy("3c8dcb6a-a57e-4dbd-b366-da6b73064261", "/login");
+    assert.equal(page.status, 200, "a compile shorter than the limit is waited for");
+    assert.match(page.body.toString("utf8"), /compiled/);
+    compileMs = 2000;
+    await assert.rejects(manager.proxy("3c8dcb6a-a57e-4dbd-b366-da6b73064261", "/slow"), error =>
+      error.code === "PREVIEW_PROXY_TIMEOUT" && error.status === 409 && /did not answer \/slow within 0s/.test(error.message));
+    await manager.stop();
+  });
+
+  await test("Next.js /_next and /__nextjs requests from a Preview frame are routed to that preview's proxy", async () => {
+    const { previewAssetProxyUrl, previewAppFromReferer, previewAppCookie, isNextDevAssetPath, PREVIEW_APP_COOKIE } = await import("../src/feltus-code/server/preview-asset-routing.mjs");
+    const appId = "3c8dcb6a-a57e-4dbd-b366-da6b73064261";
+    const other = "470beadd-daa6-43ff-b75e-b0a75994737c";
+    const internal = new URL("http://0.0.0.0:8080/_next/static/chunks/app/page.js?v=3");
+    const host = "localhost:8080";
+    const map = (headers, url = internal, method = "GET") => previewAssetProxyUrl({ method, url, headers: { host, ...headers } })?.toString() || null;
+
+    assert.equal(map({ referer: `http://localhost:8080/api/code/preview/proxy/${appId}/dashboard` }), `http://0.0.0.0:8080/api/code/preview/proxy/${appId}/_next/static/chunks/app/page.js?v=3`, "path and query are kept");
+    assert.equal(map({ referer: `http://localhost:8080/api/code/preview/frame?app_id=${appId}` }), `http://0.0.0.0:8080/api/code/preview/proxy/${appId}/_next/static/chunks/app/page.js?v=3`);
+    assert.equal(map({ cookie: `feltus_session=x; ${PREVIEW_APP_COOKIE}=${appId}` }), `http://0.0.0.0:8080/api/code/preview/proxy/${appId}/_next/static/chunks/app/page.js?v=3`, "the active-preview cookie works without a Referer");
+    assert.match(map({ referer: `http://localhost:8080/api/code/preview/proxy/${appId}/`, cookie: `${PREVIEW_APP_COOKIE}=${other}` }), new RegExp(appId), "the Referer wins over the cookie");
+    assert.match(map({ cookie: `${PREVIEW_APP_COOKIE}=${appId}` }, new URL("http://0.0.0.0:8080/__nextjs_original-stack-frame?file=a")), /\/api\/code\/preview\/proxy\/3c8dcb6a-[^/]+\/__nextjs_original-stack-frame\?file=a$/);
+
+    assert.equal(map({ referer: `http://evil.example/api/code/preview/proxy/${appId}/` }), null, "a cross-host Referer is ignored");
+    assert.equal(map({ referer: "http://localhost:8080/api/code/ui" }), null, "a non-preview page is ignored");
+    assert.equal(map({ cookie: `${PREVIEW_APP_COOKIE}=../../etc` }), null, "an invalid cookie is ignored");
+    assert.equal(map({ cookie: `${PREVIEW_APP_COOKIE}=${appId}` }, internal, "POST"), null, "only GET is forwarded");
+    assert.equal(map({ cookie: `${PREVIEW_APP_COOKIE}=${appId}` }, new URL("http://0.0.0.0:8080/api/code/files")), null, "other paths are untouched");
+    assert.equal(map({ cookie: `${PREVIEW_APP_COOKIE}=${appId}` }, new URL("http://0.0.0.0:8080/_nextfoo")), null);
+    assert.equal(previewAppFromReferer("javascript:alert(1)", host), null);
+    assert.equal(isNextDevAssetPath("/_next/webpack-hmr"), true);
+
+    const cookie = previewAppCookie(appId.toUpperCase());
+    assert.match(cookie, new RegExp(`^${PREVIEW_APP_COOKIE}=${appId}; Path=/; HttpOnly; SameSite=Strict; Max-Age=\\d+; Secure$`));
+    assert.throws(() => previewAppCookie("not-a-project"), TypeError);
+
+    const server = await fs.readFile(path.join(process.cwd(), "src", "server.js"), "utf8");
+    const handlerStart = server.indexOf("async function handleFeltusCodeRequest(");
+    const mapping = server.indexOf("previewAssetProxyUrl({ method: req.method, url, headers: req.headers })", handlerStart);
+    assert.ok(mapping > handlerStart && mapping < server.indexOf('if (!url.pathname.startsWith("/api/code/")) return false;', handlerStart), "mapping happens before routing, so authorization and the proxy rate limit apply");
+    assert.match(server, /"Referrer-Policy": "same-origin"/, "Preview documents send a same-origin Referer for their chunks");
+    assert.match(server, /if \(\/text\\\/html\/i\.test\(result\.contentType\)\) headers\["Set-Cookie"\] = previewAppCookie\(app\.id\);/);
+  });
+
+  // ---- Project runtime (Supabase) injection into Preview and validation -----------------------
+  await test("Preview injects only the public Supabase variables, relays exactly one address, and redacts the key", async () => {
+    const { createDockerPreviewLauncher } = await import("../src/feltus-code/server/docker-preview-runner.mjs");
+    const workspaceRootDir = path.join(tempRoot, "runtime-preview-workspaces");
+    const scratch = path.join(workspaceRootDir, ".preview-sandboxes");
+    const appId = "11111111-2222-4333-8444-343434343434";
+    const repoRoot = path.join(workspaceRootDir, appId);
+    await fs.mkdir(path.join(repoRoot, "node_modules"), { recursive: true });
+    await fs.writeFile(path.join(repoRoot, "package.json"), dependencyManifest({ dev: "next dev" }));
+    const anonKey = "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.c2lnbmF0dXJlLWFub24ta2V5";
+    const calls = [];
+    let snapshotDir = null;
+    let logsChild = null;
+    let waitMonitor = null;
+    const fakeDocker = (command, args) => {
+      calls.push([...args]);
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => { queueMicrotask(() => child.emit("close", 0)); return true; };
+      if (args[0] === "run") {
+        const mount = args.find((arg, index) => args[index - 1] === "--mount" && arg.endsWith("target=/workspace"));
+        if (mount) snapshotDir = mount.match(/source=(.*),target=\/workspace$/)[1];
+        queueMicrotask(() => child.emit("close", 0));
+      } else if (args[0] === "inspect") {
+        queueMicrotask(() => { child.stdout.write("172.30.0.3\n"); child.emit("close", 0); });
+      } else if (args[0] === "logs") logsChild = child;
+      else if (args[0] === "wait") waitMonitor = child;
+      else if (args[0] === "stop") queueMicrotask(() => { child.emit("close", 0); waitMonitor?.stdout.write("0\n"); waitMonitor?.emit("close", 0); });
+      else queueMicrotask(() => child.emit("close", 0));
+      return child;
+    };
+    const runtime = {
+      envArgs: ["--env", "NEXT_PUBLIC_SUPABASE_URL=http://feltus-supabase.localhost:54321", "--env", `NEXT_PUBLIC_SUPABASE_ANON_KEY=${anonKey}`],
+      relay: { hostname: "feltus-supabase.localhost", port: 54321, env: { FELTUS_RELAY_LISTEN_PORT: "54321", FELTUS_RELAY_UPSTREAM_HOST: "host.docker.internal", FELTUS_RELAY_UPSTREAM_PORT: "54321" } },
+      redact: [anonKey]
+    };
+    const args = ["run", "dev", "--ignore-scripts", "--", "--hostname", "0.0.0.0", "--port", "4191"];
+    const launch = await createDockerPreviewLauncher({ workspaceRoot: workspaceRootDir, scratchRoot: scratch, appId, spawnImpl: fakeDocker, projectRuntime: async () => runtime })({ repoRoot, command: "npm", args, script: "dev", port: 4191 });
+
+    const order = calls.filter(call => call[0] === "run" || call[0] === "inspect" || (call[0] === "network" && call[1] === "connect")).map(call =>
+      call[0] === "run" ? (call.includes("com.feltus.preview.role=app") ? "app" : "proxy") : call[0] === "inspect" ? "inspect" : "connect");
+    assert.deepEqual(order, ["proxy", "connect", "inspect", "app"], "with a relay the proxy starts first and its isolated-network address is read");
+    const inspect = calls.find(call => call[0] === "inspect");
+    assert.match(inspect[2], /index \.NetworkSettings\.Networks "feltus-preview-net-[0-9a-f]+"\)\.IPAddress/);
+
+    const appRun = calls.find(call => call[0] === "run" && call.includes("com.feltus.preview.role=app"));
+    const proxyRun = calls.find(call => call[0] === "run" && call.includes("com.feltus.preview.role=connection"));
+    const valuesOf = (run, flag) => run.filter((arg, index) => run[index - 1] === flag);
+    assert.ok(valuesOf(appRun, "--add-host").includes("feltus-supabase.localhost:172.30.0.3"), "the app resolves the Supabase hostname to the relay");
+    assert.equal(appRun[appRun.indexOf("--network") + 1].startsWith("feltus-preview-net-"), true, "the app stays on the isolated network");
+    const supabaseEnv = valuesOf(appRun, "--env").filter(value => value.includes("SUPABASE"));
+    assert.deepEqual(supabaseEnv, ["NEXT_PUBLIC_SUPABASE_URL=http://feltus-supabase.localhost:54321", `NEXT_PUBLIC_SUPABASE_ANON_KEY=${anonKey}`], "exactly the two public variables");
+    assert.ok(!appRun.some(arg => /SERVICE_ROLE|FELTUS_RELAY/.test(arg)), "no service-role key or relay settings reach the app");
+    assert.deepEqual(valuesOf(proxyRun, "--env").filter(value => value.startsWith("FELTUS_RELAY_")), ["FELTUS_RELAY_LISTEN_PORT=54321", "FELTUS_RELAY_UPSTREAM_HOST=host.docker.internal", "FELTUS_RELAY_UPSTREAM_PORT=54321"]);
+    assert.ok(valuesOf(proxyRun, "--add-host").includes("host.docker.internal:host-gateway"));
+    assert.ok(!proxyRun.some(arg => arg.includes(anonKey)), "the proxy never sees the key");
+    assert.match(proxyRun.at(-1), /net\.createServer\(client => \{\s*const upstream = net\.connect\(relayUpstreamPort, relayHost\);/, "the relay forwards only to its one configured upstream");
+
+    const files = [];
+    const walk = async dir => { for (const entry of await fs.readdir(dir, { withFileTypes: true })) { const full = path.join(dir, entry.name); if (entry.isDirectory()) await walk(full); else files.push(full); } };
+    await walk(snapshotDir);
+    for (const file of files) assert.ok(!(await fs.readFile(file, "utf8")).includes(anonKey), `no project file holds the key (${path.basename(file)})`);
+
+    let output = "";
+    launch.child.stdout.on("data", chunk => { output += chunk; });
+    logsChild.stdout.write(`supabase url ok, key=${anonKey}\n`);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(output.includes("key=[REDACTED PROJECT CREDENTIAL]") && !output.includes(anonKey), "the key is redacted from Preview output");
+    launch.child.kill("SIGTERM");
+
+    const refused = async (badRuntime, label) => {
+      calls.length = 0;
+      await assert.rejects(
+        createDockerPreviewLauncher({ workspaceRoot: workspaceRootDir, scratchRoot: scratch, appId, spawnImpl: fakeDocker, projectRuntime: async () => badRuntime })({ repoRoot, command: "npm", args, script: "dev", port: 4191 }),
+        error => error.code === "PREVIEW_RUNTIME_CONFIG_INVALID", label);
+      assert.equal(calls.filter(call => call[0] === "run").length, 0, `${label}: no container starts`);
+    };
+    await refused({ ...runtime, envArgs: [...runtime.envArgs, "--env", "SUPABASE_SERVICE_ROLE_KEY=secret"] }, "an extra variable");
+    await refused({ ...runtime, envArgs: ["--env", "NEXT_PUBLIC_SUPABASE_URL=http://x\nEVIL=1"] }, "a multi-line value");
+    await refused({ ...runtime, envArgs: ["--volume", "/:/host"] }, "a non --env argument");
+    await refused({ ...runtime, relay: { ...runtime.relay, port: 4191, env: { ...runtime.relay.env, FELTUS_RELAY_LISTEN_PORT: "4191" } } }, "a relay on the Preview port");
+    await refused({ ...runtime, relay: { ...runtime.relay, env: { ...runtime.relay.env, EXTRA: "1" } } }, "unexpected relay settings");
+
+    calls.length = 0;
+    const plain = await createDockerPreviewLauncher({ workspaceRoot: workspaceRootDir, scratchRoot: scratch, appId, spawnImpl: fakeDocker, projectRuntime: async () => null })({ repoRoot, command: "npm", args, script: "dev", port: 4191 });
+    const plainOrder = calls.filter(call => call[0] === "run").map(call => call.includes("com.feltus.preview.role=app") ? "app" : "proxy");
+    assert.deepEqual(plainOrder, ["app", "proxy"], "without a connection the launch is unchanged");
+    assert.ok(!calls.some(call => call[0] === "inspect"));
+    plain.child.kill("SIGTERM");
+  });
+
+  await test("validation containers receive only the public Supabase variables and stay offline", async () => {
+    const calls = [];
+    const fakeSpawn = (command, args) => {
+      calls.push(args);
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      queueMicrotask(() => { child.stdout.end(""); child.emit("close", 0); });
+      return child;
+    };
+    const sandbox = createDockerValidationSandbox({ spawnImpl: fakeSpawn });
+    const envArgs = ["--env", "NEXT_PUBLIC_SUPABASE_URL=https://db.example.com", "--env", "NEXT_PUBLIC_SUPABASE_ANON_KEY=eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.c2ln"];
+    await sandbox.run({ cwd: "/snapshot", command: "npm", args: ["run", "build"], projectEnvArgs: envArgs });
+    const run = calls.filter(args => args[0] === "run").at(-1);
+    assert.equal(run[run.indexOf("--network") + 1], "none", "validation stays offline");
+    assert.deepEqual(run.filter((arg, index) => run[index - 1] === "--env" && arg.startsWith("NEXT_PUBLIC_")), envArgs.filter((_, index) => index % 2));
+    await assert.rejects(sandbox.run({ cwd: "/snapshot", command: "npm", args: ["test"], projectEnvArgs: ["--env", "SUPABASE_SERVICE_ROLE_KEY=x"] }), error => error.code === "PROJECT_ENV_UNSAFE");
+    await assert.rejects(sandbox.run({ cwd: "/snapshot", command: "npm", args: ["test"], projectEnvArgs: ["--env", "NEXT_PUBLIC_SUPABASE_URL=a\nb"] }), error => error.code === "PROJECT_ENV_UNSAFE");
+
+    const root = await workspace({ files: { "package.json": JSON.stringify({ name: "env", scripts: { test: "node check.mjs" } }) } });
+    const runs = [];
+    const recordingSandbox = { run: async options => { runs.push(options); return { code: 0, stdout: "", stderr: "", sandbox: "fake" }; } };
+    const runner = createTaskRunner({ repoRoot: root, tasks: { "npm-test": { command: "npm", args: ["test"] } }, validationTempRoot, sandbox: recordingSandbox, projectEnvironment: async () => ({ envArgs }) });
+    await runner.runIsolated("npm-test");
+    assert.deepEqual(runs[0].projectEnvArgs, envArgs, "isolated validation passes the project's public variables");
+
+    const server = await fs.readFile(path.join(process.cwd(), "src", "server.js"), "utf8");
+    const runtimeFn = server.slice(server.indexOf("async function codeProjectRuntime("), server.indexOf("// The Preview frame's extra CSP"));
+    assert.ok(runtimeFn.length > 200 && !/SERVICE_ROLE_KEY_SECRET|service_role_key/.test(runtimeFn), "the runtime never reads the service-role key");
+    assert.match(server, /projectRuntime: \(\) => codeProjectRuntime\(appId\)/, "Preview receives the project runtime");
+    assert.equal((server.match(/projectEnvironment: \(\) => codeProjectRuntime\(appId\)/g) || []).length, 3, "every sandboxed validation path receives it");
+    assert.match(server, /connect-src \$\{\["'self'", "ws:", "wss:", \.\.\.supabaseSources\]\.join\(" "\)\}/, "the frame CSP allows only the registered Supabase origin in addition");
+  });
+
+  // ---- Clean preview paths and the dedicated preview origin --------------------------------
+  await test("the app always receives clean root-relative paths and unmodified bytes on its own origin", async () => {
+    const { cleanPreviewPath, previewLocation, createPreviewManager } = await import("../src/feltus-code/server/preview-manager.mjs");
+    const id = "3c8dcb6a-a57e-4dbd-b366-da6b73064261";
+    const prefix = `/api/code/preview/proxy/${id}`;
+    const cases = [
+      ["/feed", "/feed"],
+      ["feed", "/feed"],
+      ["", "/"],
+      [`${prefix}/feed`, "/feed"],
+      [`${prefix}`, "/"],
+      [`${prefix}${prefix}/feed?x`, "/feed?x"],
+      [`/API/CODE/PREVIEW/PROXY/${id.toUpperCase()}/feed`, "/feed"],
+      ["//evil.example/x", "/evil.example/x"],
+      ["\\\\evil.example\\x", "/evil.example/x"],
+      ["/_next/static/chunks/app.js", "/_next/static/chunks/app.js"],
+      ["/api/live/create-input", "/api/live/create-input"]
+    ];
+    for (const [input, expected] of cases) assert.equal(cleanPreviewPath(input), expected, JSON.stringify(input));
+
+    assert.equal(previewLocation("http://127.0.0.1:4321/login?next=%2Ffeed", { appId: id, port: 4321, rewrite: false }), "/login?next=%2Ffeed", "upstream absolute redirects become clean paths");
+    assert.equal(previewLocation("http://0.0.0.0:4321/", { appId: id, port: 4321, rewrite: false }), "/");
+    assert.equal(previewLocation("/login", { appId: id, port: 4321, rewrite: false }), "/login");
+    assert.equal(previewLocation("/login", { appId: id, port: 4321, rewrite: true }), `${prefix}/login`, "the same-origin path proxy keeps redirects inside its prefix");
+    assert.equal(previewLocation("https://accounts.example.com/oauth", { appId: id, port: 4321, rewrite: false }), "https://accounts.example.com/oauth", "external redirects are left alone");
+
+    const root = await workspace({ files: { "package.json": dependencyManifest({ dev: "next dev" }) } });
+    await fs.mkdir(path.join(root, "node_modules"), { recursive: true });
+    const requested = [];
+    const html = '<!doctype html><html><head></head><body><a href="/feed">Feed</a><script src="/_next/static/chunks/main.js"></script></body></html>';
+    const manager = createPreviewManager({
+      repoRoot: root,
+      allocate: async () => 4192,
+      fetchImpl: async url => {
+        const target = new URL(url);
+        requested.push(target.pathname + target.search);
+        if (target.pathname === "/feed") {
+          return { status: 302, headers: new Headers({ "content-type": "text/html", location: "http://127.0.0.1:4192/login" }), arrayBuffer: async () => new ArrayBuffer(0) };
+        }
+        const bytes = new TextEncoder().encode(html);
+        return { status: 200, headers: new Headers({ "content-type": "text/html" }), arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) };
+      },
+      launchIsolatedPreview: async options => {
+        const child = new EventEmitter();
+        child.kill = () => { queueMicrotask(() => child.emit("close", 0)); return true; };
+        return { child, port: options.port, isolated: true };
+      },
+      readyTimeoutMs: 5000
+    });
+    assert.equal((await manager.start()).status, "running");
+    requested.length = 0;
+    const clean = await manager.proxy(id, `${prefix}/feed`, "?tab=1", { rewrite: false });
+    assert.deepEqual(requested, ["/feed?tab=1"], "a leaked prefix is stripped before the request reaches the app");
+    assert.equal(clean.location, "/login", "the redirect is a clean path on the preview origin");
+    const page = await manager.proxy(id, "/", "", { rewrite: false });
+    assert.equal(Buffer.from(page.body).toString("utf8"), html, "the dedicated origin serves the app's HTML byte-for-byte (no prefix, no injected script), so hydration matches");
+    const rewritten = await manager.proxy(id, "/", "");
+    assert.match(Buffer.from(rewritten.body).toString("utf8"), new RegExp(`href="${prefix}/feed"`), "the same-origin path proxy (Design canvas) still rewrites");
+    await manager.stop();
+  });
+
+  await test("each project's preview is served on its own *.preview.localhost origin, framed only by FELTUS", async () => {
+    const { previewAppFromHost, previewOriginUrl, previewOriginHeaders, previewFrameAncestors } = await import("../src/feltus-code/server/preview-origin.mjs");
+    const id = "3c8dcb6a-a57e-4dbd-b366-da6b73064261";
+    assert.equal(previewAppFromHost(`${id}.preview.localhost:8080`), id);
+    assert.equal(previewAppFromHost(`${id.toUpperCase()}.PREVIEW.LOCALHOST`), id);
+    for (const host of ["localhost:8080", "127.0.0.1:8080", `${id}.preview.localhost.evil.example`, `x.${id}.preview.localhost`, `${id}.preview.localhost:99999999`, "not-a-uuid.preview.localhost", ""]) {
+      assert.equal(previewAppFromHost(host), null, host);
+    }
+    assert.equal(previewOriginUrl(id, { host: "localhost:8091", fallbackPort: 8080 }), `http://${id}.preview.localhost:8091/`, "the browser's own FELTUS port is reused");
+    assert.equal(previewOriginUrl(id, { host: "localhost", fallbackPort: 8080 }), `http://${id}.preview.localhost:8080/`);
+    assert.equal(previewOriginUrl("../x", { host: "localhost:8080" }), null);
+    assert.deepEqual(previewFrameAncestors({ host: "localhost:8091" }), ["http://localhost:8091", "http://127.0.0.1:8091"]);
+    const headers = previewOriginHeaders({ contentType: "text/html", location: "/login", host: `${id}.preview.localhost:8091` });
+    assert.equal(headers["Content-Security-Policy"], "frame-ancestors http://localhost:8091 http://127.0.0.1:8091", "only the FELTUS UI may frame it");
+    assert.equal(headers.Location, "/login");
+    assert.equal(headers["X-Frame-Options"], undefined, "no X-Frame-Options (the CSP names the allowed parents)");
+
+    const server = await fs.readFile(path.join(process.cwd(), "src", "server.js"), "utf8");
+    const dispatch = server.indexOf("const previewOriginApp = PREVIEW_DEDICATED_ORIGIN ? previewAppFromHost(req.headers.host) : null;");
+    assert.ok(dispatch > 0 && dispatch < server.indexOf("!trustedOrigin(req, {"), "preview-origin requests are dispatched before any FELTUS route or origin check");
+    assert.ok(server.indexOf("if (LOCAL_DEV_MODE && !isLocalRequest(req))") < dispatch, "but still only from this machine");
+    assert.match(server, /const PREVIEW_DEDICATED_ORIGIN = !IS_PRODUCTION;/, "hosted deployments keep the path proxy");
+    const handler = server.slice(server.indexOf("async function handlePreviewOriginRequest("), server.indexOf("function resetCodePreviewManager("));
+    assert.match(handler, /if \(method !== "GET" && method !== "HEAD"\)/, "read-only");
+    assert.match(handler, /authorizedCodeProject\(appId, codePermissionForRequest\("\/api\/code\/preview\/proxy", "GET"\)\)/, "same project authorization as the proxy");
+    assert.match(handler, /consumeOperationRateLimit\(req, "feltus-code-preview-proxy"/, "same rate limit as the proxy");
+    assert.match(handler, /\{ rewrite: false \}/, "no rewriting on the dedicated origin");
+    assert.match(server, /preview: withFrameUrl\(preview\.status\(\)\)/, "status responses carry the frame URL");
+    assert.match(server, /preview: withFrameUrl\(preview\.heartbeat\(\)\)/, "heartbeats carry the frame URL");
+    assert.match(server, /frame-src 'self' http:\/\/\*\.preview\.localhost:\*/, "the CODE UI may frame preview origins (development only)");
+
+    const ui = await fs.readFile(path.join(process.cwd(), "src", "feltus-code", "web", "feltus-code.js"), "utf8");
+    assert.doesNotMatch(ui, /&refresh=\$\{Date\.now\(\)\}/, "no cache-busting reloads remain");
+    assert.doesNotMatch(ui, /conversation\.replaceChildren\(\)/, "rebuilding the thread never detaches the preview card");
+    assert.match(ui, /if \(!force && frame\.dataset\.previewUrl === url && frame\.hasAttribute\("src"\)\) return false;/, "an unchanged URL never reassigns src");
+  });
+
+  await test("live-run regressions: no silent skip of a registered connection, no unhandled preview-origin rejection, deletes only what exists", async () => {
+    const server = await fs.readFile(path.join(process.cwd(), "src", "server.js"), "utf8");
+    const loader = server.slice(server.indexOf("async function loadProjectSetupForRuntime("), server.indexOf("async function codeProjectRuntime("));
+    assert.match(loader, /tableRequest\("feltus_applications", "GET"/, "the connection is read with the requesting user's access (the service role is denied on project tables)");
+    assert.match(loader, /throw Object\.assign\(new Error\("This project's runtime connection could not be loaded\./, "a failed read is an error, never 'no connection'");
+    const runtime = server.slice(server.indexOf("async function codeProjectRuntime("), server.indexOf("// The Preview frame's extra CSP"));
+    assert.match(runtime, /await loadProjectSetupForRuntime\(appId\)/);
+    assert.doesNotMatch(runtime, /serviceRequest\(`\/rest\/v1\/feltus_applications/, "no service-role read of the app row");
+
+    const originHandler = server.slice(server.indexOf("async function handlePreviewOriginRequest("), server.indexOf("function resetCodePreviewManager("));
+    const tryAt = originHandler.indexOf("try {");
+    assert.ok(tryAt > 0 && tryAt < originHandler.indexOf("authorizedCodeProject("), "authorization (which can time out) is inside the handler's try");
+    assert.match(originHandler, /if \(res\.headersSent\) \{ res\.end\(\); return; \}/, "a late failure never writes headers twice");
+    assert.match(server, /return await handlePreviewOriginRequest\(req, res, requestUrl, previewOriginApp\);/, "the dispatch awaits, so the request handler's own catch also applies");
+
+    const remove = server.slice(server.indexOf("async function deleteProjectSecretValue("), server.indexOf("async function readProjectSecretValue("));
+    assert.ok(remove.indexOf('tableRequest("feltus_project_secret_metadata"') < remove.indexOf("serviceRequest("), "existence is checked before any delete");
+    assert.match(remove, /existing\.data\.length === 0\) return;/, "nothing is deleted when no key is stored");
+  });
+
+  await test("stored project secrets are removed only through the owner-checked, service-role-only delete function", async () => {
+    const migration = await fs.readFile(path.join(process.cwd(), "supabase", "migrations", "20261204010000_feltus_project_secret_delete.sql"), "utf8");
+    assert.match(migration, /CREATE OR REPLACE FUNCTION public\.feltus_delete_project_secret\(\s*p_app_id UUID,\s*p_owner_id UUID,\s*p_name TEXT\s*\)/);
+    assert.match(migration, /SECURITY DEFINER\s+SET search_path = public, pg_temp/, "definer function with a pinned search_path");
+    assert.match(migration, /app\.id = p_app_id\s+AND app\.owner_id = p_owner_id/, "only the project's owner");
+    assert.match(migration, /secret\.name = upper\(trim\(p_name\)\)/, "the name is normalized like feltus_set_project_secret");
+    assert.match(migration, /REVOKE ALL ON FUNCTION public\.feltus_delete_project_secret\(UUID, UUID, TEXT\) FROM PUBLIC, anon, authenticated;/);
+    assert.match(migration, /GRANT EXECUTE ON FUNCTION public\.feltus_delete_project_secret\(UUID, UUID, TEXT\) TO service_role;/);
+    assert.doesNotMatch(migration, /GRANT[^;]*DELETE[^;]*feltus_project_secrets/i, "no table-wide DELETE grant");
+    assert.doesNotMatch(migration, /eyJ|sb_secret_|password\s*=/i, "no credentials in the migration");
+
+    const server = await fs.readFile(path.join(process.cwd(), "src", "server.js"), "utf8");
+    assert.doesNotMatch(server, /\/rest\/v1\/feltus_project_secrets/, "no direct table access for deletes remains");
+    assert.match(server, /serviceRequest\("\/rest\/v1\/rpc\/feltus_delete_project_secret"/, "deletes go through the function");
+    const secretsRoute = server.slice(server.indexOf('if (url.pathname === "/api/secrets")'), server.indexOf('if (url.pathname === "/api/knowledge-bases")'));
+    assert.match(secretsRoute, /await deleteProjectSecretRow\(app\.id, ownerId, name\)/, "the /api/secrets DELETE route uses it too");
+    assert.match(server, /code: missing \? "SECRET_DELETE_UNAVAILABLE" : "SECRET_DELETE_FAILED"/, "an unapplied migration is reported as such");
   });
 
   await test("workspace bootstrap aggregates sections, isolates failures, and limits setup to what applies", async () => {

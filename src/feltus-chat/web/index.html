@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>FELTUS Chat</title>
+  <link rel="icon" type="image/png" href="/brand/feltus-logo-stacked.png">
+  <link rel="stylesheet" href="/chat-assets/feltus-chat.css">
+  <script type="module" src="/chat-assets/feltus-chat.js"></script>
+</head>
+<body>
+  <div id="chat-app" class="chat-app" data-sidebar="open">
+    <aside id="sidebar" class="sidebar" aria-label="Chats">
+      <div class="sidebar-top">
+        <a class="sidebar-brand" href="/" aria-label="Back to the FELTUS workspace"><img src="/brand/feltus-logo-horizontal.png" alt="FELTUS LABS" width="120" height="40"></a>
+        <button id="collapse-sidebar" class="icon-button" type="button" aria-label="Close sidebar" aria-controls="sidebar" title="Close sidebar">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M9.5 4.5v15"/></svg>
+        </button>
+      </div>
+      <button id="new-chat" class="new-chat" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        New chat
+      </button>
+      <label class="search" for="thread-search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
+        <span class="visually-hidden">Search chats</span>
+        <input id="thread-search" type="search" placeholder="Search chats" autocomplete="off" maxlength="200">
+      </label>
+      <nav id="thread-list" class="thread-list" aria-label="Chat history"></nav>
+      <a class="sidebar-footer" href="/">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+        FELTUS workspace
+      </a>
+    </aside>
+    <div id="sidebar-scrim" class="sidebar-scrim" hidden></div>
+
+    <main class="chat-main">
+      <header class="chat-header">
+        <button id="open-sidebar" class="icon-button" type="button" aria-label="Open sidebar" aria-controls="sidebar" title="Open sidebar">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <h1 id="chat-title" class="chat-title">New chat</h1>
+        <div class="header-controls">
+          <label class="model-picker" for="model-select">
+            <span class="visually-hidden">Model for this chat</span>
+            <select id="model-select" title="Model for this chat">
+              <option value="">Auto</option>
+            </select>
+          </label>
+          <button id="open-instructions" class="header-button" type="button" aria-haspopup="dialog" aria-controls="instructions-dialog">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg>
+            <span>Instructions</span>
+            <i id="instructions-dot" class="dot" hidden></i>
+          </button>
+        </div>
+      </header>
+
+      <div id="banner" class="banner" role="alert" hidden>
+        <span id="banner-text"></span>
+        <button id="banner-close" class="banner-close" type="button" aria-label="Dismiss">×</button>
+      </div>
+
+      <section id="conversation" class="conversation" aria-label="Conversation" aria-live="polite">
+        <div id="empty-state" class="empty-state">
+          <img src="/brand/feltus-logo-stacked.png" alt="" width="72" height="72">
+          <h2>How can FELTUS help today?</h2>
+          <div class="suggestions">
+            <button type="button" class="suggestion" data-suggestion="Explain row-level security in Postgres with a short example.">Explain row-level security</button>
+            <button type="button" class="suggestion" data-suggestion="Write a JavaScript function that debounces another function, with a usage example.">Write a debounce function</button>
+            <button type="button" class="suggestion" data-suggestion="Draft a release checklist for a small web application.">Draft a release checklist</button>
+            <button type="button" class="suggestion" data-suggestion="Summarize the tradeoffs between server-sent events and WebSockets.">Compare SSE and WebSockets</button>
+          </div>
+        </div>
+        <ol id="messages" class="messages"></ol>
+      </section>
+
+      <footer class="composer-wrap">
+        <div id="continue-bar" class="continue-bar" hidden>
+          <button id="continue-generating" class="continue-button" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l7 7-7 7M12 5l7 7-7 7"/></svg>
+            Continue generating
+          </button>
+        </div>
+        <form id="composer" class="composer">
+          <label class="visually-hidden" for="prompt">Message FELTUS</label>
+          <textarea id="prompt" rows="1" maxlength="8000" placeholder="Message FELTUS" autocomplete="off"></textarea>
+          <div class="composer-actions">
+            <span id="char-count" class="char-count" aria-live="polite"></span>
+            <button id="stop" class="stop-button" type="button" hidden aria-label="Stop generating" title="Stop generating">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+            </button>
+            <button id="send" class="send-button" type="submit" aria-label="Send message" title="Send message" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+            </button>
+          </div>
+        </form>
+        <p class="composer-note">FELTUS AI can make mistakes. Check important information.</p>
+      </footer>
+    </main>
+  </div>
+
+  <dialog id="instructions-dialog" class="instructions-dialog" aria-labelledby="instructions-heading">
+    <form id="instructions-form" method="dialog">
+      <h2 id="instructions-heading">Custom instructions</h2>
+      <p class="dialog-lede">How should FELTUS respond in this chat? These apply only to the current chat and are saved in this browser.</p>
+      <label class="visually-hidden" for="instructions-input">Custom instructions for this chat</label>
+      <textarea id="instructions-input" rows="7" maxlength="4000" placeholder="For example: Answer briefly. Use TypeScript for code examples."></textarea>
+      <p class="dialog-meta"><span id="instructions-count">0 / 4000</span></p>
+      <div class="dialog-actions">
+        <button id="instructions-clear" class="text-button" type="button">Clear</button>
+        <span class="spacer"></span>
+        <button id="instructions-cancel" class="secondary-button" type="button">Cancel</button>
+        <button id="instructions-save" class="primary-button" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

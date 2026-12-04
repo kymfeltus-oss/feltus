@@ -4,14 +4,51 @@ import path from "node:path";
 import { assertNoSymlinkTraversal, normalizeRelativePath, redactSecrets, safeProjectEnvironment } from "./security.mjs";
 import { DEPENDENCIES_NOT_INSTALLED, inspectDependencies } from "./task-runner.mjs";
 import { STATIC_PREVIEW_CANDIDATES, matchFrameworkPreviewScript, normalizeScriptValue } from "./preview-scripts.mjs";
+export { readyTimeoutFromEnvironment } from "./preview-scripts.mjs";
 
 const MAX_OUTPUT = 200000;
 const MAX_PROXY_BYTES = 8 * 1024 * 1024;
+// Dev servers compile a route or chunk on its first request (Next.js in the sandbox: 27s for
+// middleware, 70–117s for a page), so a proxied request may wait that long.
+export const PROXY_TIMEOUT_MS = 120000;
 const READY_TIMEOUT_MS = 90000;
 const DEFAULT_IDLE_TIMEOUT_MS = 120000;
 
+const OUTPUT_TAIL_LINES = 20;
+const OUTPUT_TAIL_CHARS = 3000;
+// The Docker preview proxy sets this header on its own 502 while the app is not listening yet.
+// The proxy forwards only allowlisted upstream headers, so the project cannot send it itself.
+export const PREVIEW_PROXY_STATUS_HEADER = "x-feltus-preview-proxy";
+export const PREVIEW_PROXY_UPSTREAM_UNAVAILABLE = "upstream-unavailable";
+
 function previewError(message, code, status = 400) {
   return Object.assign(new Error(message), { code, status });
+}
+
+// The last meaningful lines of the container's output, which is where a dev server reports why
+// it failed. (The first line is often unrelated noise, such as an offline version check.)
+export function outputTail(value, maxLines = OUTPUT_TAIL_LINES) {
+  const lines = String(value || "")
+    .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "")
+    .split(/\r?\n/)
+    .map(line => line.replace(/\s+$/, ""))
+    .filter(line => line.trim());
+  return lines.slice(-maxLines).join("\n").slice(-OUTPUT_TAIL_CHARS);
+}
+
+// The startup limit for a resolved preview script: an explicit override wins, then the
+// framework's own default (next dev: 300s), then the general default.
+export function startupLimitFor(script, override = null) {
+  return override ?? script?.readyTimeoutMs ?? READY_TIMEOUT_MS;
+}
+
+export async function resolvePreviewScript(repoRoot, port) {
+  return readPreviewScript(repoRoot, port);
+}
+
+function withOutput(message, output) {
+  const tail = outputTail(output);
+  return tail ? `${message}\n\nLast output from the project:\n${tail}` : message;
 }
 
 function allocatePort() {
@@ -30,7 +67,11 @@ function previewCommand(scriptName, scriptValue, port) {
   const command = normalizeScriptValue(scriptValue);
   const framework = matchFrameworkPreviewScript(scriptName, command);
   if (framework) {
-    return { command: "npm", args: ["run", scriptName, "--ignore-scripts", "--", ...framework.previewArgs(port)] };
+    return {
+      command: "npm",
+      args: ["run", scriptName, "--ignore-scripts", "--", ...framework.previewArgs(port)],
+      readyTimeoutMs: framework.readyTimeoutMs
+    };
   }
   if (scriptName === "dev") {
     const match = command.match(/^node\s+((?:\.\/)?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.(?:js|mjs|cjs))$/i);
@@ -130,6 +171,38 @@ function bridgeScript(appId) {
   })();</script>`;
 }
 
+// The clean root-relative path the project's server sees. FELTUS's own proxy prefix
+// (/api/code/preview/proxy/<projectId>, from an old rewritten link or a doubled prefix) is never
+// passed through, repeated leading slashes are collapsed (so "//host" cannot read as a
+// protocol-relative URL), and backslashes are treated as path separators.
+const PREVIEW_PROXY_PREFIX = /^\/api\/code\/preview\/proxy\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?=\/|$)/i;
+export function cleanPreviewPath(resourcePath) {
+  let value = String(resourcePath || "/").replaceAll("\\", "/");
+  if (!value.startsWith("/")) value = `/${value}`;
+  value = value.replace(/^\/{2,}/, "/");
+  while (PREVIEW_PROXY_PREFIX.test(value)) value = value.replace(PREVIEW_PROXY_PREFIX, "") || "/";
+  value = value.replace(/^\/{2,}/, "/");
+  return value.startsWith("/") ? value : `/${value}`;
+}
+
+// A redirect from the project, as the browser should follow it. Absolute URLs that point back at
+// the preview container become root-relative; with rewriting (the same-origin path proxy) a
+// root-relative target is kept inside the proxy prefix.
+export function previewLocation(location, { appId, port, rewrite }) {
+  if (!location) return null;
+  let target = String(location);
+  try {
+    const parsed = new URL(target, "http://preview.local");
+    const local = ["127.0.0.1", "0.0.0.0", "localhost", "preview.local"].includes(parsed.hostname) &&
+      (parsed.hostname === "preview.local" || !parsed.port || Number(parsed.port) === Number(port));
+    if (!local) return target;
+    target = `${cleanPreviewPath(parsed.pathname)}${parsed.search}${parsed.hash}`;
+  } catch {
+    return null;
+  }
+  return rewrite ? `${proxyBase(appId)}${target}` : target;
+}
+
 function proxyBase(appId) {
   return `/api/code/preview/proxy/${encodeURIComponent(appId)}`;
 }
@@ -162,8 +235,12 @@ export function createPreviewManager({
   launchIsolatedPreview = null,
   fetchImpl = globalThis.fetch,
   allocate = allocatePort,
-  readyTimeoutMs = READY_TIMEOUT_MS,
-  idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS
+  // null: each script's own default (see preview-scripts.mjs), else READY_TIMEOUT_MS.
+  readyTimeoutMs = null,
+  idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
+  proxyTimeoutMs = PROXY_TIMEOUT_MS,
+  // The project's dependency volumes (dependency-volumes.mjs): an install there counts.
+  dependencyVolumes = null
 } = {}) {
   if (!repoRoot) throw new TypeError("Preview manager requires repoRoot.");
   let processState = null;
@@ -246,11 +323,17 @@ export function createPreviewManager({
     return completed;
   }
 
-  async function reachable() {
+  // One probe at a time, allowed to wait until the startup deadline: a dev server that compiles
+  // the page on first request (next dev: 80s+ in the sandbox) would otherwise be flooded with
+  // abandoned probes that each queue another render.
+  async function reachable(timeoutMs) {
     if (!processState?.port) return false;
     try {
-      const response = await fetchImpl(`http://127.0.0.1:${processState.port}/`, { redirect: "manual", signal: AbortSignal.timeout(1000) });
-      return response.status < 500;
+      const response = await fetchImpl(`http://127.0.0.1:${processState.port}/`, { redirect: "manual", signal: AbortSignal.timeout(Math.max(1000, timeoutMs)) });
+      // Any response from the project's own server means it is up, including a 500: the app's
+      // error then shows in Preview instead of being hidden behind a startup timeout. Only the
+      // proxy's own "nothing is listening yet" answer means not ready.
+      return response?.headers?.get?.(PREVIEW_PROXY_STATUS_HEADER) !== PREVIEW_PROXY_UPSTREAM_UNAVAILABLE;
     } catch {
       return false;
     }
@@ -266,7 +349,7 @@ export function createPreviewManager({
     const port = await allocate();
     const script = await readPreviewScript(repoRoot, port);
     if (script.name !== "static") {
-      const dependencies = inspectDependencies(repoRoot);
+      const dependencies = inspectDependencies(repoRoot, { dependencyVolumes });
       if (dependencies.missing) {
         dependencyBlock = { script: script.name, dependencies };
         return dependencyState();
@@ -291,7 +374,7 @@ export function createPreviewManager({
       });
     } catch (error) {
       if (error?.code !== DEPENDENCIES_NOT_INSTALLED) throw error;
-      dependencyBlock = { script: script.name, dependencies: error.dependencies || inspectDependencies(repoRoot) };
+      dependencyBlock = { script: script.name, dependencies: error.dependencies || inspectDependencies(repoRoot, { dependencyVolumes }) };
       return dependencyState();
     }
     if (!launch || launch.isolated !== true || launch.port !== port || !launch.child || typeof launch.child.kill !== "function") {
@@ -308,29 +391,41 @@ export function createPreviewManager({
       exitCode: null,
       stdout: "",
       stderr: "",
+      // stdout and stderr interleaved in arrival order, for failure messages.
+      output: "",
       failureReason: null,
       childClosed: false
     };
-    child.stdout?.on("data", chunk => { if (processState?.child === child) processState.stdout = appendOutput(processState.stdout, chunk); });
-    child.stderr?.on("data", chunk => { if (processState?.child === child) processState.stderr = appendOutput(processState.stderr, chunk); });
+    const record = (stream, chunk) => {
+      if (processState?.child !== child) return;
+      processState[stream] = appendOutput(processState[stream], chunk);
+      processState.output = appendOutput(processState.output, chunk);
+    };
+    child.stdout?.on("data", chunk => record("stdout", chunk));
+    child.stderr?.on("data", chunk => record("stderr", chunk));
     child.once("error", error => {
       if (processState?.child === child) {
         processState.status = "failed";
         processState.failureReason = sanitizeErrorText(error.message, 2000);
         processState.stderr = appendOutput(processState.stderr, error.message);
+        processState.output = appendOutput(processState.output, error.message);
       }
     });
     child.once("close", code => {
       if (processState?.child === child) {
         processState.childClosed = true;
         processState.exitCode = code;
+        if (processState.status === "starting" && !processState.failureReason) {
+          processState.failureReason = withOutput(`Preview stopped during startup (exit code ${code ?? "unknown"}).`, processState.output);
+        }
         processState.status = processState.status === "stopping" ? "stopped" : code === 0 ? "stopped" : "failed";
         clearIdleTimer();
       }
     });
-    const deadline = Date.now() + readyTimeoutMs;
+    const startupLimitMs = startupLimitFor(script, readyTimeoutMs);
+    const deadline = Date.now() + startupLimitMs;
     while (Date.now() < deadline && processState?.child === child && processState.status === "starting") {
-      if (await reachable()) {
+      if (await reachable(deadline - Date.now())) {
         processState.status = "running";
         scheduleIdleCleanup();
         return publicState();
@@ -339,15 +434,22 @@ export function createPreviewManager({
     }
     if (processState?.status === "starting") {
       processState.status = "stopping";
-      processState.failureReason = "Preview did not become ready before the startup limit.";
+      const seconds = Math.max(1, Math.round(startupLimitMs / 1000));
+      processState.failureReason = withOutput(`Preview did not answer within the ${seconds}s startup limit.`, processState.output);
       child.kill("SIGTERM");
       const stopDeadline = Date.now() + 3000;
       while (Date.now() < stopDeadline && processState?.status === "stopping") await wait(50);
       if (processState?.status === "stopping") child.kill("SIGKILL");
       processState.status = "failed";
-      throw previewError("Preview did not become ready before the startup limit.", "PREVIEW_START_TIMEOUT", 504);
+      // A slow or broken project is not a FELTUS outage: 409 keeps the message (5xx text is
+      // replaced with a generic one) so the project's own output reaches the person.
+      throw previewError(processState.failureReason, "PREVIEW_START_TIMEOUT", 409);
     }
-    throw previewError(processState?.failureReason || processState?.stderr || "Preview process stopped during startup.", "PREVIEW_START_FAILED", 409);
+    throw previewError(
+      processState?.failureReason || withOutput("Preview stopped during startup.", processState?.output),
+      "PREVIEW_START_FAILED",
+      409
+    );
   }
 
   async function stop() {
@@ -392,27 +494,41 @@ export function createPreviewManager({
     return entry;
   }
 
-  async function proxy(appId, resourcePath = "/", search = "") {
+  // rewrite: false serves the project's bytes unchanged (the dedicated preview origin, where
+  // every path is already the project's own); true keeps the same-origin path proxy behavior.
+  async function proxy(appId, resourcePath = "/", search = "", { rewrite = true } = {}) {
     if (!processState || processState.status !== "running") {
       throw previewError("Start Preview before opening the app.", "PREVIEW_NOT_RUNNING", 409);
     }
     scheduleIdleCleanup();
-    const normalizedPath = resourcePath.startsWith("/") ? resourcePath : `/${resourcePath}`;
-    const response = await fetchImpl(`http://127.0.0.1:${processState.port}${normalizedPath}${search}`, {
-      redirect: "manual",
-      headers: { Accept: "*/*" },
-      signal: AbortSignal.timeout(10000)
-    });
-    const length = Number(response.headers.get("content-length") || 0);
-    if (length > MAX_PROXY_BYTES) throw previewError("Preview response is too large to display safely.", "PREVIEW_RESPONSE_TOO_LARGE", 413);
-    const raw = Buffer.from(await response.arrayBuffer());
+    const normalizedPath = cleanPreviewPath(resourcePath);
+    const timeoutError = () => previewError(
+      `Preview did not answer ${normalizedPath} within ${Math.round(proxyTimeoutMs / 1000)}s.`,
+      "PREVIEW_PROXY_TIMEOUT",
+      409
+    );
+    let response;
+    let raw;
+    try {
+      response = await fetchImpl(`http://127.0.0.1:${processState.port}${normalizedPath}${search}`, {
+        redirect: "manual",
+        headers: { Accept: "*/*" },
+        signal: AbortSignal.timeout(proxyTimeoutMs)
+      });
+      const length = Number(response.headers.get("content-length") || 0);
+      if (length > MAX_PROXY_BYTES) throw previewError("Preview response is too large to display safely.", "PREVIEW_RESPONSE_TOO_LARGE", 413);
+      raw = Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      if (error?.name === "TimeoutError" || error?.name === "AbortError") throw timeoutError();
+      throw error;
+    }
     if (raw.length > MAX_PROXY_BYTES) throw previewError("Preview response is too large to display safely.", "PREVIEW_RESPONSE_TOO_LARGE", 413);
     const contentType = response.headers.get("content-type") || "application/octet-stream";
     return {
       status: response.status,
       contentType,
-      body: rewritePreviewBody(raw, contentType, appId, normalizedPath),
-      location: response.headers.get("location")
+      body: rewrite ? rewritePreviewBody(raw, contentType, appId, normalizedPath) : raw,
+      location: previewLocation(response.headers.get("location"), { appId, port: processState.port, rewrite })
     };
   }
 

@@ -39,6 +39,28 @@ export function resolveAIRateLimit(value, { fallback = DEFAULT_AI_RATE_LIMIT_MAX
   return Object.freeze({ maximum: Number(raw), unlimited: false, configured: true });
 }
 
+// FELTUS_CHAT_MAX_TOKENS: the reply length budget (max_tokens / num_predict) for each
+// FELTUS Chat (feltus-chat-ai) generation. Unset uses 2048, enough for multi-paragraph
+// replies; providers otherwise fall back to their own defaults (Ollama: 256 tokens).
+//   integer 256-32768 -> that budget. Anything else is a configuration error.
+export const DEFAULT_CHAT_MAX_TOKENS = 2048;
+export const CHAT_MAX_TOKENS_RANGE = Object.freeze({ minimum: 256, maximum: 32768 });
+export function resolveChatMaxTokens(value) {
+  const raw = value === undefined || value === null ? "" : String(value).trim();
+  if (!raw) return DEFAULT_CHAT_MAX_TOKENS;
+  const tokens = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(tokens) || tokens < CHAT_MAX_TOKENS_RANGE.minimum || tokens > CHAT_MAX_TOKENS_RANGE.maximum) {
+    throw new Error(`FELTUS_CHAT_MAX_TOKENS must be an integer from ${CHAT_MAX_TOKENS_RANGE.minimum} to ${CHAT_MAX_TOKENS_RANGE.maximum}.`);
+  }
+  return tokens;
+}
+
+// A provider stream event reports a stop caused by the token budget: Ollama sets
+// done_reason, OpenAI-compatible runtimes set finish_reason.
+export function stoppedForLength(event) {
+  return event?.done_reason === "length" || event?.finish_reason === "length";
+}
+
 // Applies a resolved AI limit through the caller's fixed-window limiter.
 export function consumeAIRateLimit(limit, consume) {
   if (limit?.unlimited === true) return { allowed: true, retryAfterSeconds: 0, unlimited: true };

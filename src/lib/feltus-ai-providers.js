@@ -136,6 +136,9 @@ export class OpenAICompatibleAI {
     const decoder = new TextDecoder();
     let buffer = "";
     let lastUsage = null;
+    // Why generation stopped ("stop", "length", ...), reported on the final chunk and repeated
+    // on the done event so callers can tell a token-budget cut-off from a finished reply.
+    let finishReason = null;
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -154,6 +157,7 @@ export class OpenAICompatibleAI {
                 response: "",
                 model,
                 usage: lastUsage,
+                finish_reason: finishReason,
                 prompt_eval_count: lastUsage?.prompt_tokens || 0,
                 eval_count: lastUsage?.completion_tokens || 0
               };
@@ -162,11 +166,14 @@ export class OpenAICompatibleAI {
           }
           const event = JSON.parse(payload);
           if (event.usage) lastUsage = event.usage;
+          const chunkFinishReason = event.choices?.[0]?.finish_reason || null;
+          if (chunkFinishReason) finishReason = chunkFinishReason;
           yield {
             done: false,
             response: event.choices?.[0]?.delta?.content || "",
             model,
-            usage: event.usage || null
+            usage: event.usage || null,
+            finish_reason: chunkFinishReason
           };
         }
       }

@@ -15,6 +15,7 @@ import {
 import { createAIProvider, publicRuntimeMetadata } from "./lib/feltus-ai-providers.js";
 import { BUILT_IN_TOOLS, executeBuiltInTool, toolByKey } from "./lib/feltus-tools.js";
 import { aggregateCodeBootstrap, createFeltusCodeHandlers } from "./feltus-code/server/routes.mjs";
+import { createFeltusChatHandler } from "./feltus-chat/server/routes.mjs";
 import { resolveChangeSetSelection } from "./feltus-code/server/change-set.mjs";
 import { productionizationChangeSetFingerprint } from "./feltus-code/server/repository-productionization.mjs";
 import {
@@ -36,8 +37,20 @@ import { createDockerValidationSandbox } from "./feltus-code/server/task-runner.
 import { createLocalFolderRegistry, isLocalFolderAccessEnabled, parseLocalRoots } from "./feltus-code/server/local-folders.mjs";
 import { createLocalSync } from "./feltus-code/server/local-sync.mjs";
 import { normalizeApprovalMode } from "./feltus-code/server/change-set.mjs";
-import { createPreviewManager } from "./feltus-code/server/preview-manager.mjs";
+import { createPreviewManager, readyTimeoutFromEnvironment } from "./feltus-code/server/preview-manager.mjs";
 import { createDockerPreviewLauncher } from "./feltus-code/server/docker-preview-runner.mjs";
+import { createDependencyVolumes } from "./feltus-code/server/dependency-volumes.mjs";
+import { previewAppCookie, previewAssetProxyUrl } from "./feltus-code/server/preview-asset-routing.mjs";
+import { previewAppFromHost, previewOriginHeaders, previewOriginUrl } from "./feltus-code/server/preview-origin.mjs";
+import {
+  SUPABASE_ANON_KEY_SECRET,
+  normalizeSupabaseConnection,
+  resolveSupabaseRuntime,
+  supabaseConnectSources,
+  supabaseConnectionSummary,
+  supabaseContainerEnvArgs,
+  supabaseRelayEnv
+} from "./lib/feltus-supabase-connection.js";
 import { isLocalSourceSeedingEnabled, populateWorkspaceFromDirectory, seedLocalCodeWorkspace } from "./feltus-code/server/local-source-seeder.mjs";
 import { cloneRepository, localRepositoryReference, parseGitImportHosts, parseRepositoryReference } from "./feltus-code/server/git-import.mjs";
 import { requireStudioCapability, studioCapabilities } from "./feltus-code/server/studio-capabilities.mjs";
@@ -170,11 +183,17 @@ function codeDependencySandboxInstance() {
   codeDependencySandbox ||= createDockerValidationSandbox({ image: process.env.FELTUS_CODE_VALIDATION_IMAGE || "node:22-alpine" });
   return codeDependencySandbox;
 }
-function codeValidationSandboxOptions() {
+// With a project (appId + repoRoot), a project whose dependencies live only in its dependency
+// volume also gets the Docker sandbox: host processes cannot see the volume, so its npm tasks
+// run sandboxed (never less isolated than the host).
+function codeValidationSandboxOptions(appId = null, repoRoot = null) {
   const required = CODE_VALIDATION_SANDBOX_POLICY === "docker" || (CODE_VALIDATION_SANDBOX_POLICY === "auto" && IS_PRODUCTION);
-  if (!required) return { validationSandbox: null, validationSandboxRequired: false };
+  const volumeOnly = Boolean(appId && repoRoot && !required &&
+    codeDependencyVolumes(appId).readyVolume(repoRoot) &&
+    !fs.existsSync(path.join(repoRoot, "node_modules")));
+  if (!required && !volumeOnly) return { validationSandbox: null, validationSandboxRequired: false };
   codeValidationSandbox ||= createDockerValidationSandbox({ image: process.env.FELTUS_CODE_VALIDATION_IMAGE || "node:22-alpine" });
-  return { validationSandbox: codeValidationSandbox, validationSandboxRequired: true };
+  return { validationSandbox: codeValidationSandbox, validationSandboxRequired: required };
 }
 
 // Live agent executions in this process, for Cancel. Durable state lives in the execution store.
@@ -296,6 +315,18 @@ fs.mkdirSync(CODE_WORKSPACE_ROOT, { recursive: true });
 // is a small noexec tmpfs, and a sandbox engine must be able to bind-mount the snapshot path.
 // Same pattern as Preview's ".preview-sandboxes".
 const CODE_VALIDATION_TEMP_ROOT = path.join(CODE_WORKSPACE_ROOT, ".validation-workspaces");
+// Host records of each project's installed dependency volume (see dependency-volumes.mjs).
+const CODE_DEPENDENCY_VOLUME_STATE_ROOT = path.join(CODE_WORKSPACE_ROOT, ".dependency-volumes");
+const codeDependencyVolumeServices = new Map();
+function codeDependencyVolumes(appId) {
+  const key = String(appId || "").toLowerCase();
+  let service = codeDependencyVolumeServices.get(key);
+  if (!service) {
+    service = createDependencyVolumes({ appId: key, stateRoot: CODE_DEPENDENCY_VOLUME_STATE_ROOT, image: process.env.FELTUS_CODE_VALIDATION_IMAGE || "node:22-alpine" });
+    codeDependencyVolumeServices.set(key, service);
+  }
+  return service;
+}
 // Local folders: in local development only, a project can be linked to a folder on this
 // machine's drive inside FELTUS_CODE_LOCAL_ROOTS and edited in place.
 const CODE_LOCAL_ROOTS = parseLocalRoots(process.env.FELTUS_CODE_LOCAL_ROOTS);
@@ -2438,6 +2469,126 @@ async function serviceRequest(
   });
 }
 
+// ---- Project Supabase connection (src/lib/feltus-supabase-connection.js) ----------------------
+// The built-in local stack is FELTUS's own platform database: development only, anon key only.
+const SUPABASE_LOCAL_ALLOWED = !IS_PRODUCTION;
+
+function secretStorageReady() {
+  return Boolean(SERVICE_ROLE_KEY) && SECRET_ENCRYPTION_KEY.length >= 32;
+}
+
+async function setProjectSecretValue(app, ownerId, name, value) {
+  if (!secretStorageReady()) {
+    throw Object.assign(new Error("Encrypted credential storage is not configured."), { status: 503, code: "SECRET_STORAGE_UNAVAILABLE" });
+  }
+  const result = await serviceRequest("/rest/v1/rpc/feltus_set_project_secret", {
+    method: "POST",
+    body: { p_app_id: app.id, p_owner_id: ownerId, p_name: name, p_value: value, p_encryption_key: SECRET_ENCRYPTION_KEY }
+  });
+  if (result.status < 200 || result.status >= 300) {
+    throw Object.assign(new Error("The credential could not be stored."), { status: 502, code: "SECRET_STORE_FAILED" });
+  }
+}
+
+async function deleteProjectSecretValue(app, ownerId, name) {
+  // Only remove what exists (checked through the owner-readable metadata view, like /api/secrets).
+  const existing = await tableRequest("feltus_project_secret_metadata", "GET", {
+    query: `?select=name&app_id=eq.${encodeURIComponent(app.id)}&owner_id=eq.${encodeURIComponent(ownerId)}&name=eq.${encodeURIComponent(name)}&limit=1`
+  });
+  if (existing.status >= 200 && existing.status < 300 && Array.isArray(existing.data) && existing.data.length === 0) return;
+  const result = await deleteProjectSecretRow(app.id, ownerId, name);
+  if (!result.ok) {
+    throw Object.assign(new Error("The previous credential could not be removed."), { status: 502, code: result.code });
+  }
+}
+
+// Removes one stored secret through feltus_delete_project_secret (owner-checked, service_role
+// only; migration 20261204010000). No role holds DELETE on the table itself.
+async function deleteProjectSecretRow(appId, ownerId, name) {
+  const result = await serviceRequest("/rest/v1/rpc/feltus_delete_project_secret", {
+    method: "POST",
+    body: { p_app_id: appId, p_owner_id: ownerId, p_name: name }
+  });
+  if (result.status >= 200 && result.status < 300) {
+    const value = Array.isArray(result.data) ? result.data[0]?.feltus_delete_project_secret ?? result.data[0] : result.data?.feltus_delete_project_secret ?? result.data;
+    return { ok: true, deleted: value === true };
+  }
+  // PostgREST reports a missing function (migration not applied yet) as PGRST202 / 404.
+  const missing = result.status === 404 || result.data?.code === "PGRST202";
+  return { ok: false, deleted: false, code: missing ? "SECRET_DELETE_UNAVAILABLE" : "SECRET_DELETE_FAILED" };
+}
+
+async function readProjectSecretValue({ appId, ownerId, name }) {
+  if (!secretStorageReady()) return null;
+  const result = await serviceRequest("/rest/v1/rpc/feltus_read_project_secret", {
+    method: "POST",
+    body: { p_app_id: appId, p_owner_id: ownerId, p_name: name, p_encryption_key: SECRET_ENCRYPTION_KEY }
+  });
+  const value = typeof result.data === "string"
+    ? result.data
+    : Array.isArray(result.data) ? result.data[0]?.feltus_read_project_secret : result.data?.feltus_read_project_secret;
+  return result.status >= 200 && result.status < 300 && typeof value === "string" && value ? value : null;
+}
+
+// The project's saved connection record (no key material), or null.
+function projectSupabaseConnection(app) {
+  return normalizeSupabaseConnection(app?.setup_data?.supabase_connection, { allowLocal: SUPABASE_LOCAL_ALLOWED });
+}
+
+// The container runtime for Preview and validation: only NEXT_PUBLIC_SUPABASE_URL and
+// NEXT_PUBLIC_SUPABASE_ANON_KEY (as --env, never files), plus the one relay address for Preview.
+// The service-role key is never read here.
+// Reads the project's saved setup as the requesting user (the same access the state API uses).
+// A failed read is an error, never "no connection": a registered connection must not be
+// silently skipped.
+async function loadProjectSetupForRuntime(appId) {
+  const loaded = await tableRequest("feltus_applications", "GET", {
+    query: `?id=eq.${encodeURIComponent(appId)}&select=id,owner_id,setup_data&limit=1`
+  });
+  if (loaded.status < 200 || loaded.status >= 300 || !Array.isArray(loaded.data)) {
+    throw Object.assign(new Error("This project's runtime connection could not be loaded. Try again shortly."), { status: 409, code: "PROJECT_RUNTIME_UNAVAILABLE" });
+  }
+  return loaded.data[0] || null;
+}
+
+async function codeProjectRuntime(appId) {
+  const app = await loadProjectSetupForRuntime(appId);
+  if (!app) return null;
+  let record;
+  try {
+    record = projectSupabaseConnection(app);
+  } catch (error) {
+    throw Object.assign(new Error(error.code === "SUPABASE_LOCAL_UNAVAILABLE"
+      ? "This project is linked to the built-in local Supabase, which is available only in development."
+      : "This project's Supabase connection needs review before Preview can use it."), { status: 409, code: error.code || "SUPABASE_CONNECTION_INVALID" });
+  }
+  if (!record) return null;
+  const anonKey = record.mode === "local"
+    ? process.env.FELTUS_PUBLISHABLE_KEY || ""
+    : await readProjectSecretValue({ appId: app.id, ownerId: app.owner_id, name: SUPABASE_ANON_KEY_SECRET });
+  if (!anonKey) {
+    throw Object.assign(new Error(record.mode === "local"
+      ? "The built-in local Supabase key is not available. Start the local Supabase stack and restart FELTUS."
+      : "This project's Supabase anon key could not be read. Reconnect Supabase for this project."), { status: 409, code: "SUPABASE_KEY_UNAVAILABLE" });
+  }
+  const runtime = resolveSupabaseRuntime(record, { anonKey });
+  return {
+    envArgs: supabaseContainerEnvArgs(runtime),
+    relay: { hostname: runtime.relay.hostname, port: runtime.relay.port, env: supabaseRelayEnv(runtime.relay) },
+    redact: runtime.redact
+  };
+}
+
+// The Preview frame's extra CSP connect-src for the project's Supabase (no key needed).
+async function previewSupabaseConnectSources(appId) {
+  try {
+    const app = await loadProjectSetupForRuntime(appId);
+    return app ? supabaseConnectSources(supabaseConnectionSummary(projectSupabaseConnection(app))) : [];
+  } catch {
+    return [];
+  }
+}
+
 async function deliverDatabaseWebhook({ appId, ownerId, webhook, change }) {
   if (!SERVICE_ROLE_KEY || SECRET_ENCRYPTION_KEY.length < 32) {
     throw Object.assign(new Error("Webhook secret storage is unavailable."), { code: "WEBHOOK_SECRET_UNAVAILABLE" });
@@ -2594,6 +2745,43 @@ async function assertCodeRepositoryRoot(appId) {
   return linked.path;
 }
 
+// Development serves each preview on its own origin (<projectId>.preview.localhost) so the app
+// gets clean root-relative paths; hosted deployments keep the same-origin path proxy.
+const PREVIEW_DEDICATED_ORIGIN = !IS_PRODUCTION;
+
+function previewFrameUrl(req, appId) {
+  const dedicated = PREVIEW_DEDICATED_ORIGIN ? previewOriginUrl(appId, { host: req.headers.host, fallbackPort: PORT }) : null;
+  return dedicated || `/api/code/preview/frame?app_id=${encodeURIComponent(appId)}`;
+}
+
+// A request on a project's dedicated preview origin: every path is the project's own, passed
+// to its preview unchanged (no prefix, no HTML rewriting), with the same project authorization
+// and rate limit as the path proxy. Read-only, like the proxy itself.
+async function handlePreviewOriginRequest(req, res, url, appId) {
+  const sendText = (status, text) => {
+    if (res.headersSent) { res.end(); return; }
+    res.removeHeader("X-Frame-Options");
+    res.writeHead(status, previewOriginHeaders({ contentType: "text/plain; charset=utf-8", host: req.headers.host, fallbackPort: PORT }));
+    res.end(text);
+  };
+  // Every failure (authorization lookups and the proxy alike, including timeouts) becomes a
+  // response here; nothing may escape as an unhandled rejection and stop the server.
+  try {
+    const method = String(req.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") return sendText(405, "Preview accepts read-only requests.");
+    const limit = consumeOperationRateLimit(req, "feltus-code-preview-proxy", 1200, 60 * 60 * 1000);
+    if (!limit.allowed) { sendRateLimitResponse(res, limit); return; }
+    const app = await authorizedCodeProject(appId, codePermissionForRequest("/api/code/preview/proxy", "GET"));
+    if (!app) return sendText(404, "Preview not found.");
+    const result = await codePreviewManager(app.id).proxy(app.id, url.pathname, url.search, { rewrite: false });
+    res.removeHeader("X-Frame-Options");
+    res.writeHead(result.status, previewOriginHeaders({ contentType: result.contentType, location: result.location, host: req.headers.host, fallbackPort: PORT }));
+    res.end(method === "HEAD" ? undefined : result.body);
+  } catch (error) {
+    return sendText(error?.status && error.status < 500 ? error.status : 502, error?.status && error.status < 500 ? error.message : "Preview is unavailable.");
+  }
+}
+
 function resetCodePreviewManager(appId) {
   const manager = codePreviewManagers.get(appId);
   codePreviewManagers.delete(appId);
@@ -2610,10 +2798,14 @@ function codePreviewManager(appId) {
         workspaceRoot: CODE_WORKSPACE_ROOT,
         scratchRoot: path.join(CODE_WORKSPACE_ROOT, ".preview-sandboxes"),
         appId,
-        linkedRoot: codeLocalFolders.cachedPath(appId)
+        linkedRoot: codeLocalFolders.cachedPath(appId),
+        dependencyVolumes: codeDependencyVolumes(appId),
+        projectRuntime: () => codeProjectRuntime(appId)
       })
       : null;
-    manager = createPreviewManager({ repoRoot, launchIsolatedPreview });
+    // FELTUS_PREVIEW_READY_TIMEOUT_MS overrides every script's startup limit (5s–10min);
+    // unset keeps each script's default (300s for next dev).
+    manager = createPreviewManager({ repoRoot, launchIsolatedPreview, dependencyVolumes: codeDependencyVolumes(appId), readyTimeoutMs: readyTimeoutFromEnvironment(process.env.FELTUS_PREVIEW_READY_TIMEOUT_MS) });
     codePreviewManagers.set(appId, manager);
   }
   return manager;
@@ -3027,6 +3219,7 @@ async function loadApplicationInfrastructure(app, sourceIdentity) {
     worker.metadata?.infrastructure_outbox === "enabled" &&
     !worker.metadata?.infrastructure_error_code);
   const contract = resolveInfrastructureContract({
+    supabaseLocalAllowed: !IS_PRODUCTION,
     app,
     inputs: { targets, repoLinks, repositories, deployments, observations, models },
     buildWorkerReady,
@@ -3175,6 +3368,12 @@ function createCapturedCodeResponse() {
 }
 
 async function handleFeltusCodeRequest(req, res, url, { internal = false } = {}) {
+  // Next.js chunks and dev-overlay requests from inside a Preview frame (/_next/*, /__nextjs*)
+  // are handled as that preview's proxy requests, with the same authorization and limits.
+  if (!internal) {
+    const previewAssetUrl = previewAssetProxyUrl({ method: req.method, url, headers: req.headers });
+    if (previewAssetUrl) url = previewAssetUrl;
+  }
   if (url.pathname === "/api/code/ui" && req.method === "GET") {
     const html = await fs.promises.readFile(path.join(projectRoot, "src", "feltus-code", "web", "index.html"));
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
@@ -3265,7 +3464,7 @@ async function handleFeltusCodeRequest(req, res, url, { internal = false } = {})
         const linked = await codeLocalFolders.linkedFolder(app.id);
         const exists = linked ? linked.available === true : fs.existsSync(repoRoot);
         let git = { available: false };
-        if (exists) git = await createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT }).gitStatus().then(() => ({ available: true })).catch(() => ({ available: false }));
+        if (exists) git = await createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(appId) }).gitStatus().then(() => ({ available: true })).catch(() => ({ available: false }));
         send(res, 200, {
           ok: true,
           initialized: linked ? exists : exists && git.available,
@@ -3295,7 +3494,7 @@ async function handleFeltusCodeRequest(req, res, url, { internal = false } = {})
           workspaceRoot: CODE_WORKSPACE_ROOT,
           development: developmentSeedEnabled
         });
-        const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
+        const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(appId) });
         const gitStatus = await code.gitStatus();
         if (!gitStatus.ok) throw Object.assign(new Error("The seeded private Git workspace could not be verified."), { code: "CODE_WORKSPACE_VERIFY_FAILED", status: 500 });
         const session = await ensureCodeSession(app, { title: body.title || app.app_name });
@@ -3399,7 +3598,7 @@ async function handleFeltusCodeRequest(req, res, url, { internal = false } = {})
       fs.mkdirSync(CODE_WORKSPACE_ROOT, { recursive: true });
       fs.mkdirSync(repoRoot, { recursive: true });
       await assertNoSymlinkTraversal(CODE_WORKSPACE_ROOT, app.id);
-      const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
+      const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(appId) });
       const initialized = await code.gitInitialize();
       const session = await ensureCodeSession(app, { title: body.title || app.app_name });
       await recordCodeAction(app, session, { actionType: "workspace.initialize", summary: initialized.initialized ? "Initialized private project repository" : "Project repository already initialized" });
@@ -3465,7 +3664,9 @@ async function handleFeltusCodeRequest(req, res, url, { internal = false } = {})
     const session = method === "GET" || route === "/api/code/preview/errors"
       ? null
       : await ensureCodeSession(app, { title: app.app_name });
-    const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
+    // Tasks of a project whose dependencies live only in its volume run in the sandbox.
+    const volumeSandbox = codeValidationSandboxOptions(appId, repoRoot);
+    const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(appId), ...(volumeSandbox.validationSandbox && !volumeSandbox.validationSandboxRequired ? volumeSandbox : {}), projectEnvironment: () => codeProjectRuntime(appId) });
 
     // Browser folder bridge (hosted): upload from / write back to a folder the user granted in
     // their browser. The private workspace stays authoritative for the agent; hashes from the
@@ -3533,7 +3734,7 @@ async function handleFeltusCodeRequest(req, res, url, { internal = false } = {})
           const requestedModel = String(body.model || ai.model);
           const installed = await ai.listModels();
           if (!installed.some(model => model.name === requestedModel)) throw Object.assign(new Error("Selected model is not available on the configured FELTUS AI runtime."), { status: 400, code: "FELTUS_AI_MODEL_NOT_INSTALLED" });
-          const aiHandlers = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, aiGateway: createFeltusCodeAIGateway(ai) });
+          const aiHandlers = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(appId), aiGateway: createFeltusCodeAIGateway(ai) });
           const response = await design.proposeAI({
             prompt: body.prompt,
             base_state_hash: body.base_state_hash,
@@ -3907,7 +4108,7 @@ async function handleFeltusCodeRequest(req, res, url, { internal = false } = {})
       if (!CODE_DEPENDENCY_INSTALL_ENABLED) {
         send(res, 403, { code: "DEPENDENCY_INSTALL_DISABLED", error: "Dependency installation is not enabled for this deployment." }); return true;
       }
-      const installer = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencySandbox: codeDependencySandboxInstance() });
+      const installer = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(appId), dependencySandbox: codeDependencySandboxInstance() });
       const result = await installer.installDependencies({ confirm: body.confirm === true });
       await recordCodeAction(app, session, {
         actionType: "dependencies.install",
@@ -3919,21 +4120,25 @@ async function handleFeltusCodeRequest(req, res, url, { internal = false } = {})
     }
 
     const preview = codePreviewManager(app.id);
+    // Where the Preview iframe loads the app. Every status carries it, so the UI never has to
+    // guess (and never reloads a running frame just because a status refresh arrived).
+    const frameUrl = previewFrameUrl(req, app.id);
+    const withFrameUrl = value => ({ ...value, frame_url: frameUrl });
     if (route === "/api/code/preview/status" && method === "GET") {
-      send(res, 200, { ok: true, preview: preview.status() }); return true;
+      send(res, 200, { ok: true, preview: withFrameUrl(preview.status()) }); return true;
     }
     if (route === "/api/code/preview/heartbeat" && method === "GET") {
-      send(res, 200, { ok: true, preview: preview.heartbeat() }); return true;
+      send(res, 200, { ok: true, preview: withFrameUrl(preview.heartbeat()) }); return true;
     }
     if (route === "/api/code/preview/start" && method === "POST") {
       const result = await preview.start();
       await recordCodeAction(app, session, { actionType: "preview.start", summary: result.status === "dependencies_not_installed" ? "Preview waiting for dependencies to be installed" : `Started project preview with npm run ${result.script}` });
-      send(res, 200, { ok: true, preview: result, frame_url: `/api/code/preview/frame?app_id=${encodeURIComponent(app.id)}` }); return true;
+      send(res, 200, { ok: true, preview: withFrameUrl(result), frame_url: frameUrl }); return true;
     }
     if (route === "/api/code/preview/reload" && method === "POST") {
       const result = await preview.restart();
       await recordCodeAction(app, session, { actionType: "preview.reload", summary: result.status === "dependencies_not_installed" ? "Preview waiting for dependencies to be installed" : `Restarted project preview with npm run ${result.script}` });
-      send(res, 200, { ok: true, preview: result, frame_url: `/api/code/preview/frame?app_id=${encodeURIComponent(app.id)}` }); return true;
+      send(res, 200, { ok: true, preview: withFrameUrl(result), frame_url: frameUrl }); return true;
     }
     if (route === "/api/code/preview/stop" && method === "POST") {
       const result = await preview.stop();
@@ -3949,14 +4154,23 @@ async function handleFeltusCodeRequest(req, res, url, { internal = false } = {})
       const forwardedSearch = new URLSearchParams(url.searchParams);
       forwardedSearch.delete("app_id");
       const result = await preview.proxy(app.id, resourcePath, forwardedSearch.size ? `?${forwardedSearch}` : "");
+      // Only documents need the CSP's extra Supabase origin.
+      const supabaseSources = /text\/html/i.test(result.contentType) ? await previewSupabaseConnectSources(app.id) : [];
       const headers = {
         "Content-Type": result.contentType,
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
-        "Content-Security-Policy": "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline' data:; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self' data:",
-        "Referrer-Policy": "no-referrer"
+        // Preview documents exist to be shown in the FELTUS CODE iframe: only same-origin
+        // framing is allowed (the global default for every other route stays DENY).
+        "X-Frame-Options": "SAMEORIGIN",
+        // connect-src also allows exactly the project's registered Supabase origin (http + ws).
+        "Content-Security-Policy": `default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline' data:; img-src 'self' data: blob:; connect-src ${["'self'", "ws:", "wss:", ...supabaseSources].join(" ")}; font-src 'self' data:; frame-ancestors 'self'`,
+        // same-origin: the frame's own /_next/* requests name their preview (see
+        // preview-asset-routing.mjs); nothing is ever sent to another origin.
+        "Referrer-Policy": "same-origin"
       };
       if (result.location) headers.Location = result.location;
+      if (/text\/html/i.test(result.contentType)) headers["Set-Cookie"] = previewAppCookie(app.id);
       res.writeHead(result.status, headers);
       res.end(result.body);
       return true;
@@ -4301,7 +4515,7 @@ async function handleFeltusCodeRequest(req, res, url, { internal = false } = {})
       // and is reported explicitly when it could not run.
       const applyWarnings = [];
       if (applyRecord && selectedIds.length < (body.change_set?.operations?.length || 0)) {
-        const validationHandlers = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, ...codeValidationSandboxOptions() });
+        const validationHandlers = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(appId), ...codeValidationSandboxOptions(appId, repoRoot), projectEnvironment: () => codeProjectRuntime(appId) });
         const catalog = await validationHandlers.listTasks();
         const usable = (catalog.tasks || []).filter(task => !["git-status", "git-diff"].includes(task));
         const executionTask = [...(applyRecord.result?.validations || [])].reverse().map(entry => entry.task).find(task => usable.includes(task));
@@ -4417,7 +4631,7 @@ async function handleFeltusCodeRequest(req, res, url, { internal = false } = {})
         send(res, 400, { code: "INVALID_CONTEXT_REFERENCE", error: "Context references must name a project-relative file, folder, or codebase." }); return true;
       }
       if (route.endsWith("/productionize")) {
-        const productionCode = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
+        const productionCode = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(appId) });
         const overview = await productionCode.productionizationOverview({ applicationId: app.id });
         if (overview.result.classification?.productionization_safe !== true || overview.result.classification_status !== "CLASSIFIED") {
           send(res, 409, { code: "PRODUCTIONIZATION_BLOCKED", error: "This repository is not a safe single-stack productionization target.", classification: overview.result.classification });
@@ -4464,7 +4678,7 @@ async function handleFeltusCodeRequest(req, res, url, { internal = false } = {})
         thread_history: threadHistory
       });
       const aiGateway = createFeltusCodeAIGateway(ai);
-      const handlers = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, aiGateway, ...(studioAgentRoute ? codeValidationSandboxOptions() : {}) });
+      const handlers = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(appId), aiGateway, ...(studioAgentRoute ? { ...codeValidationSandboxOptions(appId, repoRoot), projectEnvironment: () => codeProjectRuntime(appId) } : {}) });
       let result;
       let actionType;
       if (route.endsWith("/architect")) {
@@ -4647,7 +4861,7 @@ async function handleFeltusCodeRequest(req, res, url, { internal = false } = {})
       const { routeModel } = await import("./lib/feltus-ai-router.js");
       const requestedModel = routeModel({ installedModels: installed, defaultModel: ai.model, capability: "coding", requestedModel: String(body.model || "") }).model;
       if (!installed.some(model => model.name === requestedModel)) { send(res, 400, { code: "FELTUS_AI_MODEL_NOT_INSTALLED", error: "Selected model is not available on the configured FELTUS AI runtime." }); return true; }
-      const handlers = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, aiGateway: createFeltusCodeAIGateway(ai) });
+      const handlers = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(appId), aiGateway: createFeltusCodeAIGateway(ai) });
       const streamingPlan = route === "/api/code/ai/plan/stream";
       const actionType = route.includes("/plan") ? "ai.plan" : route.endsWith("/agent") ? "ai.agent" : "ai.edit.propose";
       try {
@@ -5096,6 +5310,18 @@ async function handleInternalApplicationCleanup(req, res) {
       code: /^[A-Z0-9_]{1,64}$/.test(String(error?.code || "")) ? error.code : "APP_CLEANUP_FILES_FAILED"
     });
   }
+  // The project's dependency volumes go with it. Preview is stopped first so no container still
+  // mounts them; a volume Docker cannot remove yet fails this step so cleanup retries.
+  try {
+    await resetCodePreviewManager(appId);
+    await codeDependencyVolumes(appId).removeAll();
+    codeDependencyVolumeServices.delete(String(appId).toLowerCase());
+  } catch (error) {
+    return send(res, 503, {
+      error: "Application dependency volumes could not be removed yet. Cleanup will retry.",
+      code: /^[A-Z0-9_]{1,64}$/.test(String(error?.code || "")) ? error.code : "APP_CLEANUP_DEPENDENCY_VOLUMES_FAILED"
+    });
+  }
   const files = await serviceRequest("/rest/v1/rpc/feltus_mark_application_files_removed", {
     method: "POST", body: { p_app_id: appId, p_request_id: requestId }
   });
@@ -5136,7 +5362,7 @@ async function loadProjectContextMap({ organizationId, appId, app }) {
     });
   }
 
-  const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
+  const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(appId) });
   const indexed = await code.repoIndex();
   return indexed.files;
 }
@@ -5167,6 +5393,11 @@ async function loadAIProjectContextMap(appId, policy) {
 const handleApplicationStateApi = createApplicationStateHandler({
   tableRequest,
   serviceRequest,
+  supabaseConnection: {
+    allowLocal: SUPABASE_LOCAL_ALLOWED,
+    setSecret: setProjectSecretValue,
+    deleteSecret: deleteProjectSecretValue
+  },
   readBody,
   getUser: () => activeSession()?.user || null,
   prepareGeneratedAppAuth,
@@ -5181,7 +5412,7 @@ const handleApplicationStateApi = createApplicationStateHandler({
   validateReconciliation: async ({ applicationId, sourceCommit, sourceCheckpointId }) => {
     const repoRoot = codeRepositoryRoot(applicationId);
     if (!fs.existsSync(repoRoot)) return { ready_for_release: false, reason: "Initialize the project code workspace to validate the observed source checkpoint." };
-    const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
+    const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(applicationId) });
     const [head, status] = await Promise.all([code.gitHead(), code.gitStatus()]);
     const expected = String(sourceCommit || "").toLowerCase();
     if (!/^[0-9a-f]{40,64}$/.test(expected) || head.commit.toLowerCase() !== expected) {
@@ -5226,7 +5457,7 @@ const handleApplicationStateApi = createApplicationStateHandler({
       };
     }
     try {
-      const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
+      const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(app.id) });
       const [current, actions] = await Promise.all([
         releaseReadinessCurrentContext({ app, code }),
         loadCodeActivity(app.id, 100)
@@ -5276,7 +5507,7 @@ const handleApplicationStateApi = createApplicationStateHandler({
     const repoRoot = codeRepositoryRoot(app.id);
     if (!fs.existsSync(repoRoot)) return { ready_for_release: false, reason: "Initialize the project code workspace and evaluate release readiness before building." };
     try {
-      const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
+      const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(appId) });
       const [current, actions] = await Promise.all([
         releaseReadinessCurrentContext({ app, code }),
         loadCodeActivity(app.id, 100)
@@ -5317,7 +5548,7 @@ const handleApplicationStateApi = createApplicationStateHandler({
   loadCodeWorkspaceSource: async ({ appId }) => {
     const repoRoot = codeRepositoryRoot(appId);
     if (!fs.existsSync(repoRoot)) return { available: false, clean: false, commit: null };
-    const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT });
+    const code = createFeltusCodeHandlers({ repoRoot, validationTempRoot: CODE_VALIDATION_TEMP_ROOT, dependencyVolumes: codeDependencyVolumes(appId) });
     const [head, status] = await Promise.all([code.gitHead(), code.gitStatus()]);
     const statusLines = String(status.stdout || "").split(/\r?\n/);
     const branchLine = statusLines[0] || "";
@@ -5338,6 +5569,45 @@ const handleAppBackupApi = createAppBackupHandler({
   serviceRequest,
   getUser: () => activeSession()?.user || null,
   authorizeApp: appId => authorizedProject(appId, { activeOnly: true })
+});
+
+// FELTUS Chat page (/chat) and its two static assets. Served only after the sign-in check.
+const FELTUS_CHAT_ASSETS = Object.freeze({
+  "feltus-chat.css": "text/css; charset=utf-8",
+  "feltus-chat.js": "text/javascript; charset=utf-8"
+});
+function isFeltusChatPageRequest(req, url) {
+  return ["GET", "HEAD"].includes(String(req.method || "GET").toUpperCase()) &&
+    (url.pathname === "/chat" || url.pathname === "/chat/" || url.pathname.startsWith("/chat-assets/"));
+}
+async function serveFeltusChatPage(req, res, url) {
+  if (!isFeltusChatPageRequest(req, url)) return false;
+  const asset = url.pathname.startsWith("/chat-assets/") ? url.pathname.slice("/chat-assets/".length) : null;
+  if (asset !== null && !Object.hasOwn(FELTUS_CHAT_ASSETS, asset)) {
+    send(res, 404, { error: "Chat asset not found." });
+    return true;
+  }
+  const file = path.join(projectRoot, "src", "feltus-chat", "web", asset || "index.html");
+  const content = await fs.promises.readFile(file);
+  res.writeHead(200, {
+    "Content-Type": asset ? FELTUS_CHAT_ASSETS[asset] : "text/html; charset=utf-8",
+    "Cache-Control": asset ? "no-cache" : "no-store",
+    "X-Content-Type-Options": "nosniff"
+  });
+  res.end(String(req.method).toUpperCase() === "HEAD" ? undefined : content);
+  return true;
+}
+
+// FELTUS Chat (/api/chat): standalone, owner-only conversations. Data access runs as the
+// signed-in user so the feltus_chat_* RLS policies apply; AI replies share FELTUS AI policy.
+const handleFeltusChatApi = createFeltusChatHandler({
+  tableRequest,
+  readBody,
+  send,
+  getUser: () => activeSession()?.user || null,
+  createAI: async () => (await createConfiguredAI()).ai,
+  consumeRateLimit: consumeOperationRateLimit,
+  aiRateLimit: FELTUS_CODE_AI_RATE_LIMIT
 });
 
 const handleGithubApi = createGithubApiHandler({
@@ -6756,6 +7026,15 @@ async function handleHttpRequest(req, res) {
             String(req.method || "GET").toUpperCase()
           );
         const requestUrl = new URL(req.url, `http://${HOST}:${PORT}`);
+
+        // A project's dedicated preview origin (development): handled before any FELTUS route
+        // or origin check, so the app's own "/", "/api/..." and "/_next/..." paths all reach the
+        // app. It only ever serves read-only (GET/HEAD) preview responses, never FELTUS routes.
+        const previewOriginApp = PREVIEW_DEDICATED_ORIGIN ? previewAppFromHost(req.headers.host) : null;
+        if (previewOriginApp) {
+          return await handlePreviewOriginRequest(req, res, requestUrl, previewOriginApp);
+        }
+
         const isSignedGithubWebhook = /^\/api\/github\/webhooks\/[0-9a-f-]{36}$/i.test(requestUrl.pathname);
         const isInternalApplicationCleanup = requestUrl.pathname === "/api/internal/application-cleanup";
 
@@ -6789,7 +7068,9 @@ async function handleHttpRequest(req, res) {
           res.setHeader("X-Frame-Options", "SAMEORIGIN");
           res.setHeader(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'" +
+              // Development previews load from each project's own origin (preview-origin.mjs).
+              (PREVIEW_DEDICATED_ORIGIN ? "; frame-src 'self' http://*.preview.localhost:*" : "")
           );
         }
 
@@ -7285,12 +7566,22 @@ async function handleHttpRequest(req, res) {
           : devSession;
 
         if (IS_PRODUCTION && !session) {
+          // The chat page sends a signed-out visitor to sign in instead of showing raw JSON.
+          if (isFeltusChatPageRequest(req, url)) {
+            res.writeHead(302, { Location: "/", "Cache-Control": "no-store" });
+            res.end();
+            return;
+          }
           return send(res, 401, {
             error: "Authentication required."
           });
         }
 
         setActiveSession(session);
+
+        if (await serveFeltusChatPage(req, res, url)) {
+          return;
+        }
 
         if (url.pathname.startsWith("/api/") && !url.pathname.startsWith("/api/auth/")) {
           const organizationId = sessionOrganizationId(session);
@@ -7301,6 +7592,10 @@ async function handleHttpRequest(req, res) {
         }
 
         if (await handleFeltusCodeRequest(req, res, url)) {
+          return;
+        }
+
+        if (await handleFeltusChatApi(req, res, url)) {
           return;
         }
 
@@ -8930,14 +9225,11 @@ async function handleHttpRequest(req, res) {
           if (req.method === "DELETE") {
             const name = String(url.searchParams.get("name") || "").trim().toUpperCase();
             if (!name) return send(res, 400, { error: "Secret name is required." });
-            const result = await serviceRequest(
-              "/rest/v1/feltus_project_secrets" +
-                "?app_id=eq." + encodeURIComponent(app.id) +
-                "&owner_id=eq." + encodeURIComponent(ownerId) +
-                "&name=eq." + encodeURIComponent(name),
-              { method: "DELETE" }
-            );
-            return send(res, result.status, { deleted: result.status >= 200 && result.status < 300 });
+            const result = await deleteProjectSecretRow(app.id, ownerId, name);
+            if (!result.ok) {
+              return send(res, result.code === "SECRET_DELETE_UNAVAILABLE" ? 503 : 502, { error: "Secret could not be deleted.", code: result.code });
+            }
+            return send(res, 200, { deleted: result.deleted });
           }
           const name = String(body.name || "").trim().toUpperCase();
           const value = String(body.value || "");

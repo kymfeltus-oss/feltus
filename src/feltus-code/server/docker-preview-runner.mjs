@@ -6,7 +6,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { assertNoSymlinkTraversal, isSensitivePath, normalizeRelativePath, redactSecrets } from "./security.mjs";
 import { SANDBOX_NPM_GLOBALCONFIG, SANDBOX_NPM_USERCONFIG, dependenciesNotInstalledError, inspectDependencies } from "./task-runner.mjs";
-import { STATIC_PREVIEW_ROOTS, frameworkPreviewArgSets, matchFrameworkPreviewScript, normalizeScriptValue } from "./preview-scripts.mjs";
+import { DEFAULT_PREVIEW_MEMORY, STATIC_PREVIEW_ROOTS, frameworkPreviewEntries, matchFrameworkPreviewScript, normalizeScriptValue } from "./preview-scripts.mjs";
 
 const DEFAULT_IMAGE = "node:22-alpine";
 const IMAGE_PATTERN = /^node:22(?:\.[0-9]+)?-alpine[\w.-]*(?:@sha256:[a-f0-9]{64})?$/i;
@@ -71,7 +71,9 @@ const server = http.createServer((incoming, outgoing) => {
 
   request.once("error", () => {
     if (!outgoing.headersSent) {
-      outgoing.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
+      // Marks the proxy's own answer (the app is not listening yet). Upstream headers are
+      // allowlisted above, so the project can never send this header itself.
+      outgoing.writeHead(502, { "content-type": "text/plain; charset=utf-8", "x-feltus-preview-proxy": "upstream-unavailable" });
     }
     outgoing.end("Preview is starting or has stopped.");
   });
@@ -84,6 +86,23 @@ server.on("upgrade", (_request, socket) => {
 });
 
 server.listen(port, "0.0.0.0");
+
+// Optional relay to exactly one registered address (the project's Supabase). The app container
+// has no outbound network; its /etc/hosts maps that one hostname to this container.
+const relayPort = Number(process.env.FELTUS_RELAY_LISTEN_PORT || 0);
+if (relayPort) {
+  const net = require("node:net");
+  const relayHost = process.env.FELTUS_RELAY_UPSTREAM_HOST;
+  const relayUpstreamPort = Number(process.env.FELTUS_RELAY_UPSTREAM_PORT);
+  net.createServer(client => {
+    const upstream = net.connect(relayUpstreamPort, relayHost);
+    const close = () => { client.destroy(); upstream.destroy(); };
+    client.on("error", close);
+    upstream.on("error", close);
+    client.pipe(upstream);
+    upstream.pipe(client);
+  }).listen(relayPort, "0.0.0.0");
+}
 `;
 
 const STATIC_PREVIEW_SCRIPT = `
@@ -261,9 +280,9 @@ function assertAllowedCommand(request) {
   }
 
   if (command === "npm") {
-    for (const previewArgs of frameworkPreviewArgSets(scriptName, expectedPort)) {
-      const expected = ["run", scriptName, "--ignore-scripts", "--", ...previewArgs];
-      if (JSON.stringify(args) === JSON.stringify(expected)) return { command, args: expected };
+    for (const framework of frameworkPreviewEntries(scriptName)) {
+      const expected = ["run", scriptName, "--ignore-scripts", "--", ...framework.previewArgs(expectedPort)];
+      if (JSON.stringify(args) === JSON.stringify(expected)) return { command, args: expected, memory: framework.memory };
     }
   }
   if (command === "node" && scriptName === "dev" && args.length === 1) {
@@ -320,7 +339,7 @@ async function assertSnapshotScript(snapshot, request, runSpec) {
     const framework = matchFrameworkPreviewScript(scriptName, scriptValue);
     if (framework) {
       const expected = ["run", scriptName, "--ignore-scripts", "--", ...framework.previewArgs(port)];
-      valid = JSON.stringify(runSpec.args) === JSON.stringify(expected);
+      valid = JSON.stringify(runSpec.args) === JSON.stringify(expected) && runSpec.memory === framework.memory;
     }
   }
   if (!valid) throw runnerError("This project's preview command is not on the safe list.", "PREVIEW_COMMAND_UNSUPPORTED", 409);
@@ -429,12 +448,25 @@ async function createWorkspaceSnapshot({ repoRoot, workspaceRoot, scratchRoot, t
   }
 }
 
-// The project's own node_modules, bind-mounted read-only at /workspace/node_modules so large
-// installs never count against the snapshot limits and Preview can never modify them. Only a
-// real directory inside the project qualifies; a link is ignored. Vite writes its dependency
-// cache under node_modules/.vite, so that one path gets a container-private tmpfs.
-async function previewDependencyMount({ repoRoot, snapshot, runSpec }) {
+const VITE_CACHE_TMPFS = ["--mount", "type=tmpfs,destination=/workspace/node_modules/.vite,tmpfs-size=268435456"];
+
+// Installed dependencies mounted read-only at /workspace/node_modules, so large installs never
+// count against the snapshot limits and Preview can never modify them. Preferred: the project's
+// dependency volume (a native Docker filesystem, far faster than a host bind mount on Docker
+// Desktop), verified to exist first. Otherwise the project's own node_modules; only a real
+// directory inside the project qualifies, a link is ignored. Vite writes its dependency cache
+// under node_modules/.vite, so that one path gets a container-private tmpfs.
+async function previewDependencyMount({ repoRoot, snapshot, runSpec, dependencyVolumes = null }) {
   if (runSpec.staticRoot) return [];
+  const volume = await dependencyVolumes?.usableVolume?.(repoRoot);
+  if (volume) {
+    await fs.mkdir(path.join(snapshot, "node_modules"), { mode: 0o700 });
+    // The volume was finalized with an empty .vite directory to mount the cache over.
+    return [
+      "--mount", `type=volume,source=${volume},target=/workspace/node_modules,readonly`,
+      ...(runSpec.command === "npm" ? VITE_CACHE_TMPFS : [])
+    ];
+  }
   const source = path.join(repoRoot, "node_modules");
   const stat = await fs.lstat(source).catch(() => null);
   if (!stat?.isDirectory() || stat.isSymbolicLink()) return [];
@@ -448,7 +480,7 @@ async function previewDependencyMount({ repoRoot, snapshot, runSpec }) {
     if (cacheStat?.isSymbolicLink()) return args;
     if (!cacheStat) await fs.mkdir(viteCache).catch(() => {});
     if ((await fs.lstat(viteCache).catch(() => null))?.isDirectory()) {
-      args.push("--mount", "type=tmpfs,destination=/workspace/node_modules/.vite,tmpfs-size=268435456");
+      args.push(...VITE_CACHE_TMPFS);
     }
   }
   return args;
@@ -516,7 +548,15 @@ async function cleanupPreviewResources({ appName, proxyName, networkName, proxyN
   await removeWorkspaceSnapshot(snapshot, scratchRoot);
 }
 
-function createPreviewMonitor({ appName, proxyName, networkName, proxyNetworkName, snapshot, scratchRoot, dockerCommand, spawnImpl }) {
+// Removes the project's injected credential values (e.g. a Supabase anon key echoed by the app)
+// from Preview output before anyone sees it.
+function redactValues(text, values) {
+  let output = String(text);
+  for (const value of values) if (value.length >= 8) output = output.split(value).join("[REDACTED PROJECT CREDENTIAL]");
+  return output;
+}
+
+function createPreviewMonitor({ appName, proxyName, networkName, proxyNetworkName, snapshot, scratchRoot, dockerCommand, spawnImpl, redact = [] }) {
   const monitor = new PreviewMonitor();
   const logs = spawnImpl(dockerCommand, ["logs", "--follow", "--tail", "200", appName], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   const waitProcess = spawnImpl(dockerCommand, ["wait", appName], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
@@ -529,8 +569,9 @@ function createPreviewMonitor({ appName, proxyName, networkName, proxyNetworkNam
     }
     return cleanupPromise;
   };
-  logs.stdout?.on("data", chunk => monitor.stdout.write(chunk));
-  logs.stderr?.on("data", chunk => monitor.stderr.write(chunk));
+  const shown = chunk => (redact.length ? redactValues(chunk, redact) : chunk);
+  logs.stdout?.on("data", chunk => monitor.stdout.write(shown(chunk)));
+  logs.stderr?.on("data", chunk => monitor.stderr.write(shown(chunk)));
   logs.once("error", error => {
     monitor.reportError(runnerError(`Preview output could not be read: ${redactSecrets(error.message)}`));
     void cleanup().finally(() => monitor.reportClose(1));
@@ -566,6 +607,39 @@ function createPreviewMonitor({ appName, proxyName, networkName, proxyNetworkNam
   return monitor;
 }
 
+const RUNTIME_ENV_NAMES = new Set(["NEXT_PUBLIC_SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_ANON_KEY"]);
+const RUNTIME_RELAY_ENV_NAMES = ["FELTUS_RELAY_LISTEN_PORT", "FELTUS_RELAY_UPSTREAM_HOST", "FELTUS_RELAY_UPSTREAM_PORT"];
+
+// Re-checks the project runtime the server resolved: only the public Supabase variables, one
+// relay address, and plain values. Anything else refuses the launch.
+function validatedProjectRuntime(runtime, previewPort) {
+  if (runtime == null) return null;
+  const invalid = () => runnerError("This project's registered runtime connection is invalid.", "PREVIEW_RUNTIME_CONFIG_INVALID", 409);
+  const envArgs = Array.isArray(runtime.envArgs) ? runtime.envArgs : [];
+  if (envArgs.length % 2) throw invalid();
+  const seen = new Set();
+  for (let index = 0; index < envArgs.length; index += 2) {
+    const pair = envArgs[index + 1];
+    const name = typeof pair === "string" ? pair.slice(0, pair.indexOf("=")) : "";
+    if (envArgs[index] !== "--env" || !RUNTIME_ENV_NAMES.has(name) || seen.has(name) ||
+        pair.length > 4200 || /[\u0000-\u001f\u007f]/.test(pair)) throw invalid();
+    seen.add(name);
+  }
+  let relay = null;
+  if (runtime.relay) {
+    const { hostname, port, env = {} } = runtime.relay;
+    if (typeof hostname !== "string" || !/^[a-z0-9.-]{1,253}$/.test(hostname) || hostname.startsWith(".") ||
+        !Number.isInteger(port) || port < 1 || port > 65535 || port === previewPort ||
+        Object.keys(env).sort().join() !== [...RUNTIME_RELAY_ENV_NAMES].sort().join() ||
+        env.FELTUS_RELAY_LISTEN_PORT !== String(port) ||
+        !/^[a-z0-9.-]{1,253}$/.test(String(env.FELTUS_RELAY_UPSTREAM_HOST)) ||
+        !/^\d{1,5}$/.test(String(env.FELTUS_RELAY_UPSTREAM_PORT))) throw invalid();
+    relay = { hostname, port, env };
+  }
+  const redact = Array.isArray(runtime.redact) ? runtime.redact.filter(value => typeof value === "string") : [];
+  return { envArgs, relay, redact };
+}
+
 export function createDockerPreviewLauncher({
   workspaceRoot,
   scratchRoot = workspaceRoot ? path.join(path.resolve(workspaceRoot), ".preview-sandboxes") : null,
@@ -573,7 +647,11 @@ export function createDockerPreviewLauncher({
   linkedRoot = null,
   dockerCommand = "docker",
   image = DEFAULT_IMAGE,
-  spawnImpl = spawn
+  spawnImpl = spawn,
+  dependencyVolumes = null,
+  // async () => null | { envArgs, relay: { hostname, port, env }, redact }: the project's
+  // registered runtime connection (built by the server from its Supabase connection).
+  projectRuntime = null
 } = {}) {
   if (!workspaceRoot || !appId) throw new TypeError("Docker preview runner requires a workspace root and project ID.");
   if (!IMAGE_PATTERN.test(image)) throw new TypeError("Preview image must be an official Node 22 Alpine image reference.");
@@ -603,7 +681,7 @@ export function createDockerPreviewLauncher({
     // Runtime previews resolve packages from node_modules; without them the container would
     // only crash. Refuse before any Docker resource is created.
     if (!runSpec.staticRoot) {
-      const dependencies = inspectDependencies(repoRoot);
+      const dependencies = inspectDependencies(repoRoot, { dependencyVolumes });
       if (dependencies.missing) throw dependenciesNotInstalledError("preview", dependencies);
     }
     const entry = runSpec.command === "node" && !runSpec.staticRoot ? runSpec.args[0] : null;
@@ -620,14 +698,25 @@ export function createDockerPreviewLauncher({
     const proxyNetworkName = `feltus-preview-front-${token}`;
     const snapshot = await createWorkspaceSnapshot({ repoRoot, workspaceRoot, scratchRoot, token });
     let dependencyMountArgs = [];
+    let runtime = null;
     try {
       await assertSnapshotScript(snapshot, request, runSpec);
-      dependencyMountArgs = await previewDependencyMount({ repoRoot, snapshot, runSpec });
+      dependencyMountArgs = await previewDependencyMount({ repoRoot, snapshot, runSpec, dependencyVolumes });
+      runtime = runSpec.staticRoot ? null : validatedProjectRuntime(projectRuntime ? await projectRuntime() : null, request.port);
+      if (!runSpec.staticRoot && !dependencyMountArgs.length) {
+        // The recorded volume is gone (now forgotten) and the project has no node_modules.
+        const dependencies = inspectDependencies(repoRoot, { dependencyVolumes });
+        if (dependencies.missing) throw dependenciesNotInstalledError("preview", dependencies);
+      }
     } catch (error) {
       await removeWorkspaceSnapshot(snapshot, scratchRoot);
       throw error;
     }
     const label = "com.feltus.preview.managed=true";
+    // Hosts that frameworks fetch from during development startup (Next.js Google Fonts).
+    const PREVIEW_UNREACHABLE_HOSTS = ["fonts.googleapis.com", "fonts.gstatic.com"];
+    // Fixed per framework by the allowlist (never taken from the request): Next.js gets 1024m.
+    const memory = runSpec.memory || DEFAULT_PREVIEW_MEMORY;
     const env = {
       HOME: "/tmp/feltus-preview-home",
       NODE_ENV: "development",
@@ -637,6 +726,8 @@ export function createDockerPreviewLauncher({
       PORT: String(request.port),
       BROWSER: "none",
       FELTUS_PREVIEW: "1",
+      // The sandbox has no outside network; skip Next.js's phone-home attempts.
+      NEXT_TELEMETRY_DISABLED: "1",
       FELTUS_STATIC_ROOT: runSpec.staticRoot || "",
       TMPDIR: "/tmp",
       TEMP: "/tmp",
@@ -656,6 +747,49 @@ export function createDockerPreviewLauncher({
       ], { spawnImpl });
       if (frontNetwork.code !== 0) throw runnerError(`The local Preview connection could not be created. ${frontNetwork.stderr || frontNetwork.stdout}`);
 
+      // With a registered runtime relay the proxy starts first: the app's /etc/hosts maps the one
+      // relayed hostname to the proxy's address on the isolated network.
+      const startProxy = async () => {
+        const proxyArgs = [
+          "run", "--detach", "--init", "--name", proxyName,
+          "--label", label,
+          "--label", `com.feltus.preview.app-id=${appId}`,
+          "--label", "com.feltus.preview.role=connection",
+          "--network", proxyNetworkName,
+          "--cpus", "0.25",
+          "--memory", "128m",
+          "--memory-swap", "128m",
+          "--pids-limit", "32",
+          "--security-opt", "no-new-privileges:true",
+          "--cap-drop", "ALL",
+          "--read-only",
+          "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m",
+          "--user", "1000:1000",
+          // Lets the relay reach a Supabase on the Docker host (host-gateway works on Linux too).
+          ...(runtime?.relay ? ["--add-host", "host.docker.internal:host-gateway"] : []),
+          "--publish", `127.0.0.1:${request.port}:${request.port}/tcp`,
+          "--env", `PORT=${request.port}`,
+          "--env", `FELTUS_UPSTREAM_HOST=${containerName}`,
+          "--env", `FELTUS_UPSTREAM_PORT=${request.port}`,
+          ...Object.entries(runtime?.relay?.env || {}).flatMap(([key, value]) => ["--env", `${key}=${value}`]),
+          image, "node", "-e", PREVIEW_PROXY_SCRIPT
+        ];
+        const proxyContainer = await runDocker(dockerCommand, proxyArgs, { spawnImpl });
+        if (proxyContainer.code !== 0) throw runnerError(`The local Preview connection could not start. ${proxyContainer.stderr || proxyContainer.stdout}`);
+        const joined = await runDocker(dockerCommand, ["network", "connect", networkName, proxyName], { spawnImpl });
+        if (joined.code !== 0) throw runnerError(`The local Preview connection could not join the isolated app network. ${joined.stderr || joined.stdout}`);
+      };
+      let relayHostArgs = [];
+      if (runtime?.relay) {
+        await startProxy();
+        const inspected = await runDocker(dockerCommand, ["inspect", "--format", `{{ (index .NetworkSettings.Networks "${networkName}").IPAddress }}`, proxyName], { spawnImpl });
+        const relayAddress = inspected.stdout.trim();
+        if (inspected.code !== 0 || !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(relayAddress)) {
+          throw runnerError("The Preview connection relay address could not be read.");
+        }
+        relayHostArgs = ["--add-host", `${runtime.relay.hostname}:${relayAddress}`];
+      }
+
       const appArgs = [
         "run", "--detach", "--init", "--name", containerName,
         "--label", label,
@@ -663,8 +797,8 @@ export function createDockerPreviewLauncher({
         "--label", "com.feltus.preview.role=app",
         "--network", networkName,
         "--cpus", "1",
-        "--memory", "512m",
-        "--memory-swap", "512m",
+        "--memory", memory,
+        "--memory-swap", memory,
         "--pids-limit", "128",
         "--security-opt", "no-new-privileges:true",
         "--cap-drop", "ALL",
@@ -673,38 +807,21 @@ export function createDockerPreviewLauncher({
         "--user", "1000:1000",
         "--workdir", "/workspace",
         "--mount", `type=bind,source=${snapshot},target=/workspace`,
-        ...dependencyMountArgs
+        ...dependencyMountArgs,
+        // The app network has no outside access, so a download such as next/font/google's
+        // would hang until it times out (and blow the startup limit). Pointing those hosts at
+        // the container's own loopback makes the attempt fail at once, so the framework falls
+        // back immediately. This only shortens a failure; it grants no network access.
+        ...PREVIEW_UNREACHABLE_HOSTS.flatMap(host => ["--add-host", `${host}:127.0.0.1`]),
+        ...relayHostArgs
       ];
       for (const [key, value] of Object.entries(env)) appArgs.push("--env", `${key}=${value}`);
+      // The project's public runtime variables (never written to project files).
+      appArgs.push(...(runtime?.envArgs || []));
       appArgs.push(image, runSpec.command, ...runSpec.args);
       const appContainer = await runDocker(dockerCommand, appArgs, { spawnImpl });
-      if (appContainer.code !== 0) throw runnerError(`The isolated project container could not start. ${appContainer.stderr || appContainer.stdout}`);
-
-      const proxyArgs = [
-        "run", "--detach", "--init", "--name", proxyName,
-        "--label", label,
-        "--label", `com.feltus.preview.app-id=${appId}`,
-        "--label", "com.feltus.preview.role=connection",
-        "--network", proxyNetworkName,
-        "--cpus", "0.25",
-        "--memory", "128m",
-        "--memory-swap", "128m",
-        "--pids-limit", "32",
-        "--security-opt", "no-new-privileges:true",
-        "--cap-drop", "ALL",
-        "--read-only",
-        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m",
-        "--user", "1000:1000",
-        "--publish", `127.0.0.1:${request.port}:${request.port}/tcp`,
-        "--env", `PORT=${request.port}`,
-        "--env", `FELTUS_UPSTREAM_HOST=${containerName}`,
-        "--env", `FELTUS_UPSTREAM_PORT=${request.port}`,
-        image, "node", "-e", PREVIEW_PROXY_SCRIPT
-      ];
-      const proxyContainer = await runDocker(dockerCommand, proxyArgs, { spawnImpl });
-      if (proxyContainer.code !== 0) throw runnerError(`The local Preview connection could not start. ${proxyContainer.stderr || proxyContainer.stdout}`);
-      const joined = await runDocker(dockerCommand, ["network", "connect", networkName, proxyName], { spawnImpl });
-      if (joined.code !== 0) throw runnerError(`The local Preview connection could not join the isolated app network. ${joined.stderr || joined.stdout}`);
+      if (appContainer.code !== 0) throw runnerError(`The isolated project container could not start. ${redactValues(appContainer.stderr || appContainer.stdout, runtime?.redact || [])}`);
+      if (!runtime?.relay) await startProxy();
 
       const child = createPreviewMonitor({
         appName: containerName,
@@ -714,7 +831,8 @@ export function createDockerPreviewLauncher({
         snapshot,
         scratchRoot,
         dockerCommand,
-        spawnImpl
+        spawnImpl,
+        redact: runtime?.redact || []
       });
       return { child, port: request.port, isolated: true, containerName, proxyName, networkName, proxyNetworkName, snapshot };
     } catch (error) {

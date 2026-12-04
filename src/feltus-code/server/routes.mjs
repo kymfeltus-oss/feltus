@@ -78,7 +78,7 @@ export async function aggregateCodeBootstrap(load, { sections = CODE_BOOTSTRAP_S
  * - resolve repoRoot server-side from an authorized project
  * - never accept an absolute repo path from the browser
  */
-export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, validationTempRoot, validationSandbox = null, validationSandboxRequired = false, dependencySandbox = null }) {
+export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, validationTempRoot, validationSandbox = null, validationSandboxRequired = false, dependencySandbox = null, dependencyVolumes = null, projectEnvironment = null }) {
   const files = createFileTools({ repoRoot });
   const git = createGitTools({ repoRoot });
   const tasks = createTaskRunner({
@@ -87,7 +87,9 @@ export function createFeltusCodeHandlers({ repoRoot, aiGateway, approvedTasks, v
     validationTempRoot,
     sandbox: validationSandbox,
     sandboxRequired: validationSandboxRequired,
-    installSandbox: dependencySandbox
+    installSandbox: dependencySandbox,
+    dependencyVolumes,
+    projectEnvironment
   });
   let agent = null;
   const getAgent = () => {

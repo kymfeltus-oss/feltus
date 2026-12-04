@@ -25,6 +25,7 @@ import {
   serializeApplicationBlueprint
 } from "./feltus-application-state.js";
 import { deserializeDesignStateFromSetupData } from "./feltus-design-state-storage.js";
+import { normalizeSupabaseConnection, prepareSupabaseConnection, supabaseConnectionSummary } from "./feltus-supabase-connection.js";
 import { executeDeclarativeAppFunction } from "./feltus-generated-app-auth.js";
 import {
   createDay2ReconciliationManifest,
@@ -751,7 +752,7 @@ export function resolveApplicationLineage({
   };
 }
 
-export function createApplicationStateHandler({ tableRequest, serviceRequest, readBody, getUser, authorizeApp = null, validateReconciliation = null, recordReconciliation = null, findReconciliationRun = null, reconciliationContext = null, releaseReadiness = null, loadSourceEvidence = null, loadCodeWorkspaceSource = null, loadProjectContextMap = null, verifyRemoteSource = null, prepareGeneratedAppAuth = null, generatedAppAuthReady = null, observeEndpoint = observePublicHttpEndpoint, validateDomain = validatePublicFqdn, dispatchWebhook = null }) {
+export function createApplicationStateHandler({ tableRequest, serviceRequest, readBody, getUser, authorizeApp = null, validateReconciliation = null, recordReconciliation = null, findReconciliationRun = null, reconciliationContext = null, releaseReadiness = null, loadSourceEvidence = null, loadCodeWorkspaceSource = null, loadProjectContextMap = null, verifyRemoteSource = null, prepareGeneratedAppAuth = null, generatedAppAuthReady = null, observeEndpoint = observePublicHttpEndpoint, validateDomain = validatePublicFqdn, dispatchWebhook = null, supabaseConnection = null }) {
   if (typeof tableRequest !== "function" || typeof serviceRequest !== "function" || typeof readBody !== "function" || typeof getUser !== "function") {
     throw new TypeError("Application state API requires tableRequest, serviceRequest, readBody, and getUser.");
   }
@@ -834,6 +835,7 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
       } : null
     };
     return resolveInfrastructureContract({
+      supabaseLocalAllowed: supabaseConnection?.allowLocal === true,
       app,
       inputs,
       buildWorkerReady,
@@ -1440,7 +1442,7 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
       return true;
     }
 
-    const match = /^\/api\/apps\/([0-9a-f-]{36})\/(state|lineage|infrastructure|infrastructure-registrations|services|blueprints|environments|domains|events|builds|deployments)(?:\/([0-9a-f-]{36}|target|promote|reconciliation|check))?(?:\/(export|cancel|rollback|accept|restore|evaluate))?$/i.exec(url.pathname);
+    const match = /^\/api\/apps\/([0-9a-f-]{36})\/(state|lineage|infrastructure|infrastructure-registrations|supabase-connection|services|blueprints|environments|domains|events|builds|deployments)(?:\/([0-9a-f-]{36}|target|promote|reconciliation|check))?(?:\/(export|cancel|rollback|accept|restore|evaluate))?$/i.exec(url.pathname);
     if (!match) return false;
     const [, appId, resource, record, action] = match;
     const recordId = UUID.test(record || "") ? record : null;
@@ -1455,7 +1457,7 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
     }
     try {
       const method = String(req.method || "GET").toUpperCase();
-      const body = method === "GET" ? {} : await readBody(req, resource === "infrastructure" ? 8192 : 4096);
+      const body = method === "GET" ? {} : await readBody(req, resource === "infrastructure" || resource === "supabase-connection" ? 16384 : 4096);
       let app;
       if (authorizeApp) {
         let requiredCapability = "canViewCode";
@@ -1472,6 +1474,7 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
           if (resource === "infrastructure") requiredCapability = "canEditCode";
           if (resource === "services") requiredCapability = "canEditCode";
           if (resource === "infrastructure-registrations") requiredCapability = "canEditCode";
+          if (resource === "supabase-connection") requiredCapability = "canEditCode";
           if (resource === "domains") requiredCapability = "canDeployTesting";
           if (resource === "deployments") {
             requiredCapability = body.environment === "production" || ["promote", "rollback"].includes(record)
@@ -1493,6 +1496,70 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
         return true;
       }
       const appFilter = `eq.${appId}`;
+      // Project-scoped Supabase connection (see feltus-supabase-connection.js). The record in
+      // setup_data carries no key material; keys go to the encrypted project-secret store.
+      if (resource === "supabase-connection" && !record) {
+        const allowLocal = supabaseConnection?.allowLocal === true;
+        const readConnection = () => {
+          try {
+            return normalizeSupabaseConnection(app.setup_data?.supabase_connection, { allowLocal });
+          } catch (error) {
+            if (error.code === "SUPABASE_LOCAL_UNAVAILABLE") return null;
+            throw fail(409, "This app’s saved Supabase connection needs review.", "SUPABASE_CONNECTION_INVALID");
+          }
+        };
+        if (method === "GET") {
+          response(res, 200, { supabase: supabaseConnectionSummary(readConnection()) });
+          return true;
+        }
+        if (!supabaseConnection || typeof supabaseConnection.setSecret !== "function" || typeof supabaseConnection.deleteSecret !== "function") {
+          throw fail(503, "Encrypted credential storage is not configured.", "SUPABASE_CONNECTION_UNAVAILABLE");
+        }
+        if (app.owner_id !== user.id) {
+          throw fail(403, "Only the app owner can change the Supabase connection.", "SUPABASE_CONNECTION_OWNER_REQUIRED");
+        }
+        if (resolveApplicationLifecycleStatus(app) !== "active") {
+          throw fail(409, "Archived apps cannot change their Supabase connection.", "APPLICATION_ARCHIVED");
+        }
+        const currentSetup = app.setup_data && typeof app.setup_data === "object" && !Array.isArray(app.setup_data) ? app.setup_data : {};
+        // Credential-store failures are reported with their safe code (never a key value).
+        const credentialStep = async step => {
+          try {
+            await step();
+          } catch (error) {
+            const code = /^[A-Z0-9_]{1,64}$/.test(String(error?.code || "")) ? error.code : "SUPABASE_CREDENTIAL_STORE_FAILED";
+            throw fail(Number.isInteger(error?.status) ? error.status : 502, "The Supabase credentials could not be updated in encrypted storage.", code);
+          }
+        };
+        if (method === "PUT") {
+          let prepared;
+          try {
+            prepared = prepareSupabaseConnection(body, { allowLocal, previous: readConnection() });
+          } catch (error) {
+            throw fail(error.status || 400, error.message, error.code || "SUPABASE_CONNECTION_INVALID");
+          }
+          // Keys first: a record is never saved that points at keys which were not stored.
+          await credentialStep(async () => {
+            for (const secret of prepared.secrets) await supabaseConnection.setSecret(app, user.id, secret.name, secret.value);
+            for (const name of prepared.removeSecrets) await supabaseConnection.deleteSecret(app, user.id, name);
+          });
+          await saveAppSetupData(app, user.id, { ...currentSetup, supabase_connection: prepared.record });
+          response(res, 200, { supabase: supabaseConnectionSummary(prepared.record) });
+          return true;
+        }
+        if (method === "DELETE") {
+          const { supabase_connection: _removed, ...rest } = currentSetup;
+          await saveAppSetupData(app, user.id, rest);
+          await credentialStep(async () => {
+            for (const name of prepareSupabaseConnection({ mode: "local" }, { allowLocal: true }).removeSecrets) {
+              await supabaseConnection.deleteSecret(app, user.id, name);
+            }
+          });
+          response(res, 200, { supabase: supabaseConnectionSummary(null), removed: true });
+          return true;
+        }
+        throw fail(405, "This Supabase connection action is not supported.", "METHOD_NOT_ALLOWED");
+      }
       if (resource === "infrastructure-registrations") {
         if (method === "GET" && !record) {
           response(res, 200, { registrations: registrationsForApp(app) });
@@ -1753,6 +1820,7 @@ export function createApplicationStateHandler({ tableRequest, serviceRequest, re
           contract: APPLICATION_STATE_CONTRACT,
           state: result.state,
           infrastructure: resolveInfrastructureContract({
+      supabaseLocalAllowed: supabaseConnection?.allowLocal === true,
             app,
             inputs,
             buildWorkerReady: buildRunnerReady,

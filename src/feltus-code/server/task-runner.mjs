@@ -49,10 +49,12 @@ export const DEPENDENCIES_NOT_INSTALLED = "DEPENDENCIES_NOT_INSTALLED";
 export const SANDBOX_NPM_USERCONFIG = "/tmp/.feltus-user-npmrc";
 export const SANDBOX_NPM_GLOBALCONFIG = "/tmp/.feltus-global-npmrc";
 
-// Deterministic dependency state of a project: package.json declares packages and whether a
-// real (non-linked) node_modules directory exists. Nothing is executed or installed here.
-export function inspectDependencies(repoRoot) {
-  const none = { manifest: false, valid: false, declared: 0, required: false, installed: false, missing: false, lockfile: null, manager: null };
+// Deterministic dependency state of a project: package.json declares packages and whether they
+// are installed, either in the project's dependency volume (current lockfile hash, see
+// dependency-volumes.mjs) or as a real (non-linked) node_modules directory. Nothing is executed
+// or installed here. `where: "host"` ignores the volume, for tasks that run directly on the host.
+export function inspectDependencies(repoRoot, { dependencyVolumes = null, where = "any" } = {}) {
+  const none = { manifest: false, valid: false, declared: 0, required: false, installed: false, missing: false, lockfile: null, manager: null, location: null, volume: null };
   const manifestStat = requireStat(path.join(repoRoot, "package.json"));
   if (!manifestStat?.isFile() || manifestStat.isSymbolicLink()) return none;
   let manifest;
@@ -62,7 +64,9 @@ export function inspectDependencies(repoRoot) {
     return sum + (value && typeof value === "object" && !Array.isArray(value) ? Object.keys(value).length : 0);
   }, 0);
   const modules = requireStat(path.join(repoRoot, "node_modules"));
-  const installed = Boolean(modules?.isDirectory() && !modules.isSymbolicLink());
+  const inProject = Boolean(modules?.isDirectory() && !modules.isSymbolicLink());
+  const volume = where === "host" ? null : dependencyVolumes?.readyVolume?.(repoRoot) || null;
+  const installed = inProject || Boolean(volume);
   const lockfileExists = name => Boolean(requireStat(path.join(repoRoot, name))?.isFile());
   const npmLock = ["package-lock.json", "npm-shrinkwrap.json"].find(lockfileExists) || null;
   const otherLock = npmLock ? null : Object.keys(OTHER_MANAGER_LOCKFILES).find(lockfileExists) || null;
@@ -74,8 +78,37 @@ export function inspectDependencies(repoRoot) {
     installed,
     missing: declared > 0 && !installed,
     lockfile: npmLock || otherLock,
-    manager: npmLock ? "npm" : otherLock ? OTHER_MANAGER_LOCKFILES[otherLock] : "npm"
+    manager: npmLock ? "npm" : otherLock ? OTHER_MANAGER_LOCKFILES[otherLock] : "npm",
+    location: volume ? "volume" : inProject ? "project" : null,
+    volume
   };
+}
+
+// Only the public Supabase variables may be added to a sandbox container, as plain values.
+const PROJECT_ENV_NAMES = new Set(["NEXT_PUBLIC_SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_ANON_KEY"]);
+function safeProjectEnvArgs(projectEnvArgs) {
+  if (!Array.isArray(projectEnvArgs) || !projectEnvArgs.length) return [];
+  if (projectEnvArgs.length % 2) throw Object.assign(new Error("Project runtime variables are invalid."), { code: "PROJECT_ENV_UNSAFE", status: 409 });
+  for (let index = 0; index < projectEnvArgs.length; index += 2) {
+    const pair = String(projectEnvArgs[index + 1] || "");
+    if (projectEnvArgs[index] !== "--env" || !PROJECT_ENV_NAMES.has(pair.slice(0, pair.indexOf("="))) ||
+        pair.length > 4200 || /[\u0000-\u001f\u007f]/.test(pair)) {
+      throw Object.assign(new Error("Project runtime variables are invalid."), { code: "PROJECT_ENV_UNSAFE", status: 409 });
+    }
+  }
+  return projectEnvArgs;
+}
+
+// The node_modules mount for a sandbox container: a dependency volume ({ volume }) or a host
+// directory (string). Both are mounted read-only.
+function dependencyMountArgs(dependencyRoot) {
+  if (typeof dependencyRoot === "string" && dependencyRoot) {
+    return ["--mount", `type=bind,source=${dependencyRoot},target=/workspace/node_modules,readonly`];
+  }
+  if (dependencyRoot?.volume) {
+    return ["--mount", `type=volume,source=${dependencyRoot.volume},target=/workspace/node_modules,readonly`];
+  }
+  return [];
 }
 
 export function dependenciesNotInstalledError(taskName, dependencies) {
@@ -240,7 +273,9 @@ export function createDockerValidationSandbox({ dockerCommand = "docker", image 
   }
   return {
     kind: "docker",
-    async run({ cwd, command, args, timeoutMs = 120000, signal, dependencyRoot = null }) {
+    // projectEnvArgs: the project's public runtime variables (["--env", "NEXT_PUBLIC_...=..."]),
+    // already validated by the server. The container stays offline (--network none).
+    async run({ cwd, command, args, timeoutMs = 120000, signal, dependencyRoot = null, projectEnvArgs = [] }) {
       await ensureImage();
       const name = `feltus-validate-${crypto.randomUUID().replaceAll("-", "")}`;
       const runArgs = [
@@ -252,10 +287,11 @@ export function createDockerValidationSandbox({ dockerCommand = "docker", image 
         "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m",
         "--user", "1000:1000", "--workdir", "/workspace",
         "--mount", `type=bind,source=${cwd},target=/workspace`,
-        ...(dependencyRoot ? ["--mount", `type=bind,source=${dependencyRoot},target=/workspace/node_modules,readonly`] : []),
+        ...dependencyMountArgs(dependencyRoot),
         "--env", "CI=1", "--env", "NO_COLOR=1", "--env", "HOME=/tmp", "--env", "NPM_CONFIG_CACHE=/tmp/npm-cache",
         "--env", `NPM_CONFIG_USERCONFIG=${SANDBOX_NPM_USERCONFIG}`, "--env", `NPM_CONFIG_GLOBALCONFIG=${SANDBOX_NPM_GLOBALCONFIG}`,
         "--env", "NPM_CONFIG_AUDIT=false", "--env", "NPM_CONFIG_FUND=false", "--env", "NPM_CONFIG_OFFLINE=true",
+        ...safeProjectEnvArgs(projectEnvArgs),
         image, command, ...args
       ];
       const result = await docker(runArgs, { timeoutMs, signal });
@@ -268,7 +304,9 @@ export function createDockerValidationSandbox({ dockerCommand = "docker", image 
     // that it needs registry network access and writes node_modules into the mounted project.
     // Callers pass npm arguments that always include --ignore-scripts, so no package lifecycle
     // script (preinstall, install, postinstall, prepare) runs.
-    async install({ cwd, args, timeoutMs = DEPENDENCY_INSTALL_TIMEOUT_MS, signal }) {
+    // With `dependencyVolume`, npm writes into that named volume instead of the bind-mounted
+    // project, and `cwd` holds only package.json and the lockfile.
+    async install({ cwd, args, timeoutMs = DEPENDENCY_INSTALL_TIMEOUT_MS, signal, dependencyVolume = null }) {
       if (!Array.isArray(args) || !args.includes("--ignore-scripts")) throw new TypeError("Dependency installation must ignore package scripts.");
       await ensureImage();
       const name = `feltus-install-${crypto.randomUUID().replaceAll("-", "")}`;
@@ -281,6 +319,7 @@ export function createDockerValidationSandbox({ dockerCommand = "docker", image 
         "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m",
         "--user", "1000:1000", "--workdir", "/workspace",
         "--mount", `type=bind,source=${cwd},target=/workspace`,
+        ...(dependencyVolume ? ["--mount", `type=volume,source=${dependencyVolume},target=/workspace/node_modules`] : []),
         "--env", "CI=1", "--env", "NO_COLOR=1", "--env", "HOME=/tmp", "--env", "NPM_CONFIG_CACHE=/tmp/npm-cache",
         "--env", `NPM_CONFIG_USERCONFIG=${SANDBOX_NPM_USERCONFIG}`, "--env", `NPM_CONFIG_GLOBALCONFIG=${SANDBOX_NPM_GLOBALCONFIG}`,
         "--env", "NPM_CONFIG_AUDIT=false", "--env", "NPM_CONFIG_FUND=false", "--env", "NPM_CONFIG_UPDATE_NOTIFIER=false",
@@ -295,12 +334,16 @@ export function createDockerValidationSandbox({ dockerCommand = "docker", image 
   };
 }
 
-export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 120000, validationTempRoot = os.tmpdir(), isolatedValidationWorkspace = false, sandbox = null, sandboxRequired = false, dependencyRoot = null, installSandbox = null }) {
+export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 120000, validationTempRoot = os.tmpdir(), isolatedValidationWorkspace = false, sandbox = null, sandboxRequired = false, dependencyRoot = null, installSandbox = null, dependencyVolumes = null, projectEnvironment = null }) {
+  // The dependency volume only reaches sandbox containers; a task run directly on the host can
+  // use only the project's own node_modules.
+  const dependencyState = where => inspectDependencies(repoRoot, { dependencyVolumes, where });
+
   // Checked against the real project before a snapshot is made (snapshots never copy
   // node_modules; it is mounted or linked in from the project).
-  function assertDependenciesReady(taskName) {
+  function assertDependenciesReady(taskName, where = sandbox ? "any" : "host") {
     if (!DEPENDENCY_COMMANDS.has(tasks[taskName]?.command)) return;
-    const dependencies = inspectDependencies(repoRoot);
+    const dependencies = dependencyState(where);
     if (dependencies.missing) throw dependenciesNotInstalledError(taskName, dependencies);
   }
 
@@ -308,7 +351,7 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
   // lockfile is never rewritten), otherwise npm install without creating a lockfile, so the
   // project's own files stay untouched apart from node_modules.
   async function installDependencies({ signal } = {}) {
-    const dependencies = inspectDependencies(repoRoot);
+    const dependencies = dependencyState("any");
     if (!dependencies.manifest || !dependencies.valid) {
       throw Object.assign(new Error("A valid package.json is required to install dependencies."), { code: "PACKAGE_JSON_UNAVAILABLE", status: 409 });
     }
@@ -325,7 +368,9 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
       ? ["ci", "--ignore-scripts", "--no-audit", "--no-fund", `--registry=${NPM_REGISTRY}`]
       : ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock", `--registry=${NPM_REGISTRY}`];
     if (signal?.aborted) throw Object.assign(new Error("Dependency installation was cancelled."), { code: "REQUEST_CANCELLED" });
-    const result = await runner.install({ cwd: repoRoot, args, signal });
+    const result = dependencyVolumes
+      ? await installIntoVolume({ runner, args, lockfile: dependencies.lockfile, signal })
+      : await runner.install({ cwd: repoRoot, args, signal });
     return {
       command: `npm ${args.join(" ")}`,
       code: result.code,
@@ -333,8 +378,41 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
       stdout: redactSecrets(String(result.stdout || "")).slice(-20000),
       stderr: redactSecrets(String(result.stderr || "")).slice(-20000),
       sandbox: result.sandbox || "sandbox",
-      dependencies: inspectDependencies(repoRoot)
+      ...(result.volume ? { volume: result.volume } : {}),
+      dependencies: dependencyState("any")
     };
+  }
+
+  // npm runs against a scratch copy of package.json and the lockfile only (no project .npmrc,
+  // no source), writing node_modules into a fresh volume. Nothing is created in the project, so
+  // its own node_modules (if any) is untouched. The volume is recorded only after npm succeeds.
+  async function installIntoVolume({ runner, args, lockfile, signal }) {
+    await fs.mkdir(validationTempRoot, { recursive: true });
+    const manifestRoot = await fs.mkdtemp(path.join(validationTempRoot, "feltus-install-"));
+    let target = null;
+    try {
+      for (const name of ["package.json", lockfile].filter(Boolean)) {
+        const source = await assertNoSymlinkTraversal(repoRoot, name);
+        const stat = await fs.lstat(source);
+        if (!stat.isFile() || stat.isSymbolicLink()) {
+          throw Object.assign(new Error(`${name} must be a regular project file.`), { code: "DEPENDENCY_PATH_UNSAFE", status: 409 });
+        }
+        await fs.copyFile(source, path.join(manifestRoot, name));
+      }
+      target = await dependencyVolumes.prepare(repoRoot);
+      const result = await runner.install({ cwd: manifestRoot, args, signal, dependencyVolume: target.volume });
+      if (result.code === 0) {
+        await dependencyVolumes.complete(target);
+      } else {
+        await dependencyVolumes.discard(target.volume);
+      }
+      return { ...result, volume: result.code === 0 ? target.volume : null };
+    } catch (error) {
+      if (target) await dependencyVolumes.discard(target.volume).catch(() => {});
+      throw error;
+    } finally {
+      await removeValidationWorkspace(manifestRoot).catch(() => {});
+    }
   }
 
   // Validation snapshots exclude node_modules (size/file limits). Installed dependencies are
@@ -342,6 +420,12 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
   // isolated-process runner. Linking happens after staged changes are written, so a change
   // set can never write through the link into the project's dependencies.
   async function attachDependencies(snapshotRoot) {
+    // A sandbox prefers the project's dependency volume (verified to exist first, so Docker
+    // never auto-creates an empty one).
+    if (sandbox && dependencyVolumes) {
+      const volume = await dependencyVolumes.usableVolume(repoRoot);
+      if (volume) return { volume };
+    }
     const candidate = path.join(repoRoot, "node_modules");
     const stat = requireStat(candidate);
     if (!stat?.isDirectory() || stat.isSymbolicLink()) return null;
@@ -424,7 +508,13 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
     const reason = taskUnavailableReason(taskName, task);
     if (reason) throw Object.assign(new Error(reason), { code: "TASK_UNAVAILABLE", task: taskName, reason });
 
-    if (!isolatedValidationWorkspace) assertDependenciesReady(taskName);
+    // Dependencies installed only in the project's volume cannot reach a host process: run the
+    // task in the sandbox (a fresh snapshot with the volume mounted read-only) instead.
+    if (!isolatedValidationWorkspace && sandbox && DEPENDENCY_COMMANDS.has(task.command) &&
+        dependencyState("host").missing && dependencyState("any").location === "volume") {
+      return runIsolated(taskName, { signal });
+    }
+    if (!isolatedValidationWorkspace) assertDependenciesReady(taskName, "host");
     if (task.command === "git") await assertExactGitRoot(repoRoot);
     if (signal?.aborted) throw Object.assign(new Error("Task request was cancelled."), { code: "REQUEST_CANCELLED" });
     // Isolated validation of project-controlled code runs in the sandbox when one is configured;
@@ -432,7 +522,8 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
     // never silently run unsandboxed.
     if (isolatedValidationWorkspace && PROJECT_CODE_COMMANDS.has(task.command)) {
       if (sandbox) {
-        const sandboxed = await sandbox.run({ cwd: repoRoot, command: task.command, args: task.args, timeoutMs, signal, dependencyRoot });
+        const projectEnvArgs = projectEnvironment ? (await projectEnvironment())?.envArgs || [] : [];
+        const sandboxed = await sandbox.run({ cwd: repoRoot, command: task.command, args: task.args, timeoutMs, signal, dependencyRoot, projectEnvArgs });
         return {
           task: taskName,
           code: sandboxed.code,
@@ -543,7 +634,7 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
         await fs.writeFile(snapshotPath, file.content, "utf8");
       }
       const dependencyMount = await attachDependencies(snapshotRoot);
-      const snapshotRunner = createTaskRunner({ repoRoot: snapshotRoot, tasks, timeoutMs, isolatedValidationWorkspace: true, sandbox, sandboxRequired, dependencyRoot: dependencyMount });
+      const snapshotRunner = createTaskRunner({ repoRoot: snapshotRoot, tasks, timeoutMs, isolatedValidationWorkspace: true, sandbox, sandboxRequired, dependencyRoot: dependencyMount, projectEnvironment });
       return await snapshotRunner.run(taskName, { signal });
     } finally {
       await removeValidationWorkspace(snapshotRoot);
@@ -573,7 +664,7 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
         }
       }
       const dependencyMount = await attachDependencies(snapshotRoot);
-      const snapshotRunner = createTaskRunner({ repoRoot: snapshotRoot, tasks, timeoutMs, isolatedValidationWorkspace: true, sandbox, sandboxRequired, dependencyRoot: dependencyMount });
+      const snapshotRunner = createTaskRunner({ repoRoot: snapshotRoot, tasks, timeoutMs, isolatedValidationWorkspace: true, sandbox, sandboxRequired, dependencyRoot: dependencyMount, projectEnvironment });
       return await snapshotRunner.run(taskName, { signal });
     } finally {
       await removeValidationWorkspace(snapshotRoot);
@@ -590,14 +681,14 @@ export function createTaskRunner({ repoRoot, tasks = DEFAULT_TASKS, timeoutMs = 
     const snapshotRoot = await createValidationWorkspace(repoRoot, validationTempRoot);
     try {
       const dependencyMount = await attachDependencies(snapshotRoot);
-      const snapshotRunner = createTaskRunner({ repoRoot: snapshotRoot, tasks, timeoutMs, isolatedValidationWorkspace: true, sandbox, sandboxRequired, dependencyRoot: dependencyMount });
+      const snapshotRunner = createTaskRunner({ repoRoot: snapshotRoot, tasks, timeoutMs, isolatedValidationWorkspace: true, sandbox, sandboxRequired, dependencyRoot: dependencyMount, projectEnvironment });
       return await snapshotRunner.run(taskName, { signal });
     } finally {
       await removeValidationWorkspace(snapshotRoot);
     }
   }
 
-  return { run, runAgainstProposed, runAgainstChangeSet, runIsolated, list, unavailable, defaultTask, dependencies: () => inspectDependencies(repoRoot), installDependencies };
+  return { run, runAgainstProposed, runAgainstChangeSet, runIsolated, list, unavailable, defaultTask, dependencies: () => dependencyState("any"), installDependencies };
 }
 
 // Synchronous metadata reads keep the existing task-listing endpoint fast.

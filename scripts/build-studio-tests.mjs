@@ -1715,8 +1715,9 @@ console.log("PASS FELTUS CODE agent route, thread routes, approval selector, and
 }
 {
   const rerender = webSource.match(/function renderConversationFromActivity\(\) \{[\s\S]*?\n\}/)?.[0] || "";
-  assert.match(rerender, /const executionPanel = \$\("agent-execution"\)[\s\S]*conversation\.replaceChildren\(\);[\s\S]*conversation\.append\(executionPanel\)/, "re-rendering the conversation keeps the live agent timeline");
-  assert.match(webSource, /function resetExecutionTimeline\(\) \{[\s\S]*?\$\("conversation"\)\?\.append\(panel\)/, "each turn's timeline is placed under the newest prompt");
+  assert.match(rerender, /const executionPanel = \$\("agent-execution"\)[\s\S]*if \(child !== previewCard\) child\.remove\(\);[\s\S]*appendToConversation\(executionPanel\)/, "re-rendering the conversation keeps the live agent timeline");
+  assert.doesNotMatch(rerender, /replaceChildren\(\)/, "re-rendering never detaches the chat preview card (that would reload its iframe)");
+  assert.match(webSource, /function resetExecutionTimeline\(\) \{[\s\S]*?appendToConversation\(panel\)/, "each turn's timeline is placed under the newest prompt");
   assert.match(webCss, /\.mode-grid button\.active \{ border-color: var\(--violet\); color: var\(--accent-contrast\); background: var\(--violet\); \}/, "composer mode chips use the light accent pair");
   console.log("PASS live agent timeline survives conversation re-render and mode chips use light-surface tokens");
 }

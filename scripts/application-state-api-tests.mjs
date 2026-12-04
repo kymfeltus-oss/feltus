@@ -1687,3 +1687,162 @@ assert.equal(ownerFunctionResult.status, 200);
 assert.equal(ownerFunctionResult.body.data[0].email, "owner@example.test");
 assert.equal((await invokeBackendConfig(`/api/apps/${APP_ID}/functions`, "DELETE", { name: "lookup_customer" })).body.removed, true);
 console.log("PASS owner-only webhook/function configuration, HMAC-signed dispatch, and declarative app function execution");
+
+// ---- Project-scoped Supabase connection ---------------------------------------------------------
+{
+  const supabase = await import("../src/lib/feltus-supabase-connection.js");
+  const fakeJwt = role => [
+    Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+    Buffer.from(JSON.stringify({ iss: "supabase", role, iat: 1700000000, exp: 2000000000 })).toString("base64url"),
+    "c2lnbmF0dXJlLXZhbHVlLWZvci10ZXN0cy1vbmx5"
+  ].join(".");
+  const ANON = fakeJwt("anon");
+  const SERVICE = fakeJwt("service_role");
+  const codeOf = fn => { try { fn(); return null; } catch (error) { return error.code; } };
+
+  // URL rules: base origin only; loopback belongs to local mode; metadata/link-local refused.
+  assert.equal(supabase.normalizeSelfHostedSupabaseUrl("https://db.example.com"), "https://db.example.com");
+  assert.equal(supabase.normalizeSelfHostedSupabaseUrl("https://db.example.com:8443/"), "https://db.example.com:8443");
+  assert.equal(supabase.normalizeSelfHostedSupabaseUrl("http://192.168.1.20:8000"), "http://192.168.1.20:8000", "plain http is fine on a private network");
+  assert.equal(codeOf(() => supabase.normalizeSelfHostedSupabaseUrl("http://db.example.com")), "SUPABASE_URL_INSECURE");
+  assert.equal(codeOf(() => supabase.normalizeSelfHostedSupabaseUrl("http://127.0.0.1:54321")), "SUPABASE_URL_LOCAL");
+  assert.equal(codeOf(() => supabase.normalizeSelfHostedSupabaseUrl("http://host.docker.internal:54321")), "SUPABASE_URL_LOCAL");
+  assert.equal(codeOf(() => supabase.normalizeSelfHostedSupabaseUrl("http://169.254.169.254")), "SUPABASE_URL_FORBIDDEN");
+  for (const bad of ["https://user:pw@db.example.com", "https://db.example.com/rest/v1", "https://db.example.com/?apikey=x", "ftp://db.example.com", "https://db.example.com\n"]) {
+    assert.equal(codeOf(() => supabase.normalizeSelfHostedSupabaseUrl(bad)), "SUPABASE_URL_INVALID", bad);
+  }
+
+  // Preparing a connection: keys go to secrets, never into the record.
+  const prepared = supabase.prepareSupabaseConnection({ mode: "self_hosted", url: "https://db.example.com", anon_key: ANON, service_role_key: SERVICE });
+  assert.deepEqual(prepared.secrets.map(item => item.name), [supabase.SUPABASE_ANON_KEY_SECRET, supabase.SUPABASE_SERVICE_ROLE_KEY_SECRET]);
+  const recordText = JSON.stringify(prepared.record);
+  assert.ok(!recordText.includes(ANON) && !recordText.includes(SERVICE), "the saved record carries no key material");
+  assert.equal(prepared.record.anon_key_fingerprint, supabase.supabaseKeyFingerprint(ANON));
+  assert.equal(prepared.record.service_role_configured, true);
+  assert.equal(codeOf(() => supabase.prepareSupabaseConnection({ mode: "self_hosted", url: "https://db.example.com", anon_key: SERVICE })), "SUPABASE_ANON_KEY_PRIVILEGED", "a service-role key is never accepted as the browser key");
+  assert.equal(codeOf(() => supabase.prepareSupabaseConnection({ mode: "self_hosted", url: "https://db.example.com", anon_key: "sb_secret_abcdefghijklmnopqrstuvwxyz" })), "SUPABASE_ANON_KEY_PRIVILEGED");
+  assert.equal(codeOf(() => supabase.prepareSupabaseConnection({ mode: "self_hosted", url: "https://db.example.com", anon_key: ANON, service_role_key: ANON })), "SUPABASE_KEY_INVALID");
+  assert.equal(codeOf(() => supabase.prepareSupabaseConnection({ mode: "self_hosted", url: "https://db.example.com", anon_key: "short" })), "SUPABASE_KEY_INVALID");
+  assert.equal(codeOf(() => supabase.prepareSupabaseConnection({ mode: "local" }, { allowLocal: false })), "SUPABASE_LOCAL_UNAVAILABLE", "local mode is refused in production");
+  assert.equal(codeOf(() => supabase.prepareSupabaseConnection({ mode: "local", anon_key: ANON }, { allowLocal: true })), "SUPABASE_CONNECTION_INVALID", "local mode never takes keys");
+  const local = supabase.prepareSupabaseConnection({ mode: "local" }, { allowLocal: true });
+  assert.deepEqual(local.secrets, []);
+  assert.deepEqual(local.removeSecrets.sort(), [supabase.SUPABASE_ANON_KEY_SECRET, supabase.SUPABASE_SERVICE_ROLE_KEY_SECRET].sort());
+
+  // Container runtime: exactly the two public variables; the service-role key never appears.
+  const selfHosted = supabase.normalizeSupabaseConnection(prepared.record);
+  const runtime = supabase.resolveSupabaseRuntime(selfHosted, { anonKey: ANON });
+  const envArgs = supabase.supabaseContainerEnvArgs(runtime);
+  assert.deepEqual(envArgs, ["--env", "NEXT_PUBLIC_SUPABASE_URL=https://db.example.com", "--env", `NEXT_PUBLIC_SUPABASE_ANON_KEY=${ANON}`]);
+  assert.ok(!JSON.stringify(runtime).includes(SERVICE), "no runtime value carries the service-role key");
+  assert.deepEqual(runtime.relay, { hostname: "db.example.com", port: 443, upstreamHost: "db.example.com", upstreamPort: 443 });
+  assert.deepEqual(supabase.supabaseRelayEnv(runtime.relay), { FELTUS_RELAY_LISTEN_PORT: "443", FELTUS_RELAY_UPSTREAM_HOST: "db.example.com", FELTUS_RELAY_UPSTREAM_PORT: "443" });
+  assert.deepEqual(supabase.supabaseConnectSources(runtime), ["https://db.example.com", "wss://db.example.com"]);
+  assert.equal(codeOf(() => supabase.supabaseContainerEnvArgs({ ...runtime, env: { ...runtime.env, SUPABASE_SERVICE_ROLE_KEY: SERVICE } })), "SUPABASE_ENV_UNSAFE", "no other variable can be smuggled in");
+  assert.equal(codeOf(() => supabase.supabaseContainerEnvArgs({ ...runtime, env: { ...runtime.env, NEXT_PUBLIC_SUPABASE_URL: "https://db.example.com\nEVIL=1" } })), "SUPABASE_ENV_UNSAFE");
+  assert.equal(codeOf(() => supabase.supabaseContainerEnvArgs({ ...runtime, env: { ...runtime.env, NEXT_PUBLIC_SUPABASE_ANON_KEY: `${ANON}\nX=1` } })), "SUPABASE_KEY_INVALID");
+  assert.equal(codeOf(() => supabase.resolveSupabaseRuntime(selfHosted, { anonKey: SERVICE })), "SUPABASE_ANON_KEY_PRIVILEGED", "a service-role key can never become the injected anon key");
+  assert.equal(codeOf(() => supabase.supabaseRelayEnv({ hostname: "db.example.com", port: 443, upstreamHost: "db.example.com;rm", upstreamPort: 443 })), "SUPABASE_RELAY_INVALID");
+
+  const localRecord = supabase.normalizeSupabaseConnection(local.record, { allowLocal: true });
+  const localRuntime = supabase.resolveSupabaseRuntime(localRecord, { anonKey: ANON });
+  assert.equal(localRuntime.env.NEXT_PUBLIC_SUPABASE_URL, "http://feltus-supabase.localhost:54321", "one URL that works in the container (relay) and the iframe (loopback)");
+  assert.deepEqual(localRuntime.relay, { hostname: "feltus-supabase.localhost", port: 54321, upstreamHost: "host.docker.internal", upstreamPort: 54321 });
+  assert.equal(codeOf(() => supabase.normalizeSupabaseConnection(local.record, { allowLocal: false })), "SUPABASE_LOCAL_UNAVAILABLE", "a saved local link is not honored in production");
+
+  // Redaction.
+  const leaked = `boot ok key=${ANON} service=${SERVICE} new=sb_secret_abcdefghijklmnop pub=sb_publishable_abcdefghijkl`;
+  const redacted = supabase.redactSupabaseCredentials(leaked, [ANON]);
+  for (const secret of [ANON, SERVICE, "sb_secret_abcdefghijklmnop", "sb_publishable_abcdefghijkl"]) assert.ok(!redacted.includes(secret), "credential values are removed");
+  assert.match(redacted, /^boot ok key=\[REDACTED SUPABASE KEY\]/);
+
+  // Routes: owner-only, keys stored (encrypted store) before the record, record free of keys.
+  const secretCalls = [];
+  const storedSecrets = new Map();
+  let setupSavesAtSecretTime = [];
+  const supabaseHandler = allowLocal => createApplicationStateHandler({
+    tableRequest,
+    serviceRequest,
+    readBody: async request => request.body || {},
+    getUser: () => ({ id: apiUserId }),
+    supabaseConnection: {
+      allowLocal,
+      setSecret: async (savedApp, ownerId, name, value) => {
+        secretCalls.push(["set", name]);
+        setupSavesAtSecretTime.push(JSON.stringify(data.feltus_applications[0].setup_data?.supabase_connection || null));
+        assert.equal(savedApp.id, APP_ID);
+        assert.equal(ownerId, USER_ID);
+        storedSecrets.set(name, value);
+      },
+      deleteSecret: async (savedApp, ownerId, name) => { secretCalls.push(["delete", name]); storedSecrets.delete(name); }
+    }
+  });
+  const devHandler = supabaseHandler(true);
+  const prodHandler = supabaseHandler(false);
+  apiUserId = USER_ID;
+  const route = `/api/apps/${APP_ID}/supabase-connection`;
+
+  assert.deepEqual((await invoke(route, "GET", {}, devHandler)).body, { supabase: { connected: false } });
+  const savedSelfHosted = await invoke(route, "PUT", { mode: "self_hosted", url: "https://db.example.com", anon_key: ANON, service_role_key: SERVICE }, devHandler);
+  assert.equal(savedSelfHosted.status, 200, savedSelfHosted.text);
+  assert.ok(!savedSelfHosted.text.includes(ANON) && !savedSelfHosted.text.includes(SERVICE), "the response never echoes a key");
+  assert.equal(savedSelfHosted.body.supabase.service_role_configured, true);
+  assert.deepEqual(secretCalls, [["set", "FELTUS_SUPABASE_ANON_KEY"], ["set", "FELTUS_SUPABASE_SERVICE_ROLE_KEY"]]);
+  assert.ok(setupSavesAtSecretTime.every(value => value === "null"), "keys are stored before the record that refers to them");
+  const stored = data.feltus_applications[0].setup_data.supabase_connection;
+  assert.equal(stored.mode, "self_hosted");
+  assert.ok(!JSON.stringify(data.feltus_applications[0].setup_data).includes(ANON) && !JSON.stringify(data.feltus_applications[0].setup_data).includes(SERVICE), "setup_data holds no key material");
+  assert.equal(storedSecrets.get("FELTUS_SUPABASE_SERVICE_ROLE_KEY"), SERVICE);
+
+  const contract = resolveInfrastructureContract({ app: data.feltus_applications[0] });
+  assert.equal(contract.supabase_connection.connected, true, "the infrastructure contract reports the connection");
+  assert.equal(contract.supabase_connection.url, "https://db.example.com");
+  assert.ok(!JSON.stringify(contract).includes(ANON));
+
+  apiUserId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  assert.notEqual((await invoke(route, "PUT", { mode: "local" }, devHandler)).status, 200, "only the owner can change the connection");
+  apiUserId = USER_ID;
+
+  const badKey = await invoke(route, "PUT", { mode: "self_hosted", url: "https://db.example.com", anon_key: SERVICE }, devHandler);
+  assert.equal(badKey.status, 400);
+  assert.equal(badKey.body.error_code || badKey.body.code, "SUPABASE_ANON_KEY_PRIVILEGED");
+
+  assert.equal((await invoke(route, "PUT", { mode: "local" }, prodHandler)).status, 409, "the built-in stack cannot be linked in production");
+  secretCalls.length = 0;
+  const linkedLocal = await invoke(route, "PUT", { mode: "local" }, devHandler);
+  assert.equal(linkedLocal.status, 200);
+  assert.equal(linkedLocal.body.supabase.preview_url, "http://feltus-supabase.localhost:54321");
+  assert.deepEqual(secretCalls.map(call => call[0]), ["delete", "delete"], "switching to local removes the stored self-hosted keys");
+  assert.equal(storedSecrets.size, 0);
+  assert.equal(data.feltus_applications[0].setup_data.supabase_connection.created_at, stored.created_at, "the original link time is kept");
+  assert.deepEqual((await invoke(route, "GET", {}, prodHandler)).body, { supabase: { connected: false } }, "a local link is not reported as usable in production");
+
+  const removed = await invoke(route, "DELETE", {}, devHandler);
+  assert.equal(removed.body.removed, true);
+  assert.equal(data.feltus_applications[0].setup_data.supabase_connection, undefined);
+  console.log("PASS project Supabase connection: validated URLs, encrypted keys outside setup_data, owner-only routes, dev-only local mode, public-only container env, redaction");
+}
+
+// Regression (live run): a credential-store failure is reported with its safe code, not a
+// generic 502, and the connection record is not saved.
+{
+  const failingHandler = createApplicationStateHandler({
+    tableRequest,
+    serviceRequest,
+    readBody: async request => request.body || {},
+    getUser: () => ({ id: USER_ID }),
+    supabaseConnection: {
+      allowLocal: true,
+      setSecret: async () => {},
+      deleteSecret: async () => { throw Object.assign(new Error("permission denied"), { status: 502, code: "SECRET_DELETE_FAILED" }); }
+    }
+  });
+  apiUserId = USER_ID;
+  const before = JSON.stringify(data.feltus_applications[0].setup_data?.supabase_connection ?? null);
+  const failed = await invoke(`/api/apps/${APP_ID}/supabase-connection`, "PUT", { mode: "local" }, failingHandler);
+  assert.equal(failed.status, 502);
+  assert.equal(failed.body.error_code, "SECRET_DELETE_FAILED", "the failing credential step is named");
+  assert.doesNotMatch(failed.text, /permission denied/, "the underlying error text is not exposed");
+  assert.equal(JSON.stringify(data.feltus_applications[0].setup_data?.supabase_connection ?? null), before, "no record is saved when the credential step fails");
+  console.log("PASS Supabase connection: credential-store failures are reported by safe code and never save the record");
+}
