@@ -12,6 +12,7 @@
 //   - file conflict recovery, draft confirmations, and closing file tabs
 //   - remaining-change review, exact checkpoint selection, and the Builds handoff
 //   - search recovery, selection handoff, assistant retries, and keyboard workspace actions
+//   - browser-folder read failures and retry before Build
 //
 // Agent requests are intercepted in the browser, so the check never calls the AI model
 // and never changes workspace files. It only runs against a loopback host.
@@ -933,6 +934,72 @@ async function submitAndExpectBanner(frame, { prompt, expectedMessage, label, re
   check(await frame.locator("#send-ai").isEnabled(), `${label}: the composer is usable again`);
 }
 
+async function checkBrowserFolderRecovery(page, frame) {
+  const filePath = "styles/offline.css";
+  const prompt = "Inspect the recovered browser folder.";
+  const requests = [];
+  await page.route("**/api/code/local-sync/status?**", route => route.fulfill({ json: { ok: true, workspace_empty: true } }));
+  await page.route("**/api/code/local-sync/import?**", route => {
+    const files = route.request().postDataJSON().files;
+    requests.push({ type: "import", paths: files.map(file => file.path) });
+    return route.fulfill({ json: { ok: true, written: files.map(file => ({ path: file.path, sha256: "fixture-hash" })) } });
+  });
+  await page.route("**/api/code/ai/studio-agent**", route => {
+    requests.push({ type: "agent", prompt: route.request().postDataJSON().prompt });
+    return route.fulfill({ json: { ok: true, result: { status: "completed", summary: "UI check: browser folder recovered.", no_changes: true } } });
+  });
+  await frame.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const folder = await root.getDirectoryHandle("sync-recovery", { create: true });
+    const styles = await folder.getDirectoryHandle("styles", { create: true });
+    const handle = await styles.getFileHandle("offline.css", { create: true });
+    const writable = await handle.createWritable();
+    await writable.write("body { margin: 0; }");
+    await writable.close();
+    const fixture = { failures: 4, reads: 0, permission: "granted" };
+    window.browserFolderFixture = fixture;
+    window.showDirectoryPicker = async () => folder;
+    Object.defineProperty(folder, "queryPermission", { value: async () => fixture.permission });
+    const getFile = FileSystemFileHandle.prototype.getFile;
+    FileSystemFileHandle.prototype.getFile = async function () {
+      const file = await getFile.call(this);
+      if (this.name === "offline.css") {
+        fixture.reads += 1;
+        if (fixture.failures > 0) {
+          fixture.failures -= 1;
+          file.arrayBuffer = async () => { throw new DOMException("File snapshot could not be read.", "NotReadableError"); };
+        }
+      }
+      return file;
+    };
+  });
+
+  const folderSummary = frame.locator("#local-folder-summary");
+  if (!(await folderSummary.isVisible())) await frame.locator("#toggle-sidebar").click();
+  await frame.locator("#local-folder-control").evaluate(node => { node.open = true; });
+  await frame.locator("#local-bridge-connect").click();
+  const folderError = frame.locator("#local-folder-error", { hasText: filePath });
+  await folderError.waitFor({ state: "visible" });
+  check((await folderSummary.innerText()).includes("sync needed"), "An unreadable folder is marked sync needed after choosing it");
+  check(await frame.evaluate(() => window.browserFolderFixture.reads) === 2 && requests.length === 0, "An unreadable snapshot is acquired twice without uploading incomplete source");
+
+  await frame.locator('.composer-modes button[data-ai-mode="Build"]').click();
+  await submitAndExpectBanner(frame, { prompt, expectedMessage: "LOCAL_SYNC_READ_FAILED", label: "Browser sync failure before Build" });
+  check((await frame.locator(".agent-error-banner").innerText()).includes(filePath) && requests.length === 0, "Build names the unreadable path and sends no agent request");
+
+  await frame.evaluate(() => { window.browserFolderFixture.failures = 1; });
+  await frame.locator(".agent-error-banner .agent-error-retry").click();
+  await frame.locator(".chat-message", { hasText: "UI check: browser folder recovered." }).waitFor({ state: "visible" });
+  check(await frame.evaluate(() => window.browserFolderFixture.reads) === 6, "Retry reacquires a transiently unreadable file and succeeds");
+  check(JSON.stringify(requests) === JSON.stringify([{ type: "import", paths: [filePath] }, { type: "agent", prompt }]), "Retry uploads the recovered file before submitting the original request");
+  check((await folderSummary.innerText()).includes("· synced") && !(await folderError.isVisible()), "Successful sync clears the folder error and marks the folder synced");
+  check(await frame.locator(".chat-message.user", { hasText: prompt }).count() === 1, "Retry preserves a single copy of the Build prompt");
+
+  await frame.evaluate(() => { window.browserFolderFixture.permission = "prompt"; });
+  await submitAndExpectBanner(frame, { prompt: "Check revoked folder permission.", expectedMessage: "LOCAL_SYNC_PERMISSION_REQUIRED", label: "Revoked browser folder permission" });
+  check(requests.length === 2 && (await folderSummary.innerText()).includes("· reconnect"), "Build waits for folder permission instead of using stale source");
+}
+
 async function setupWorkspaceRecoveryCheck(context) {
   let workspaceFailures = 0;
   await context.route("**/api/code/bootstrap?**", route => workspaceFailures < 2
@@ -1025,6 +1092,9 @@ async function run() {
       const page = await context.newPage();
       const pageErrors = [];
       page.on("pageerror", error => pageErrors.push(error.message));
+      if (viewport.name === VIEWPORTS[0].name) {
+        await context.route("**/api/code/local-folder?**", route => route.fulfill({ json: { ok: true, enabled: false, linked: null } }));
+      }
       const checkWorkspaceRecovery = viewport.name === VIEWPORTS[0].name ? await setupWorkspaceRecoveryCheck(context) : null;
       let agentMode = "turn-error";
       let agentRequests = 0;
@@ -1196,6 +1266,7 @@ async function run() {
           await checkWorkspaceActions(page, frame);
           await checkPreviewCancellation(page, frame);
           await checkPreviewFramesStayLoaded(page, frame);
+          await checkBrowserFolderRecovery(page, frame);
         }
         check(pageErrors.length === 0, `no uncaught page errors${pageErrors.length ? `: ${pageErrors.join(" | ")}` : ""}`);
       } catch (error) {

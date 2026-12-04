@@ -1538,7 +1538,10 @@ async function runStudioAgent(promptOverride = null, { retry = false, resumeExec
   setStatus(approvedPlan ? "Preparing changes from your approved plan…" : `FELTUS CODE is working (${state.approvalMode.replace("_", " ")} mode)…`);
   const retryAction = prompt && !resumeExecutionId ? () => runStudioAgent(prompt, { retry: true, approvedPlan }) : null;
   try {
-    if (localBridge.handle && localBridge.permission === "granted") await withBridgeBusy(() => uploadLocalChanges({ quiet: true }));
+    if (localBridge.handle && !localFolder.linked) {
+      if (localBridge.busy) throw new Error("Wait for the connected folder to finish syncing, then retry.");
+      await withBridgeBusy(() => uploadLocalChanges({ quiet: true }));
+    }
     const result = resumeExecutionId
       ? await requestStudioAgentResponse({ app_id: projectId, execution_id: resumeExecutionId, model: $("model").value || undefined }, controller, "/api/code/ai/resume")
       : await requestStudioAgentResponse({
@@ -1638,7 +1641,7 @@ const LOCAL_SYNC_FILE_BYTES = 512 * 1024;
 const LOCAL_SYNC_BATCH_BYTES = 1_400_000;
 const LOCAL_SYNC_MAX_FILES = 3000;
 const localFolder = { enabled: false, linked: null, browsePath: null, entries: [] };
-const localBridge = { supported: typeof window !== "undefined" && typeof window.showDirectoryPicker === "function", handle: null, name: null, manifest: {}, permission: "none", busy: false };
+const localBridge = { supported: typeof window !== "undefined" && typeof window.showDirectoryPicker === "function", handle: null, name: null, manifest: {}, permission: "none", busy: false, synced: false };
 
 function localSyncDb() {
   return new Promise((resolve, reject) => {
@@ -1680,10 +1683,17 @@ async function sha256Hex(bytes) {
 }
 
 // Reads a local file as text; binary, invalid UTF-8, and oversized files are not synced.
-async function readLocalText(fileHandle) {
-  const file = await fileHandle.getFile();
-  if (file.size > LOCAL_SYNC_FILE_BYTES) return { skipped: "File is larger than the sync limit." };
-  const bytes = await file.arrayBuffer();
+async function readLocalText(fileHandle, retry = true) {
+  let bytes;
+  try {
+    const file = await fileHandle.getFile();
+    if (file.size > LOCAL_SYNC_FILE_BYTES) return { skipped: "File is larger than the sync limit." };
+    bytes = await file.arrayBuffer();
+  } catch (error) {
+    // A File snapshot can become unreadable after its handle was obtained.
+    if (retry && error?.name === "NotReadableError") return readLocalText(fileHandle, false);
+    throw error;
+  }
   if (new Uint8Array(bytes.slice(0, 8000)).includes(0)) return { skipped: "Binary files are not synced." };
   let text;
   try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return { skipped: "Only UTF-8 text files are synced." }; }
@@ -1740,9 +1750,11 @@ function renderLocalFolderControls() {
   $("setup-local-folder").hidden = control.hidden || !state.capabilities.canEditCode;
   $("local-folder-native").hidden = !localFolder.enabled;
   $("local-folder-bridge").hidden = !localBridge.supported || Boolean(linked);
+  const bridgeStatus = localBridge.permission !== "granted" ? "reconnect"
+    : localBridge.busy ? "syncing" : localBridge.synced ? "synced" : "sync needed";
   $("local-folder-summary").textContent = linked
     ? `📁 ${String(linked.path).split(/[\\/]/).filter(Boolean).at(-1) || linked.path}${linked.available === false ? " (unavailable)" : ""}`
-    : localBridge.handle ? `📁 ${localBridge.name}${localBridge.permission === "granted" ? " · synced" : " · reconnect"}` : "Local folder";
+    : localBridge.handle ? `📁 ${localBridge.name} · ${bridgeStatus}` : "Local folder";
   $("local-folder-current").textContent = linked
     ? `${linked.available === false ? "Unavailable: " : "Editing in place: "}${linked.path}${linked.available === false && linked.message ? ` (${linked.message})` : ""}`
     : "No folder linked. FELTUS uses its private workspace.";
@@ -1769,6 +1781,7 @@ function renderLocalFolderControls() {
   $("local-bridge-upload").hidden = localBridge.permission !== "granted";
   $("local-bridge-write").hidden = localBridge.permission !== "granted";
   $("local-bridge-disconnect").hidden = !localBridge.handle;
+  $("local-bridge-disconnect").disabled = localBridge.busy;
   for (const id of ["local-bridge-connect", "local-bridge-upload", "local-bridge-write"]) $(id).disabled = localBridge.busy || !state.capabilities.canEditCode;
 }
 
@@ -1838,7 +1851,11 @@ async function unlinkLocalFolder() {
 // Uploads local files that changed since the last sync. With `replace`, the folder becomes the
 // source for files that also exist in the workspace (first connection only).
 async function uploadLocalChanges({ replace = false, quiet = false } = {}) {
-  if (!localBridge.handle || await bridgePermission(false) !== "granted") return { written: [], conflicts: [], skipped: [] };
+  localBridge.synced = false;
+  setLocalFolderError();
+  if (await bridgePermission(false) !== "granted") {
+    throw Object.assign(new Error("Select Reconnect folder to restore access, then retry."), { code: "LOCAL_SYNC_PERMISSION_REQUIRED" });
+  }
   const summary = { written: [], unchanged: [], conflicts: [], skipped: [] };
   let batch = [];
   let batchBytes = 0;
@@ -1848,12 +1865,19 @@ async function uploadLocalChanges({ replace = false, quiet = false } = {}) {
     const result = await api(projectQuery("/api/code/local-sync/import"), { method: "POST", body: JSON.stringify({ app_id: projectId, files: batch, replace }) });
     for (const key of Object.keys(summary)) summary[key].push(...(result[key] || []));
     for (const file of [...(result.written || []), ...(result.unchanged || [])]) localBridge.manifest[file.path] = file.sha256;
+    await saveBridgeRecord();
     batch = [];
     batchBytes = 0;
   };
   for await (const entry of walkLocalFolder(localBridge.handle)) {
     if (++count > LOCAL_SYNC_MAX_FILES) { summary.skipped.push({ path: "(more files)", reason: `Only the first ${LOCAL_SYNC_MAX_FILES} files are synced.` }); break; }
-    const read = await readLocalText(entry.handle);
+    let read;
+    try {
+      read = await readLocalText(entry.handle);
+    } catch (error) {
+      if (!["NotReadableError", "NotFoundError", "NotAllowedError"].includes(error?.name)) throw error;
+      throw Object.assign(new Error(`Could not read “${entry.path}” from “${localBridge.name}”. Make sure the file opens on this computer and is available offline, then retry. Use Change folder to select a readable copy.`), { code: "LOCAL_SYNC_READ_FAILED", cause: error });
+    }
     if (read.skipped) { summary.skipped.push({ path: entry.path, reason: read.skipped }); continue; }
     if (!replace && localBridge.manifest[entry.path] === read.sha256) continue;
     const size = new TextEncoder().encode(read.text).length;
@@ -1862,7 +1886,7 @@ async function uploadLocalChanges({ replace = false, quiet = false } = {}) {
     batchBytes += size;
   }
   await flush();
-  await saveBridgeRecord();
+  localBridge.synced = !summary.conflicts.length && count <= LOCAL_SYNC_MAX_FILES;
   if (!quiet || summary.written.length || summary.conflicts.length) {
     setStatus(`Uploaded ${summary.written.length} file(s) from “${localBridge.name}”.${summary.conflicts.length ? ` ${summary.conflicts.length} conflict(s): ${summary.conflicts.slice(0, 3).map(item => item.path).join(", ")}.` : ""}${summary.skipped.length ? ` ${summary.skipped.length} skipped.` : ""}`, summary.conflicts.length > 0);
   }
@@ -1919,6 +1943,9 @@ async function withBridgeBusy(task) {
   renderLocalFolderControls();
   try {
     return await task();
+  } catch (error) {
+    if (error?.name !== "AbortError") setLocalFolderError(errorMessage(error));
+    throw error;
   } finally {
     localBridge.busy = false;
     renderLocalFolderControls();
@@ -1938,7 +1965,7 @@ async function connectBrowserFolder() {
     replace = window.confirm(`This project already has files in FELTUS.\n\nOK: use “${handle.name}” as the source (matching files in FELTUS are replaced; FELTUS-only files are kept and written to the folder).\nCancel: keep the current connection.`);
     if (!replace) return;
   }
-  Object.assign(localBridge, { handle, name: handle.name, manifest: {}, permission: "granted" });
+  Object.assign(localBridge, { handle, name: handle.name, manifest: {}, permission: "granted", synced: false });
   await saveBridgeRecord();
   await withBridgeBusy(async () => {
     await uploadLocalChanges({ replace });
@@ -1950,7 +1977,8 @@ async function connectBrowserFolder() {
 async function disconnectBrowserFolder() {
   if (!window.confirm(`Disconnect “${localBridge.name}”? Files stay on your computer and in FELTUS; they just stop syncing.`)) return;
   await deleteBridgeRecord();
-  Object.assign(localBridge, { handle: null, name: null, manifest: {}, permission: "none" });
+  Object.assign(localBridge, { handle: null, name: null, manifest: {}, permission: "none", synced: false });
+  setLocalFolderError();
   renderLocalFolderControls();
   setStatus("Folder disconnected.");
 }

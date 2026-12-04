@@ -2474,7 +2474,7 @@ try {
     for (const id of ["local-folder-control", "local-folder-list", "local-folder-link", "local-bridge-connect", "local-bridge-write", "setup-local-folder"]) assert.match(html, new RegExp(`id="${id}"`));
     assert.match(web, /window\.showDirectoryPicker\(\{ id: `feltus-\$\{String\(projectId\)\.slice\(0, 8\)\}`, mode: "readwrite" \}\)/);
     assert.match(web, /if \(local !== expected && local !== change\.sha256\) \{ summary\.conflicts\.push/, "write-back never overwrites local edits");
-    assert.match(web, /if \(localBridge\.handle && localBridge\.permission === "granted"\) await withBridgeBusy\(\(\) => uploadLocalChanges\(\{ quiet: true \}\)\);/, "agent runs see the current local files");
+    assert.match(web, /if \(localBridge\.handle && !localFolder\.linked\) \{[^}]*await withBridgeBusy\(\(\) => uploadLocalChanges\(\{ quiet: true \}\)\);\s*\}\s*const result = resumeExecutionId/, "browser-connected projects sync before the agent request");
     assert.match(web, /issues\.push\(\.\.\.await syncLocalFolderAfterChange\(\)\);/, "applied changes are written back to the folder");
   });
 
