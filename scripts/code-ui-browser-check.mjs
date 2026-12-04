@@ -9,6 +9,7 @@
 //     shows the exact error with a Retry button (turn.error, HTTP error, network drop)
 //   - workspace boot retries and cancellation of an agent execution after reconnect
 //   - cancellation of Preview startup and dependency installation
+//   - file conflict recovery, draft confirmations, and closing file tabs
 //
 // Agent requests are intercepted in the browser, so the check never calls the AI model
 // and never changes workspace files. It only runs against a loopback host.
@@ -250,6 +251,174 @@ async function checkWorkspaceNavigation(page, frame, viewport) {
   await frame.locator("#close-panel").click();
   if (viewport.width > 760) await sidebarToggle.click();
   if (viewport.width > 850) await panelToggle.click();
+}
+
+async function respondToConfirmation(page, button, accept) {
+  const pending = page.waitForEvent("dialog");
+  const click = button.click();
+  const dialog = await pending;
+  const message = dialog.message();
+  if (accept) await dialog.accept();
+  else await dialog.dismiss();
+  await click;
+  return message;
+}
+
+async function checkEditorDraftSafety(page, frame) {
+  const context = page.context();
+  const sourcePath = "index.html";
+  const notesPath = "notes.txt";
+  const checkpoint = "c".repeat(40);
+  const latestHash = "c".repeat(64);
+  const latestContent = "<h1>Latest saved version</h1>\n";
+  const files = new Map([
+    [sourcePath, { content: "<h1>Original</h1>\n", sha256: "a".repeat(64) }],
+    [notesPath, { content: "Saved notes\n", sha256: "f".repeat(64) }]
+  ]);
+  const writes = [];
+  const reads = [];
+  const applies = [];
+  const undos = [];
+  const restores = [];
+  const routes = {
+    "**/api/code/tree?**": route => route.fulfill({ json: { ok: true, items: [...files.keys()].map(path => ({ name: path, path, type: "file" })) } }),
+    "**/api/code/file?**": route => {
+      const request = route.request();
+      if (request.method() === "GET") {
+        const path = new URL(request.url()).searchParams.get("path");
+        reads.push(path);
+        return route.fulfill({ json: { ok: true, ...files.get(path) } });
+      }
+      const body = request.postDataJSON();
+      writes.push(body);
+      if (writes.length === 1) {
+        files.set(sourcePath, { content: "<h1>Saved outside the editor</h1>\n", sha256: "b".repeat(64) });
+        return route.fulfill({ status: 409, json: { ok: false, code: "FILE_WRITE_CONFLICT", error: "File changed since it was opened." } });
+      }
+      const sha256 = "d".repeat(64);
+      files.set(body.path, { content: body.content, sha256 });
+      return route.fulfill({ json: { ok: true, sha256 } });
+    },
+    "**/api/code/change-set/apply?**": route => {
+      applies.push(route.request().postDataJSON());
+      files.set(sourcePath, { content: "<h1>Applied change</h1>\n", sha256: "e".repeat(64) });
+      return route.fulfill({ json: { ok: true, result: { summary: "Applied the fixture change", undo_token: "fixture-undo", applied: [{ type: "update", path: sourcePath }] } } });
+    },
+    "**/api/code/change-set/undo?**": route => {
+      undos.push(route.request().postDataJSON());
+      return route.fulfill({ json: { ok: true, result: { summary: "the fixture change" } } });
+    },
+    "**/api/code/git/log?**": route => route.fulfill({ json: { ok: true, stdout: `${checkpoint}\t2026-01-01\tFixture checkpoint` } }),
+    "**/api/code/checkpoints?**": route => route.fulfill({ json: { ok: true, checkpoints: [] } }),
+    "**/api/code/checkpoint/restore?**": route => {
+      restores.push(route.request().postDataJSON());
+      return route.fulfill({ json: { ok: true, paths: [sourcePath] } });
+    },
+    "**/api/code/preview/status?**": route => route.fulfill({ json: { ok: true, preview: { status: "stopped", available: true, errors: [] } } })
+  };
+  for (const [pattern, handler] of Object.entries(routes)) await context.route(pattern, handler);
+  try {
+    const filesPane = frame.locator('#panel-tabs [data-workspace-tab="code"]');
+    const reviewPane = frame.locator('#panel-tabs [data-workspace-tab="changes"]');
+    const editor = frame.locator("#code");
+    const activeFile = frame.locator("#active-file");
+    const tabs = frame.locator("#file-tabs");
+    const tab = path => tabs.locator(".file-tab", { hasText: path });
+    const closeTab = path => tabs.getByRole("button", { name: `Close ${path}`, exact: true });
+    const openFile = path => frame.locator("#tree .tree-item", { hasText: path }).click();
+    const conflictDraft = "<h1>Unsaved draft</h1>\n";
+    const compare = frame.getByRole("button", { name: "Compare with saved file" });
+    const reload = frame.getByRole("button", { name: "Reload saved file" });
+    const save = frame.locator("#save");
+    await filesPane.click();
+    await frame.locator("#refresh-tree").click();
+    await openFile(sourcePath);
+    await editor.fill(conflictDraft);
+    await save.click();
+    await compare.waitFor({ state: "visible" });
+    check(await reload.isVisible() && await editor.inputValue() === conflictDraft, "File write conflict preserves the draft and offers Compare and Reload");
+    await compare.click();
+    await frame.locator("#pane-terminal").waitFor({ state: "visible" });
+    const output = await frame.locator("#output").innerText();
+    check(output.includes("-<h1>Saved outside the editor</h1>") && output.includes("+<h1>Unsaved draft</h1>"), "Compare shows the saved-to-draft diff");
+    await filesPane.click();
+    const readsBeforeDismissal = reads.length;
+    const reloadMessage = await respondToConfirmation(page, reload, false);
+    check(reloadMessage.includes(sourcePath) && await editor.inputValue() === conflictDraft && reads.length === readsBeforeDismissal, "Declining reload keeps the draft without reloading");
+    files.set(sourcePath, { content: latestContent, sha256: latestHash });
+    await respondToConfirmation(page, reload, true);
+    await reload.waitFor({ state: "hidden" });
+    check(await editor.inputValue() === latestContent && !(await compare.isVisible()) && await save.isDisabled(), "Confirmed reload reads the latest content and clears the draft and conflict");
+    await editor.fill("<h1>Saved after reloading</h1>\n");
+    await save.click();
+    await frame.locator("#status", { hasText: `Saved ${sourcePath}` }).waitFor({ state: "visible" });
+    check(writes.at(-1)?.expected_sha256 === latestHash, "The next save uses the reloaded source hash");
+
+    await openFile(notesPath);
+    await closeTab(notesPath).click();
+    check(await closeTab(notesPath).count() === 0 && (await activeFile.innerText()).startsWith(sourcePath), "Closing a clean active tab activates its neighbor");
+    await openFile(notesPath);
+    await editor.fill("Notes draft\n");
+    const closeMessage = await respondToConfirmation(page, closeTab(notesPath), false);
+    check(closeMessage.includes(notesPath) && await editor.inputValue() === "Notes draft\n", "Declining to close a dirty tab keeps its draft");
+    await respondToConfirmation(page, closeTab(notesPath), true);
+    check(await closeTab(notesPath).count() === 0 && (await activeFile.innerText()).startsWith(sourcePath), "Confirming dirty tab close discards the draft and activates the adjacent tab");
+
+    await editor.fill("Draft on the changed file\n");
+    await openFile(notesPath);
+    const notesDraft = "Unrelated notes draft\n";
+    await editor.fill(notesDraft);
+    await reviewPane.click();
+    const apply = frame.locator("#apply-all");
+    const applyMessage = await respondToConfirmation(page, apply, false);
+    check(applyMessage.includes(sourcePath) && !applyMessage.includes(notesPath) && applies.length === 0, "Apply asks to discard only drafts on selected paths and cancellation sends no mutation");
+    await filesPane.click();
+    await tab(sourcePath).click();
+    check(await editor.inputValue() === "Draft on the changed file\n", "Declining Apply keeps the affected draft");
+    await reviewPane.click();
+    await respondToConfirmation(page, apply, true);
+    await frame.locator("#status", { hasText: "1 reviewed change(s) applied" }).waitFor({ state: "visible" });
+    await filesPane.click();
+    await tab(sourcePath).click();
+    check(applies.length === 1 && await editor.inputValue() === "<h1>Applied change</h1>\n", "Confirmed Apply replaces the affected draft with the applied file");
+    await editor.fill("Draft before undo\n");
+    await tab(notesPath).click();
+    check(await editor.inputValue() === notesDraft, "Apply retains unrelated open drafts");
+
+    await reviewPane.click();
+    const undo = frame.locator("#undo-changes");
+    const undoMessage = await respondToConfirmation(page, undo, false);
+    check(undoMessage.includes(sourcePath) && undoMessage.includes(notesPath) && undos.length === 0, "Undo lists every dirty open file and cancellation sends no mutation");
+    await filesPane.click();
+    await tab(notesPath).click();
+    const keptNotes = await editor.inputValue() === notesDraft;
+    await tab(sourcePath).click();
+    check(keptNotes && await editor.inputValue() === "Draft before undo\n", "Declining Undo keeps the open drafts");
+    await reviewPane.click();
+    await respondToConfirmation(page, undo, true);
+    await frame.locator("#status", { hasText: "Undid the fixture change" }).waitFor({ state: "visible" });
+    check(undos.length === 1 && undos[0].confirm === true && await tabs.locator(".file-tab").count() === 0, "Confirmed Undo sends the mutation and clears the approved drafts");
+
+    await filesPane.click();
+    await openFile(notesPath);
+    await editor.fill("Draft before restore\n");
+    await reviewPane.click();
+    const restore = frame.locator("#checkpoint-list").getByRole("button", { name: "Restore", exact: true });
+    const restoreMessage = await respondToConfirmation(page, restore, false);
+    check(restoreMessage.includes(notesPath) && restores.length === 0, "Checkpoint restore lists unsaved drafts and cancellation sends no mutation");
+    await filesPane.click();
+    check(await editor.inputValue() === "Draft before restore\n", "Declining checkpoint restore keeps the draft");
+    await reviewPane.click();
+    await respondToConfirmation(page, restore, true);
+    await frame.locator("#status", { hasText: "Restored 1 file(s) from checkpoint" }).waitFor({ state: "visible" });
+    await filesPane.click();
+    check(restores.length === 1 && restores[0].commit === checkpoint && restores[0].confirm === true && await editor.isDisabled(), "Confirmed checkpoint restore sends the mutation and clears the editor");
+    await openFile(sourcePath);
+    await closeTab(sourcePath).click();
+    check(await tabs.locator(".file-tab").count() === 0 && await editor.isDisabled() && await editor.inputValue() === "", "Closing the last tab clears and disables the editor");
+  } finally {
+    for (const [pattern, handler] of Object.entries(routes)) await context.unroute(pattern, handler);
+  }
 }
 
 // Regression: a running Preview iframe must not reload on status refreshes or re-renders, and the
@@ -692,6 +861,7 @@ async function run() {
         if (previewVisible) await checkContrast(frame, "#chat-start-preview", "Visible \"Preview my app\" after messages");
         await checkNoOverflow(frame, "workspace iframe after messages");
         if (viewport.name === VIEWPORTS[0].name) {
+          await checkEditorDraftSafety(page, frame);
           await checkPreviewCancellation(page, frame);
           await checkPreviewFramesStayLoaded(page, frame);
         }
@@ -714,7 +884,7 @@ async function run() {
     console.error(`\nFAIL FELTUS CODE browser UI check: ${failures.length} assertion(s) failed.`);
     process.exit(1);
   }
-  console.log("\nPASS FELTUS CODE browser UI check: navigation, layout, contrast, stream-failure handling, workspace retry, and agent, Preview, and dependency cancellation");
+  console.log("\nPASS FELTUS CODE browser UI check: navigation, layout, contrast, stream-failure handling, workspace retry, cancellation, and editor draft safety");
 }
 
 await run();

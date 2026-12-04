@@ -408,9 +408,59 @@ function renderTabs() {
     button.className = `file-tab${state.activePath === filePath ? " active" : ""}`;
     button.textContent = `${file.dirty ? "● " : ""}${filePath}`;
     button.title = filePath;
-    button.onclick = () => openFile(filePath);
-    tabs.append(button);
+    button.onclick = () => openFile(filePath).catch(showError);
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "iconbtn";
+    close.setAttribute("aria-label", `Close ${filePath}`);
+    close.title = `Close ${filePath}`;
+    close.textContent = "×";
+    close.onclick = () => closeFileTab(filePath);
+    tabs.append(button, close);
   }
+}
+
+function dirtyFileDrafts(paths = state.files.keys()) {
+  const drafts = new Map();
+  for (const path of paths) {
+    const file = state.files.get(path);
+    if (file?.dirty) drafts.set(path, { file, content: file.content });
+  }
+  return drafts;
+}
+
+function confirmDiscardDrafts(message, drafts) {
+  if (!drafts.size) return window.confirm(message);
+  return window.confirm(`${message}\n\nDiscard unsaved drafts for:\n${[...drafts.keys()].join("\n")}\n\nChoose Cancel to keep editing.`);
+}
+
+function discardFileBuffers(paths, confirmedDrafts) {
+  for (const path of paths) {
+    const file = state.files.get(path);
+    const draft = confirmedDrafts.get(path);
+    // A draft made or edited while the request was in flight was never approved for discard.
+    if (file?.dirty && (draft?.file !== file || draft.content !== file.content)) {
+      file.conflict = true;
+    } else {
+      state.files.delete(path);
+    }
+  }
+  if (!state.files.has(state.activePath)) state.activePath = state.files.keys().next().value || null;
+}
+
+function closeFileTab(filePath) {
+  const drafts = dirtyFileDrafts([filePath]);
+  if (drafts.size && !confirmDiscardDrafts(`Close ${filePath}?`, drafts)) return;
+  const paths = [...state.files.keys()];
+  const index = paths.indexOf(filePath);
+  const adjacentPath = paths[index + 1] || paths[index - 1] || null;
+  state.files.delete(filePath);
+  if (state.activePath === filePath) state.activePath = adjacentPath;
+  renderTabs();
+  renderEditor();
+  updateSelectionState();
+  const adjacentTab = $$(".file-tab", $("file-tabs")).find(tab => tab.title === adjacentPath);
+  (adjacentTab || $("go-to-file")).focus();
 }
 
 function highlightCode(source, filePath = "") {
@@ -436,6 +486,8 @@ function renderLineNumbers() {
 
 function renderEditor() {
   const file = state.files.get(state.activePath);
+  $("compare-saved-file").hidden = !file?.conflict;
+  $("reload-saved-file").hidden = !file?.conflict;
   if (!file) {
     $("active-file").textContent = "No file selected";
     $("code").value = "";
@@ -448,11 +500,11 @@ function renderEditor() {
     $("replace-code").disabled = true;
     return;
   }
-  $("active-file").textContent = `${state.activePath}${file.dirty ? " · Modified" : ""}${file.redacted ? " · Protected view" : ""}`;
+  $("active-file").textContent = `${state.activePath}${file.dirty ? " · Modified" : ""}${file.conflict ? " · Changed on disk" : ""}${file.redacted ? " · Protected view" : ""}`;
   if ($("code").value !== file.content) $("code").value = file.content;
   const editable = state.capabilities.canEditCode && file.editable;
   $("code").disabled = !editable;
-  $("save").disabled = !editable || !file.dirty;
+  $("save").disabled = !editable || !file.dirty || Boolean(file.saving || file.conflict);
   $("rename-file").disabled = !state.capabilities.canEditCode;
   $("delete-file").disabled = !state.capabilities.canEditCode;
   $("replace-code").disabled = !state.capabilities.canEditCode || !file.editable;
@@ -471,20 +523,45 @@ function updateDirtyState() {
 }
 
 async function saveFile() {
-  const file = state.files.get(state.activePath);
-  if (!file || !file.editable || !file.dirty || !state.capabilities.canEditCode) return;
-  const result = await api(projectQuery("/api/code/file"), {
-    method: "PUT",
-    body: JSON.stringify({ app_id: projectId, path: state.activePath, content: file.content, expected_sha256: file.sha256 })
-  });
-  file.original = file.content;
-  file.sha256 = result.sha256;
-  file.dirty = false;
-  renderTabs();
+  const filePath = state.activePath;
+  const file = state.files.get(filePath);
+  if (!file || !file.editable || !file.dirty || file.saving || file.conflict || !state.capabilities.canEditCode) return;
+  const content = file.content;
+  file.saving = true;
   renderEditor();
+  try {
+    const result = await api(projectQuery("/api/code/file"), {
+      method: "PUT",
+      body: JSON.stringify({ app_id: projectId, path: filePath, content, expected_sha256: file.sha256 })
+    });
+    file.original = content;
+    file.sha256 = result.sha256;
+    file.dirty = file.content !== content;
+  } catch (error) {
+    if (error?.code !== "FILE_WRITE_CONFLICT") throw error;
+    file.conflict = true;
+    if (state.files.get(filePath) === file) setStatus(`${filePath} changed on disk. Your draft is kept. Compare or reload the saved file.`, true);
+    return;
+  } finally {
+    file.saving = false;
+    renderTabs();
+    renderEditor();
+  }
   await refreshGitStatus();
-  setStatus(`Saved ${state.activePath}`);
+  setStatus(`Saved ${filePath}`);
   for (const issue of await syncLocalFolderAfterChange()) setStatus(issue, true);
+}
+
+async function readProjectFile(filePath) {
+  const result = await api(projectQuery(`/api/code/file?path=${encodeURIComponent(filePath)}`));
+  return {
+    content: result.content || "",
+    original: result.content || "",
+    sha256: result.sha256,
+    redacted: result.redacted === true,
+    editable: result.editable !== false,
+    dirty: false
+  };
 }
 
 async function openFile(filePath) {
@@ -496,21 +573,60 @@ async function openFile(filePath) {
     updateContextChips();
     return;
   }
-  const result = await api(projectQuery(`/api/code/file?path=${encodeURIComponent(filePath)}`));
-  state.files.set(filePath, {
-    content: result.content || "",
-    original: result.content || "",
-    sha256: result.sha256,
-    redacted: result.redacted === true,
-    editable: result.editable !== false,
-    dirty: false
-  });
+  const file = await readProjectFile(filePath);
+  if (!state.files.has(filePath)) state.files.set(filePath, file);
   state.activePath = filePath;
   renderTabs();
   renderEditor();
   switchPane("code");
   updateContextChips();
-  setStatus(`Opened ${filePath}${result.redacted ? " in protected read-only view" : ""}`);
+  setStatus(`Opened ${filePath}${state.files.get(filePath).redacted ? " in protected read-only view" : ""}`);
+}
+
+async function compareSavedFile() {
+  const filePath = state.activePath;
+  const draft = state.files.get(filePath);
+  if (!draft?.conflict) return;
+  const saved = await readProjectFile(filePath);
+  if (state.activePath !== filePath || state.files.get(filePath) !== draft) return;
+  const savedLines = saved.content.split("\n");
+  const draftLines = draft.content.split("\n");
+  let start = 0;
+  while (start < savedLines.length && start < draftLines.length && savedLines[start] === draftLines[start]) start += 1;
+  let savedEnd = savedLines.length;
+  let draftEnd = draftLines.length;
+  while (savedEnd > start && draftEnd > start && savedLines[savedEnd - 1] === draftLines[draftEnd - 1]) {
+    savedEnd -= 1;
+    draftEnd -= 1;
+  }
+  const diff = savedEnd === start && draftEnd === start ? "The saved file and draft have the same content." : [
+    `--- saved/${filePath}`,
+    `+++ draft/${filePath}`,
+    `@@ -${start + 1},${savedEnd - start} +${start + 1},${draftEnd - start} @@`,
+    ...savedLines.slice(start, savedEnd).map(line => `-${line}`),
+    ...draftLines.slice(start, draftEnd).map(line => `+${line}`)
+  ].join("\n");
+  showTaskOutput({ task: `Compare with saved file · ${filePath}`, stdout: diff }, "Ready");
+  switchPane("terminal");
+}
+
+async function reloadSavedFile() {
+  const filePath = state.activePath;
+  const draft = state.files.get(filePath);
+  if (!draft?.conflict) return;
+  const content = draft.content;
+  if (!confirmDiscardDrafts(`Reload the saved version of ${filePath}?`, dirtyFileDrafts([filePath]))) return;
+  const saved = await readProjectFile(filePath);
+  if (state.files.get(filePath) !== draft) return;
+  if (draft.content !== content) {
+    setStatus(`The draft for ${filePath} changed while reloading. Your edits were kept.`, true);
+    return;
+  }
+  state.files.set(filePath, saved);
+  renderTabs();
+  renderEditor();
+  updateSelectionState();
+  setStatus(`Reloaded ${filePath} from disk.`);
 }
 
 function makeTreeRow(item, depth) {
@@ -2074,12 +2190,13 @@ async function applyChanges(selectedOnly) {
   }
   const mediumReview = state.changeSet.contract_review?.review_required_operations || productionization?.contract_review?.review_required_operations || [];
   const mediumPaths = [...new Set(mediumReview.filter(item => selectedIds.includes(item.operation_id)).map(item => item.path))].sort();
+  const drafts = dirtyFileDrafts(new Set(selectedOperations.flatMap(operation => operation.type === "rename" ? [operation.from, operation.to] : [operation.path])));
   const wording = contractChanges.length
     ? `Owner approval required for protected contract changes. Review the exact diff and potential compatibility, migration, and rollback impact before continuing.\n\n${impact}\n\nApprove these exact paths?`
     : productionization && mediumPaths.length
       ? `Review the complete diff and approve these medium-risk files before applying:\n\n${mediumPaths.join("\n")}\n\nApply the validated productionization plan?`
       : destructive ? "This selection deletes a file. Apply the selected changes?" : `Apply ${selectedOperations.length} reviewed file change(s)?`;
-  if (!window.confirm(wording)) return;
+  if (!confirmDiscardDrafts(wording, drafts)) return;
   const result = await api(projectQuery("/api/code/change-set/apply"), {
     method: "POST",
     body: JSON.stringify({
@@ -2103,11 +2220,7 @@ async function applyChanges(selectedOnly) {
   state.lastAppliedPaths = result.result.applied.flatMap(operation => operation.type === "rename" ? [operation.from, operation.to] : [operation.path]);
   $("undo-section").hidden = false;
   $("undo-description").textContent = result.result.summary;
-  for (const operation of selectedOperations) {
-    state.files.delete(operation.path || operation.from);
-    if (operation.to) state.files.delete(operation.to);
-  }
-  state.activePath = null;
+  discardFileBuffers(state.lastAppliedPaths, drafts);
   state.changeSet = null;
   renderChangeSet(null);
   renderTabs();
@@ -2149,15 +2262,16 @@ async function rejectChanges() {
 }
 
 async function undoChanges() {
-  if (!state.undo || (!state.undo.autoApplied && !window.confirm("Undo the last applied change set? FELTUS will stop if any affected file changed afterward."))) return;
+  if (!state.undo) return;
+  const drafts = dirtyFileDrafts();
+  if ((!state.undo.autoApplied || drafts.size) && !confirmDiscardDrafts("Undo the last applied change set? FELTUS will stop if any affected file changed afterward.", drafts)) return;
   const result = await api(projectQuery("/api/code/change-set/undo"), {
     method: "POST",
     body: JSON.stringify({ app_id: projectId, undo_token: state.undo.token, confirm: true })
   });
   state.undo = null;
   state.lastAppliedProductionizationRunId = null;
-  state.files.clear();
-  state.activePath = null;
+  discardFileBuffers(state.files.keys(), drafts);
   $("undo-section").hidden = true;
   renderTabs();
   renderEditor();
@@ -2960,10 +3074,10 @@ async function compareCheckpoint(commit) {
 }
 
 async function restoreCheckpoint(commit) {
-  if (!window.confirm("Restore tracked project files to this checkpoint? Git history will remain intact and the restore will appear as working changes.")) return;
+  const drafts = dirtyFileDrafts();
+  if (!confirmDiscardDrafts("Restore tracked project files to this checkpoint? Git history will remain intact and the restore will appear as working changes.", drafts)) return;
   const result = await api(projectQuery("/api/code/checkpoint/restore"), { method: "POST", body: JSON.stringify({ app_id: projectId, commit, confirm: true }) });
-  state.files.clear();
-  state.activePath = null;
+  discardFileBuffers(state.files.keys(), drafts);
   renderTabs();
   renderEditor();
   await Promise.all([loadTree(), refreshGitStatus()]);
@@ -3734,6 +3848,8 @@ function bindEvents() {
   $("code").addEventListener("scroll", renderLineNumbers);
   $("code").addEventListener("select", updateSelectionState);
   $("save").onclick = () => saveFile().catch(showError);
+  $("compare-saved-file").onclick = () => compareSavedFile().catch(showError);
+  $("reload-saved-file").onclick = () => reloadSavedFile().catch(showError);
   $("initialize-workspace").onclick = () => initializeWorkspace().catch(showError);
   $("retry-load-workspace").onclick = retryLoadWorkspace;
   $("refresh-tree").onclick = () => loadTree().catch(showError);
