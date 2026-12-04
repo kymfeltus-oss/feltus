@@ -7,6 +7,7 @@
 //   - readable foreground/background contrast on "Run agent" and "Preview my app"
 //   - a submitted prompt stays cleared when the agent stream fails, and the thread
 //     shows the exact error with a Retry button (turn.error, HTTP error, network drop)
+//   - workspace boot retries and cancellation of an agent execution after reconnect
 //
 // Agent requests are intercepted in the browser, so the check never calls the AI model
 // and never changes workspace files. It only runs against a loopback host.
@@ -341,6 +342,71 @@ async function submitAndExpectBanner(frame, { prompt, expectedMessage, label, re
   check(await frame.locator("#send-ai").isEnabled(), `${label}: the composer is usable again`);
 }
 
+async function setupWorkspaceRecoveryCheck(context) {
+  let workspaceFailures = 0;
+  await context.route("**/api/code/bootstrap?**", route => workspaceFailures < 2
+    ? route.fulfill({ status: 503, json: { ok: false, error: "UI check: simulated bootstrap failure." } })
+    : route.continue());
+  await context.route("**/api/code/workspace?**", route => {
+    // The outer Code page checks workspace metadata before opening the iframe.
+    if (workspaceFailures >= 2 || new URL(route.request().frame().url()).pathname !== "/api/code/ui") return route.continue();
+    workspaceFailures += 1;
+    return route.fulfill({ status: 503, json: { ok: false, error: `UI check: workspace load failed (${workspaceFailures}).` } });
+  });
+
+  const cancelRequests = [];
+  let releaseFailedCancel;
+  const pendingCancel = new Promise(resolve => { releaseFailedCancel = resolve; });
+  let cancelAccepted = false;
+  let pollsAfterCancel = 0;
+  await context.route("**/api/code/ai/executions?**", route => route.fulfill({ json: {
+    ok: true,
+    executions: [{ execution_id: UI_EXECUTION_ID, status: cancelAccepted && ++pollsAfterCancel > 1 ? "cancelled" : "running" }]
+  } }));
+  await context.route("**/api/code/ai/cancel?**", async route => {
+    const request = route.request();
+    cancelRequests.push({ method: request.method(), executionId: request.postDataJSON()?.execution_id });
+    if (cancelRequests.length === 1) {
+      await pendingCancel;
+      return route.fulfill({ status: 503, json: { ok: false, code: "UI_CANCEL_FAILED", error: "UI check: simulated stop failure." } });
+    }
+    cancelAccepted = true;
+    return route.fulfill({ status: 202, json: { ok: true, execution_id: UI_EXECUTION_ID, status: "cancelling" } });
+  });
+
+  return async frame => {
+    const bootError = frame.locator("#workspace-boot-error");
+    const retry = bootError.getByRole("button", { name: "Retry loading workspace" });
+    const workspace = frame.locator("#workspace-app");
+    await bootError.waitFor({ state: "visible" });
+    check(await retry.isVisible(), "Workspace boot failure offers Retry loading workspace");
+    check(!(await workspace.isVisible()) && !(await frame.locator("#workspace-setup").isVisible()), "Workspace and setup stay hidden on boot failure");
+    await retry.click();
+    await bootError.locator("pre", { hasText: "workspace load failed (2)" }).waitFor({ state: "attached" });
+    check(await retry.isEnabled(), "A failed workspace retry displays the new error and re-enables Retry");
+    await retry.click();
+    await workspace.waitFor({ state: "visible" });
+    check(!(await bootError.isVisible()), "Workspace retry restores the workspace and hides the boot error");
+
+    const stop = frame.locator("#cancel-ai");
+    await stop.waitFor({ state: "visible" });
+    check(await stop.isEnabled() && await frame.locator("#agent-execution-state").innerText() === "Running", "Reconnecting to a running execution shows Running and enables Stop");
+    await stop.click();
+    try {
+      check(await stop.isDisabled(), "Stop is disabled while the cancellation request is in flight");
+    } finally {
+      releaseFailedCancel();
+    }
+    const banner = frame.locator(".agent-execution-banner", { hasText: "UI check: simulated stop failure." });
+    await banner.waitFor({ state: "visible" });
+    check(await stop.isEnabled() && await frame.locator("#status").getAttribute("data-error") === "true", "A rejected Stop shows the cancellation error and enables another attempt");
+    await stop.click();
+    await stop.waitFor({ state: "hidden", timeout: 15000 });
+    check(cancelRequests.length === 2 && cancelRequests.every(request => request.method === "POST" && request.executionId === UI_EXECUTION_ID), "Stop posts the reconciled execution ID on both attempts");
+    check(pollsAfterCancel >= 2 && await stop.isEnabled() && await frame.locator("#agent-execution-state").innerText() === "Cancelled", "Polling continues through Running, then hides and resets Stop after cancellation");
+  };
+}
+
 async function run() {
   try {
     const response = await fetch(new URL(CODE_PATH, BASE_URL), { signal: AbortSignal.timeout(5000) });
@@ -368,6 +434,7 @@ async function run() {
       const page = await context.newPage();
       const pageErrors = [];
       page.on("pageerror", error => pageErrors.push(error.message));
+      const checkWorkspaceRecovery = viewport.name === VIEWPORTS[0].name ? await setupWorkspaceRecoveryCheck(context) : null;
       let agentMode = "turn-error";
       let agentRequests = 0;
       const plan = {
@@ -456,6 +523,7 @@ async function run() {
         }
         await page.waitForFunction(() => document.documentElement.scrollWidth > 0);
         const frame = await iframeHandle.contentFrame();
+        if (checkWorkspaceRecovery) await checkWorkspaceRecovery(frame);
         await frame.waitForSelector("#send-ai", { state: "visible", timeout: 30000 });
         await frame.waitForFunction(() => !document.body.classList.contains("workspace-not-initialized") && document.getElementById("workspace-app")?.hidden === false, null, { timeout: 30000 });
         // Wait until capabilities have loaded; before that, permissions are still the empty defaults.
@@ -551,7 +619,7 @@ async function run() {
     console.error(`\nFAIL FELTUS CODE browser UI check: ${failures.length} assertion(s) failed.`);
     process.exit(1);
   }
-  console.log("\nPASS FELTUS CODE browser UI check: navigation, layout, contrast, and stream-failure handling at desktop, narrow, and mobile widths");
+  console.log("\nPASS FELTUS CODE browser UI check: navigation, layout, contrast, stream-failure handling, workspace retry, and reconnect cancellation");
 }
 
 await run();

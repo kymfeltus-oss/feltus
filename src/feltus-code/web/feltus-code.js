@@ -37,6 +37,7 @@ const state = {
   contextReferences: [],
   approvalMode: "auto_edit",
   activeExecutionId: null,
+  cancellingExecutionId: null,
   pendingResumeExecutionId: null,
   executionStatus: null,
   executionPollTimer: null,
@@ -1242,7 +1243,12 @@ function beginAI(agent) {
   if (state.aiRequest) return null;
   const controller = new AbortController();
   state.aiRequest = controller;
+  clearTimeout(state.executionPollTimer);
+  state.executionPollTimer = null;
+  state.activeExecutionId = null;
+  state.executionStatus = null;
   $("cancel-ai").hidden = false;
+  $("cancel-ai").disabled = false;
   $("send-ai").disabled = true;
   $("run-agent").disabled = true;
   $("start-build").disabled = true;
@@ -1261,6 +1267,7 @@ function finishAI(controller) {
   }
   $("chat-progress")?.remove();
   $("cancel-ai").hidden = true;
+  $("cancel-ai").disabled = false;
   setAgentState(null);
   applyPermissions();
 }
@@ -1896,40 +1903,93 @@ function renderExecutionBanner(execution, retryAction = null) {
   return banner;
 }
 
+function scheduleExecutionPoll(delay = 4000) {
+  clearTimeout(state.executionPollTimer);
+  state.executionPollTimer = setTimeout(() => reconcileExecutions().catch(() => {}), delay);
+}
+
 async function cancelActiveExecution() {
   const executionId = state.activeExecutionId;
   const request = state.aiRequest;
+  const button = $("cancel-ai");
+  if (button.disabled) return;
   if (!executionId) { request?.abort(); return; }
+  button.disabled = true;
+  state.cancellingExecutionId = executionId;
   try {
     await api(projectQuery("/api/code/ai/cancel"), { method: "POST", body: JSON.stringify({ app_id: projectId, execution_id: executionId }) });
+    if (state.aiRequest !== request || state.activeExecutionId !== executionId || (!request && state.executionStatus !== "running")) return;
     setExecutionLabel("Cancelling");
     setStatus("Cancelling the agent; staged work is being saved…");
-    // The stream ends with the cancelled status; abort only if the server does not respond.
-    setTimeout(() => { if (state.aiRequest === request) request?.abort(); }, 20000);
-  } catch {
-    request?.abort();
+    if (request) {
+      // The stream ends with the cancelled status; abort only if the server does not respond.
+      setTimeout(() => { if (state.aiRequest === request) request.abort(); }, 20000);
+    } else {
+      const banner = $("conversation").querySelector(".agent-execution-banner");
+      if (banner?.dataset.executionId === executionId) banner.remove();
+      scheduleExecutionPoll(1000);
+    }
+  } catch (error) {
+    if (request) {
+      request.abort();
+    } else if (!state.aiRequest && state.activeExecutionId === executionId && state.executionStatus === "running") {
+      const message = `FELTUS couldn’t stop the agent. ${errorMessage(error)}`;
+      button.disabled = false;
+      setStatus(message, true);
+      renderExecutionBanner({ execution_id: executionId, status: "running", blocker: message });
+    }
+  } finally {
+    if (state.cancellingExecutionId === executionId) state.cancellingExecutionId = null;
   }
 }
 
 // After a refresh or reconnect, show the authoritative state of the latest execution.
 async function reconcileExecutions() {
   if (state.aiRequest) return;
+  const pollTimer = state.executionPollTimer;
+  const threadId = state.codeThreadId;
   let latest;
   try {
-    const query = state.codeThreadId ? `?thread_id=${encodeURIComponent(state.codeThreadId)}` : "";
+    const query = threadId ? `?thread_id=${encodeURIComponent(threadId)}` : "";
     latest = (await api(projectQuery(`/api/code/ai/executions${query}`))).executions?.[0];
   } catch {
+    if (!state.aiRequest && pollTimer === state.executionPollTimer && state.executionStatus === "running") scheduleExecutionPoll();
     return;
+  }
+  if (state.aiRequest || pollTimer !== state.executionPollTimer) return;
+  if (threadId !== state.codeThreadId) {
+    scheduleExecutionPoll();
+    return;
+  }
+  const wasRunning = state.executionStatus === "running";
+  const sameExecution = state.activeExecutionId === latest?.execution_id;
+  const button = $("cancel-ai");
+  state.activeExecutionId = latest?.execution_id || null;
+  state.executionStatus = latest?.status || null;
+  if (latest?.status === "running") {
+    $("agent-execution").hidden = false;
+    button.hidden = false;
+    button.disabled = state.cancellingExecutionId === latest.execution_id;
+    setExecutionLabel("Running");
+    if (!wasRunning || !sameExecution) setStatus("An agent execution is still running on the server. This view will update when it stops.");
+    scheduleExecutionPoll();
+    return;
+  }
+  clearTimeout(state.executionPollTimer);
+  state.executionPollTimer = null;
+  button.hidden = true;
+  button.disabled = false;
+  if (wasRunning) {
+    if (latest) {
+      const label = executionStatusLabel(latest.status);
+      setExecutionLabel(label);
+      setStatus(`Agent execution: ${label}.`);
+    } else {
+      resetExecutionTimeline();
+      setStatus("No agent execution is running in this thread.");
+    }
   }
   if (!latest) return;
-  state.activeExecutionId = latest.execution_id;
-  state.executionStatus = latest.status;
-  if (latest.status === "running") {
-    setStatus("An agent execution is still running on the server. This view will update when it stops.");
-    clearTimeout(state.executionPollTimer);
-    state.executionPollTimer = setTimeout(() => reconcileExecutions().catch(() => {}), 4000);
-    return;
-  }
   const undoToken = latest.applied?.undo_token;
   if (undoToken && !state.undo) {
     try {
@@ -3429,6 +3489,7 @@ async function loadWorkspace() {
   const prefetched = name => sections[name]?.ok === true ? sections[name].data : null;
   const section = (name, route) => prefetched(name) || api(projectQuery(route));
   const workspace = await section("workspace", "/api/code/workspace");
+  $("workspace-boot-error").hidden = true;
   if (!workspace.initialized) {
     const access = await section("capabilities", "/api/code/capabilities");
     state.capabilities = access.capabilities || {};
@@ -3490,6 +3551,24 @@ function showError(error) {
   setStatus("FELTUS couldn’t complete that request. Please try again.", true);
   setAssistantError(error);
   if (state.activePane === "terminal") showTaskOutput({ task: "Stopped", code: null, stderr: error.message }, "Failed");
+}
+
+async function retryLoadWorkspace() {
+  const button = $("retry-load-workspace");
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    await loadWorkspace();
+  } catch (error) {
+    $("workspace-setup").hidden = true;
+    $("workspace-app").hidden = true;
+    $("toggle-panel").hidden = true;
+    renderFriendlyError($("workspace-boot-error-details"), error);
+    $("workspace-boot-error").hidden = false;
+    setStatus("FELTUS couldn’t load the workspace. Please try again.", true);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function createProjectFile(kind) {
@@ -3614,6 +3693,7 @@ function bindEvents() {
   $("code").addEventListener("select", updateSelectionState);
   $("save").onclick = () => saveFile().catch(showError);
   $("initialize-workspace").onclick = () => initializeWorkspace().catch(showError);
+  $("retry-load-workspace").onclick = retryLoadWorkspace;
   $("refresh-tree").onclick = () => loadTree().catch(showError);
   $("tree-up").onclick = () => { state.expanded.clear(); loadTree().catch(showError); };
   $("new-file").onclick = () => createProjectFile("file").catch(showError);
@@ -3811,11 +3891,7 @@ async function boot() {
     $("initialize-workspace").disabled = true;
     return;
   }
-  try {
-    await loadWorkspace();
-  } catch (error) {
-    showError(error);
-  }
+  await retryLoadWorkspace();
 }
 
 boot();
