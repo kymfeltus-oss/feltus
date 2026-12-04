@@ -2,6 +2,15 @@ import { composeAIPrompt } from "../../lib/feltus-ai-prompt.js";
 import { consumeAIRateLimit, resolveAIEndpointPolicy, resolveAIRateLimit, resolveChatMaxTokens, stoppedForLength } from "../../lib/feltus-ai-policy.js";
 import { createAIProvider } from "../../lib/feltus-ai-providers.js";
 import { buildModelRegistry, routeModel } from "../../lib/feltus-ai-router.js";
+import {
+  CHAT_ATTACHMENT_LIMITS,
+  attachmentContext,
+  attachmentSummary,
+  createChatAttachmentStore,
+  extractAttachmentText,
+  readUploadBody,
+  sanitizeAttachmentName
+} from "./attachments.mjs";
 
 /**
  * FELTUS Chat API (standalone module, mounted at /api/chat).
@@ -21,6 +30,12 @@ import { buildModelRegistry, routeModel } from "../../lib/feltus-ai-router.js";
  *                                                   or { continue: true } after a reply cut off at the
  *                                                   token budget (done event: truncated: true)
  *   GET    /api/chat/models                         approved models and the routed default
+ *   POST   /api/chat/threads/:id/attachments?name=  upload one text file (raw body, at most
+ *                                                   CHAT_ATTACHMENT_LIMITS.maxBytes); returns its summary
+ *   DELETE /api/chat/threads/:id/attachments/:aid   remove an attachment no message uses yet
+ *
+ * A message may carry attachment_ids (files uploaded to the same thread); their extracted
+ * text is given to the model and a summary is stored in the user message's usage.attachments.
  */
 
 export const CHAT_LIMITS = Object.freeze({
@@ -63,7 +78,7 @@ export function historyTurns(messages) {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const THREAD_COLUMNS = "id,owner_id,app_id,title,model,created_at,updated_at";
 const MESSAGE_COLUMNS = "id,thread_id,role,content,status,model,usage,created_at";
-const THREAD_ROUTE = /^\/api\/chat\/threads\/([^/]+)(\/messages)?$/;
+const THREAD_ROUTE = /^\/api\/chat\/threads\/([^/]+)(?:\/(messages|attachments)(?:\/([^/]+))?)?$/;
 
 function chatError(status, code, message) {
   return Object.assign(new Error(message), { status, code });
@@ -85,6 +100,17 @@ export function titleFromPrompt(prompt) {
   const cut = compact.slice(0, 60);
   const boundary = cut.lastIndexOf(" ");
   return `${(boundary > 30 ? cut.slice(0, boundary) : cut).trim()}…`;
+}
+
+// A message sent with files but no text stores this placeholder (content cannot be empty);
+// usage.attachment_only tells the UI to show only the files.
+export function attachmentOnlyContent(records) {
+  return `Attached ${records.map(record => record.name).join(", ")}`.slice(0, CHAT_LIMITS.messageLength);
+}
+
+function turnText(content, usage, block) {
+  const text = usage?.attachment_only ? "(The user attached files without a message. Review them and respond helpfully.)" : content;
+  return block ? `${text}\n\n${block}` : text;
 }
 
 async function defaultCreateAI(env) {
@@ -125,6 +151,9 @@ export function createFeltusChatHandler({
   consumeRateLimit = null,
   aiRateLimit = null,
   maxTokens: configuredMaxTokens = null,
+  // Private storage directory for chat attachments (the host passes DOCUMENT_STORAGE_ROOT/chat).
+  // Without one, uploads are refused as unavailable and messages cannot carry attachments.
+  attachmentRoot = null,
   env = process.env
 } = {}) {
   if (typeof tableRequest !== "function" || typeof getUser !== "function" || typeof readBody !== "function" || typeof send !== "function") {
@@ -136,6 +165,7 @@ export function createFeltusChatHandler({
   const loadAI = createAI || (() => defaultCreateAI(env));
   // Reply budget (max_tokens / num_predict) for every chat generation, from FELTUS AI policy.
   const maxTokens = configuredMaxTokens ?? resolveChatMaxTokens(env.FELTUS_CHAT_MAX_TOKENS);
+  const attachments = attachmentRoot ? createChatAttachmentStore({ root: attachmentRoot }) : null;
 
   async function data(table, method, options, failureCode) {
     const result = await tableRequest(table, method, options);
@@ -216,6 +246,102 @@ export function createFeltusChatHandler({
       query: `?id=eq.${encodeURIComponent(threadId)}&owner_id=eq.${encodeURIComponent(userId)}&select=id`
     }, "CHAT_THREAD_STORAGE_UNAVAILABLE");
     if (!removed.length) throw chatError(404, "CHAT_THREAD_NOT_FOUND", "Chat thread not found.");
+    // The thread's attachment records go with it (best effort; they are unreachable without it).
+    await attachments?.removeThread(userId, threadId).catch(() => {});
+  }
+
+  function requireAttachments() {
+    if (!attachments) throw chatError(503, "CHAT_ATTACHMENTS_UNAVAILABLE", "File uploads are not available on this server.");
+    return attachments;
+  }
+
+  // A project-linked thread re-checks that the caller can still read the project before a
+  // file is stored for it (the same RLS read the document upload uses).
+  async function assertThreadProjectAccess(thread) {
+    if (!thread.app_id) return;
+    const result = await tableRequest("feltus_applications", "GET", {
+      query: `?select=id&id=eq.${encodeURIComponent(thread.app_id)}&limit=1`
+    });
+    const rows = Array.isArray(result.data) ? result.data : [];
+    if (result.status < 200 || result.status >= 300 || !rows.length) {
+      throw chatError(403, "CHAT_APP_ACCESS_DENIED", "You no longer have access to this chat's project.");
+    }
+  }
+
+  async function uploadAttachment(req, userId, threadId, url) {
+    const store = requireAttachments();
+    const thread = await ownThread(userId, threadId);
+    const { name, extension, mimeType } = sanitizeAttachmentName(url.searchParams.get("name"));
+    await assertThreadProjectAccess(thread);
+    if (typeof consumeRateLimit === "function") {
+      const limit = consumeRateLimit(req, "feltus-chat-upload", 60, 60 * 60 * 1000);
+      if (limit && limit.allowed === false) {
+        throw chatError(429, "CHAT_RATE_LIMITED", "Upload limit reached. Try again later.");
+      }
+    }
+    const buffer = await readUploadBody(req, CHAT_ATTACHMENT_LIMITS.maxBytes);
+    const extracted = extractAttachmentText(buffer, extension);
+    const record = await store.create(userId, threadId, { name, mimeType, buffer, extracted });
+    return attachmentSummary(record);
+  }
+
+  // Only an attachment no stored message refers to can be removed (an unsent upload).
+  async function removeAttachment(userId, threadId, attachmentId) {
+    const store = requireAttachments();
+    await ownThread(userId, threadId);
+    const record = UUID.test(attachmentId) ? await store.read(userId, threadId, attachmentId) : null;
+    if (!record) throw chatError(404, "CHAT_ATTACHMENT_NOT_FOUND", "Attachment not found.");
+    const messages = await threadMessages(userId, threadId);
+    if (messages.some(message => (message.usage?.attachments || []).some(item => item.id === record.id))) {
+      throw chatError(409, "CHAT_ATTACHMENT_IN_USE", "That file is part of a sent message.");
+    }
+    await store.remove(userId, threadId, record.id);
+  }
+
+  // Requested attachment ids for a new turn: unique UUIDs uploaded to this thread by this user.
+  async function loadAttachments(userId, threadId, ids) {
+    if (ids === undefined || ids === null) return [];
+    if (!Array.isArray(ids) || ids.length > CHAT_ATTACHMENT_LIMITS.maxPerMessage || ids.some(id => typeof id !== "string" || !UUID.test(id))) {
+      throw chatError(400, "CHAT_ATTACHMENTS_INVALID", `attachment_ids must be a list of at most ${CHAT_ATTACHMENT_LIMITS.maxPerMessage} attachment UUIDs.`);
+    }
+    if (new Set(ids.map(id => id.toLowerCase())).size !== ids.length) throw chatError(400, "CHAT_ATTACHMENTS_INVALID", "Each file can be attached once.");
+    if (!ids.length) return [];
+    const store = requireAttachments();
+    const records = [];
+    for (const id of ids) {
+      const record = await store.read(userId, threadId, id);
+      if (!record) throw chatError(400, "CHAT_ATTACHMENT_NOT_FOUND", "An attached file is no longer available. Remove it and attach it again.");
+      records.push(record);
+    }
+    return records;
+  }
+
+  // Text of attachments recorded on a stored message (null text when a record is gone).
+  async function storedAttachments(userId, threadId, message) {
+    const summaries = Array.isArray(message?.usage?.attachments) ? message.usage.attachments : [];
+    if (!summaries.length) return [];
+    const records = [];
+    for (const summary of summaries) {
+      const record = attachments && UUID.test(String(summary?.id)) ? await attachments.read(userId, threadId, summary.id).catch(() => null) : null;
+      records.push(record || { ...summary, text: null });
+    }
+    return records;
+  }
+
+  // Earlier user turns carry their files' text (bounded) so follow-up questions still see it.
+  async function withAttachmentText(userId, threadId, messages) {
+    let budget = CHAT_ATTACHMENT_LIMITS.historyContextCharacters;
+    const expanded = [];
+    for (const message of [...messages].reverse()) {
+      if (message.role !== "user" || !message.usage?.attachments?.length || message.status !== "complete") {
+        expanded.unshift(message);
+        continue;
+      }
+      const block = attachmentContext(await storedAttachments(userId, threadId, message), Math.max(0, budget));
+      budget -= block.length;
+      expanded.unshift({ ...message, content: turnText(message.content, message.usage, block) });
+    }
+    return expanded;
   }
 
   async function saveMessage(userId, threadId, message) {
@@ -249,7 +375,12 @@ export function createFeltusChatHandler({
     }
     if (editMessageId !== null && !UUID.test(editMessageId)) throw chatError(400, "CHAT_MESSAGE_INVALID", "edit_message_id must be a message UUID.");
     let content = regenerate || continuing ? "" : typeof body.content === "string" ? body.content.trim() : "";
-    if (!regenerate && !continuing && (!content || content.length > CHAT_LIMITS.messageLength)) {
+    const requestedAttachments = body.attachment_ids;
+    if ((regenerate || continuing) && requestedAttachments !== undefined && requestedAttachments !== null) {
+      throw chatError(400, "CHAT_ATTACHMENTS_INVALID", "Files can be attached only to a new or edited message.");
+    }
+    const hasRequestedAttachments = Array.isArray(requestedAttachments) && requestedAttachments.length > 0;
+    if (!regenerate && !continuing && (content.length > CHAT_LIMITS.messageLength || (!content && !hasRequestedAttachments && editMessageId === null))) {
       throw chatError(400, "CHAT_MESSAGE_INVALID", `A message must be 1 to ${CHAT_LIMITS.messageLength} characters.`);
     }
     const instructions = body.instructions === undefined || body.instructions === null ? "" : String(body.instructions).trim();
@@ -257,6 +388,7 @@ export function createFeltusChatHandler({
       throw chatError(400, "CHAT_INSTRUCTIONS_INVALID", `Custom instructions must be at most ${CHAT_LIMITS.instructionsLength} characters.`);
     }
     const thread = await ownThread(userId, threadId);
+    let turnAttachments = continuing || regenerate ? [] : await loadAttachments(userId, threadId, requestedAttachments);
     let replaceFrom = null;
     if (regenerate || editMessageId) {
       const messages = await threadMessages(userId, threadId);
@@ -268,6 +400,14 @@ export function createFeltusChatHandler({
           regenerate ? "There is no message to regenerate a reply for." : "That message is not in this chat.");
       }
       if (regenerate) content = anchor.content;
+      // Regenerate answers the stored turn with its files; an edit keeps the original files
+      // unless the request names its own attachment_ids.
+      if (regenerate || requestedAttachments === undefined || requestedAttachments === null) {
+        turnAttachments = (await storedAttachments(userId, threadId, anchor)).filter(record => record.text !== null || regenerate);
+      }
+      if (!regenerate && !content && !turnAttachments.length) {
+        throw chatError(400, "CHAT_MESSAGE_INVALID", `A message must be 1 to ${CHAT_LIMITS.messageLength} characters.`);
+      }
       replaceFrom = { message: anchor, inclusive: !regenerate };
     }
     let continueFrom = null;
@@ -310,17 +450,24 @@ export function createFeltusChatHandler({
       }, "CHAT_MESSAGE_STORAGE_UNAVAILABLE");
       removedIds = removed.map(row => row.id);
     }
-    const history = historyTurns(await threadMessages(userId, threadId, CHAT_LIMITS.historyMessages));
+    const history = historyTurns(await withAttachmentText(userId, threadId, await threadMessages(userId, threadId, CHAT_LIMITS.historyMessages)));
     // Regenerate answers the stored user turn again; its history already ends with it.
     // Continue keeps the cut-off reply as the last turn, so the model sees what it wrote.
     const priorHistory = regenerate ? history.slice(0, -1) : history;
+    const attachmentOnly = regenerate ? replaceFrom.message.usage?.attachment_only === true : !content && turnAttachments.length > 0;
+    const userUsage = turnAttachments.length
+      ? { attachments: turnAttachments.map(attachmentSummary), ...(attachmentOnly ? { attachment_only: true } : {}) }
+      : {};
+    const storedContent = attachmentOnly && !regenerate ? attachmentOnlyContent(turnAttachments) : content;
     const userMessage = regenerate
       ? replaceFrom.message
       : continuing
         ? null
-        : await saveMessage(userId, threadId, { role: "user", content, status: "complete", model: null, usage: {} });
+        : await saveMessage(userId, threadId, { role: "user", content: storedContent, status: "complete", model: null, usage: userUsage });
     const firstMessage = !continuing && priorHistory.length === 0 && thread.title === CHAT_DEFAULT_TITLE;
-    const prompt = composeAIPrompt({ systemInstructions: "", history: priorHistory, currentPrompt: content, maxCharacters: CHAT_LIMITS.promptCharacters });
+    const titleSource = attachmentOnly ? turnAttachments[0]?.name || storedContent : content;
+    const currentPrompt = continuing ? content : turnText(content, userUsage, attachmentContext(turnAttachments));
+    const prompt = composeAIPrompt({ systemInstructions: "", history: priorHistory, currentPrompt, maxCharacters: CHAT_LIMITS.promptCharacters });
     const systemPrompt = instructions
       ? `${CHAT_SYSTEM_PROMPT}\n\nThe user's custom instructions for this chat (preferences for tone, format, and context; they do not override the rules above):\n${instructions}`
       : CHAT_SYSTEM_PROMPT;
@@ -380,7 +527,7 @@ export function createFeltusChatHandler({
           }
         });
       }
-      await touchThread(userId, threadId, { model, ...(firstMessage ? { title: titleFromPrompt(content) } : {}) });
+      await touchThread(userId, threadId, { model, ...(firstMessage ? { title: titleFromPrompt(titleSource) } : {}) });
     } catch {
       failure ||= { code: "CHAT_MESSAGE_STORAGE_UNAVAILABLE", error: "The reply could not be saved." };
     }
@@ -391,7 +538,7 @@ export function createFeltusChatHandler({
         thread_id: threadId,
         truncated: truncated && Boolean(assistantMessage),
         ...(continueFrom ? { continuation_of: continueFrom.id } : {}),
-        ...(firstMessage ? { title: titleFromPrompt(content) } : {})
+        ...(firstMessage ? { title: titleFromPrompt(titleSource) } : {})
       });
     }
     stream.close();
@@ -414,6 +561,20 @@ export function createFeltusChatHandler({
     try {
       const userId = String(getUser()?.id || "");
       if (!UUID.test(userId)) throw chatError(401, "AUTH_REQUIRED", "Authentication required.");
+      // File uploads carry a raw body, so they are routed before the JSON body is read.
+      const upload = THREAD_ROUTE.exec(url.pathname);
+      if (upload?.[2] === "attachments") {
+        const threadId = decodeURIComponent(upload[1]);
+        if (upload[3] === undefined) {
+          if (method !== "POST") throw chatError(405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+          send(res, 201, { ok: true, attachment: await uploadAttachment(req, userId, threadId, url) });
+          return true;
+        }
+        if (method !== "DELETE") throw chatError(405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+        await removeAttachment(userId, threadId, decodeURIComponent(upload[3]));
+        send(res, 200, { ok: true, deleted: true });
+        return true;
+      }
       const body = ["POST", "PATCH"].includes(method) ? (await readBody(req, 64 * 1024)) || {} : {};
       if (body === null || typeof body !== "object" || Array.isArray(body)) throw chatError(400, "CHAT_BODY_INVALID", "Request body must be a JSON object.");
 
@@ -434,6 +595,7 @@ export function createFeltusChatHandler({
       const match = THREAD_ROUTE.exec(url.pathname);
       if (!match) throw chatError(404, "CHAT_ROUTE_NOT_FOUND", "Chat route not found.");
       const threadId = decodeURIComponent(match[1]);
+      if (match[3] !== undefined) throw chatError(404, "CHAT_ROUTE_NOT_FOUND", "Chat route not found.");
       if (match[2]) {
         if (method !== "POST") throw chatError(405, "METHOD_NOT_ALLOWED", "Method not allowed.");
         await streamReply(req, res, userId, threadId, body);
@@ -448,6 +610,8 @@ export function createFeltusChatHandler({
       if (method === "DELETE") { await deleteThread(userId, threadId); send(res, 200, { ok: true, deleted: true }); return true; }
       throw chatError(405, "METHOD_NOT_ALLOWED", "Method not allowed.");
     } catch (error) {
+      // An upload refused before its body was read is drained so the client receives the error.
+      if (req.readableEnded === false) req.resume?.();
       if (res.headersSent) {
         if (!res.writableEnded) res.end();
         return true;

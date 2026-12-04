@@ -34,6 +34,7 @@
       </a>
     </aside>
     <div id="sidebar-scrim" class="sidebar-scrim" hidden></div>
+    <div id="drop-overlay" class="drop-overlay" hidden><div>Drop files to attach them to your message</div></div>
 
     <main class="chat-main">
       <header class="chat-header">
@@ -48,6 +49,10 @@
               <option value="">Auto</option>
             </select>
           </label>
+          <button id="voice-mode" class="header-button voice-mode" type="button" aria-pressed="false" title="Voice mode: speak your message and hear FELTUS reply">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></svg>
+            <span>Voice mode</span>
+          </button>
           <button id="open-instructions" class="header-button" type="button" aria-haspopup="dialog" aria-controls="instructions-dialog">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg>
             <span>Instructions</span>
@@ -82,11 +87,26 @@
             Continue generating
           </button>
         </div>
+        <div id="voice-bar" class="voice-bar" hidden>
+          <span id="voice-status" class="voice-status" role="status" aria-live="polite"></span>
+          <button id="stop-speaking" class="continue-button" type="button" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+            Stop speaking
+          </button>
+        </div>
         <form id="composer" class="composer">
+          <ul id="attachment-tray" class="attachment-tray" aria-label="Files to send" hidden></ul>
+          <input id="file-input" class="visually-hidden" type="file" multiple tabindex="-1" aria-hidden="true">
+          <button id="attach" class="attach-button" type="button" aria-label="Attach files" title="Attach files (text, code, Markdown, CSV, JSON; up to 1 MB each)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 11.5 12 20a5.5 5.5 0 0 1-7.8-7.8l8.9-8.9a3.7 3.7 0 0 1 5.2 5.2l-8.9 8.9a1.8 1.8 0 0 1-2.6-2.6l8.2-8.2"/></svg>
+          </button>
           <label class="visually-hidden" for="prompt">Message FELTUS</label>
           <textarea id="prompt" rows="1" maxlength="8000" placeholder="Message FELTUS" autocomplete="off"></textarea>
           <div class="composer-actions">
             <span id="char-count" class="char-count" aria-live="polite"></span>
+            <button id="mic" class="mic-button" type="button" aria-label="Start voice input" aria-pressed="false" title="Start voice input">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/></svg>
+            </button>
             <button id="stop" class="stop-button" type="button" hidden aria-label="Stop generating" title="Stop generating">
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
             </button>
@@ -95,7 +115,7 @@
             </button>
           </div>
         </form>
-        <p class="composer-note">FELTUS AI can make mistakes. Check important information.</p>
+        <p class="composer-note"><span id="attach-hint">Attach up to 5 text, code, Markdown, CSV, or JSON files (1 MB each) with the clip button, drag and drop, or paste.</span> FELTUS AI can make mistakes. Check important information.</p>
       </footer>
     </main>
   </div>

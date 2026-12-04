@@ -5616,7 +5616,9 @@ const handleFeltusChatApi = createFeltusChatHandler({
   getUser: () => activeSession()?.user || null,
   createAI: async () => (await createConfiguredAI()).ai,
   consumeRateLimit: consumeOperationRateLimit,
-  aiRateLimit: FELTUS_CODE_AI_RATE_LIMIT
+  aiRateLimit: FELTUS_CODE_AI_RATE_LIMIT,
+  // Chat attachments live in the private document storage root, scoped by owner and thread.
+  attachmentRoot: path.join(DOCUMENT_STORAGE_ROOT, "chat")
 });
 
 const handleGithubApi = createGithubApiHandler({

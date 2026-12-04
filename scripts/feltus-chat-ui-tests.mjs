@@ -18,7 +18,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createFeltusChatHandler } from "../src/feltus-chat/server/routes.mjs";
-import { createSseParser, escapeHtml, filterThreads, groupThreads, renderMarkdown } from "../src/feltus-chat/web/feltus-chat.js";
+import { ATTACHMENT_EXTENSIONS, ATTACHMENT_LIMITS, attachmentProblem, createSseParser, escapeHtml, fileExtension, filterThreads, formatBytes, groupThreads, renderMarkdown, speakableText } from "../src/feltus-chat/web/feltus-chat.js";
+import { CHAT_ATTACHMENT_LIMITS, CHAT_ATTACHMENT_TYPES } from "../src/feltus-chat/server/attachments.mjs";
 import { createChatStore, scriptedAI } from "./feltus-chat-fixtures.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -106,6 +107,34 @@ await test("thread list: grouped by recency, newest first, and searchable by tit
   assert.equal(filterThreads(threads, "").length, 5);
 });
 
+await test("attachments: the browser checks match the server's types and limits", () => {
+  assert.deepEqual([...ATTACHMENT_EXTENSIONS].sort(), Object.keys(CHAT_ATTACHMENT_TYPES).sort(), "the composer accepts exactly the server's types");
+  assert.equal(ATTACHMENT_LIMITS.maxBytes, CHAT_ATTACHMENT_LIMITS.maxBytes);
+  assert.equal(ATTACHMENT_LIMITS.maxPerMessage, CHAT_ATTACHMENT_LIMITS.maxPerMessage);
+  assert.equal(attachmentProblem({ name: "notes.md", size: 10 }), null);
+  assert.equal(attachmentProblem({ name: "C:\\fakepath\\data.JSON", size: 10 }), null, "extensions are case-insensitive");
+  assert.match(attachmentProblem({ name: "photo.png", size: 10, type: "image/png" }), /^Images can't be read/);
+  assert.match(attachmentProblem({ name: "clipboard", size: 10, type: "image/png" }), /^Images can't be read/, "pasted screenshots are reported as images");
+  assert.match(attachmentProblem({ name: "report.pdf", size: 10 }), /^PDF files aren't supported/);
+  assert.match(attachmentProblem({ name: "Makefile", size: 10 }), /^This file type isn't supported/);
+  assert.equal(attachmentProblem({ name: "empty.txt", size: 0 }), "This file is empty.");
+  assert.equal(attachmentProblem({ name: "big.txt", size: 2 * 1024 * 1024 }), "Too large (2 MB). The limit is 1 MB.");
+  assert.equal(fileExtension("archive.tar.gz"), ".gz");
+  assert.equal(fileExtension(".env"), "", "a dotfile has no extension");
+  assert.deepEqual([formatBytes(12), formatBytes(1536), formatBytes(1024 * 1024)], ["12 B", "1.5 KB", "1 MB"]);
+});
+
+await test("voice: replies are reduced to readable prose before they are spoken", () => {
+  assert.equal(speakableText([
+    "## Plan", "", "Here is **bold**, __strong__, *italic*, _soft_ and ~~old~~ text with `npm test`.",
+    "See [the docs](https://example.com/docs) or https://example.org/x.", "", "```js", "const secret = 42;", "```", "",
+    "- item one", "2. item two", "", "| A | B |", "|---|---|", "| 1 | 2 |", "", "> quoted", "---", "![chart](https://x.test/c.png)"
+  ].join("\n")), "Plan. Here is bold, strong, italic, soft and old text with npm test. See the docs or link. Code block omitted. item one. item two. A, B. 1, 2. quoted. chart.");
+  assert.equal(speakableText("~~~\nunclosed code"), "Code block omitted.", "code is never read out, even mid-stream");
+  assert.equal(speakableText("snake_case_name stays intact"), "snake_case_name stays intact.");
+  assert.equal(speakableText(""), "");
+});
+
 // ----- 2. Wiring -------------------------------------------------------------------------------
 await test("wiring: /chat is served only after the sign-in check, and the workspace bar links to it", () => {
   const server = fs.readFileSync(path.join(root, "src", "server.js"), "utf8");
@@ -121,6 +150,14 @@ await test("wiring: /chat is served only after the sign-in check, and the worksp
   assert.match(page, /<link rel="stylesheet" href="\/chat-assets\/feltus-chat\.css">/);
   assert.match(page, /<script type="module" src="\/chat-assets\/feltus-chat\.js"><\/script>/);
   assert.doesNotMatch(page, /<script>(?!\s*<\/script>)/, "no inline scripts");
+  assert.match(page, /<button id="attach" class="attach-button" type="button" aria-label="Attach files"/, "the composer has an attach button");
+  assert.match(page, /<input id="file-input" class="visually-hidden" type="file" multiple/);
+  assert.match(page, /<ul id="attachment-tray" class="attachment-tray" aria-label="Files to send" hidden><\/ul>/);
+  assert.match(page, /Attach up to 5 text, code, Markdown, CSV, or JSON files \(1 MB each\)/, "the limits are stated in the composer");
+  assert.match(page, /<button id="mic" class="mic-button" type="button" aria-label="Start voice input" aria-pressed="false"/, "the composer has a microphone button");
+  assert.match(page, /<button id="voice-mode" class="header-button voice-mode" type="button" aria-pressed="false"/, "the header has a Voice mode toggle");
+  assert.match(page, /<span id="voice-status" class="voice-status" role="status" aria-live="polite"><\/span>/, "voice status is announced, not alerted");
+  assert.match(page, /<button id="stop-speaking" class="continue-button" type="button" hidden>/);
 });
 
 // ----- 3. Browser ----------------------------------------------------------------------------
@@ -183,12 +220,14 @@ const reply = (prompt, options) => {
 const store = createChatStore();
 store.as(USER_ID);
 const ai = scriptedAI([reply], { models: ["llama3:8b", "qwen2.5-coder:7b"], delayMs: 12 });
+const ATTACHMENT_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "feltus-chat-ui-attachments-"));
 const chatHandler = createFeltusChatHandler({
   tableRequest: (...args) => store.tableRequest(...args),
   getUser: () => ({ id: USER_ID }),
   readBody: async req => { let text = ""; for await (const chunk of req) text += chunk; return JSON.parse(text || "{}"); },
   send: (res, status, data) => { res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" }); res.end(JSON.stringify(data)); },
   createAI: async () => ai,
+  attachmentRoot: ATTACHMENT_ROOT,
   env: { FELTUS_AI_MODEL: "llama3:8b", FELTUS_AI_RATE_LIMIT_MAX: "unlimited" }
 });
 const STATIC = {
@@ -446,6 +485,276 @@ try {
       assert.equal(await page.locator("#continue-bar").isVisible(), false);
     });
 
+    // Expected HTTP refusals in the attachment tests show up as console resource errors.
+    const dropExpectedResourceErrors = statuses => {
+      for (let index = pageErrors.length - 1; index >= 0; index -= 1) {
+        if (statuses.some(status => pageErrors[index].includes(`status of ${status}`))) pageErrors.splice(index, 1);
+      }
+    };
+    const attachedPrompt = () => ai.prompts.at(-1).prompt;
+
+    await test("browser: the attach button uploads files with progress, refuses unsupported ones, and sends them with the message", async () => {
+      await page.locator("#new-chat").click();
+      await page.locator("#empty-state").waitFor();
+      const threadsBefore = storedThreads().length;
+      await page.locator("#file-input").setInputFiles([
+        { name: "plan notes.md", mimeType: "text/markdown", buffer: Buffer.from("# Launch\nShip the beta on Friday.\n") },
+        { name: "spec.txt", mimeType: "text/plain", buffer: Buffer.from("Scope: chat uploads.") },
+        { name: "photo.png", mimeType: "image/png", buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47]) },
+        { name: "huge.log", mimeType: "text/plain", buffer: Buffer.alloc(ATTACHMENT_LIMITS.maxBytes + 10, 97) }
+      ]);
+      const tray = page.locator("#attachment-tray");
+      await tray.locator(".attachment-chip.ready", { hasText: "plan notes.md" }).waitFor();
+      await tray.locator(".attachment-chip.ready", { hasText: "spec.txt" }).waitFor();
+      assert.equal(storedThreads().length, threadsBefore + 1, "files attached together share one new chat");
+      const image = tray.locator(".attachment-chip.error", { hasText: "photo.png" });
+      assert.match(await image.locator(".attachment-detail").textContent(), /^Images can't be read by the FELTUS AI model yet\./);
+      assert.equal(await image.getByRole("button", { name: /^Retry/ }).count(), 0, "an unsupported file is not retryable");
+      assert.match(await tray.locator(".attachment-chip.error", { hasText: "huge.log" }).textContent(), /Too large \(1 MB\)\. The limit is 1 MB\./);
+      await page.locator("#prompt").fill("Summarize the attached plan");
+      assert.equal(await page.locator("#send").isDisabled(), true, "failed files hold the message back");
+      await image.getByRole("button", { name: "Remove photo.png" }).click();
+      await tray.getByRole("button", { name: "Remove huge.log" }).click();
+      assert.equal(await page.locator("#send").isDisabled(), false);
+      await page.locator("#send").click();
+      const user = page.locator(".message.user").last();
+      await user.locator(".message-attachments .attachment-chip", { hasText: "plan notes.md" }).waitFor();
+      await page.locator("#send").waitFor({ state: "visible" });
+      assert.equal(await tray.isHidden(), true, "the composer tray is cleared after sending");
+      assert.deepEqual(await user.locator(".attachment-name").allTextContents(), ["plan notes.md", "spec.txt"]);
+      assert.equal(await user.locator(".bubble").textContent(), "Summarize the attached plan");
+      assert.match(attachedPrompt(), /CURRENT USER PROMPT\nSummarize the attached plan\n\nATTACHED FILES[\s\S]*--- FILE: plan notes\.md \(text\/markdown[\s\S]*Ship the beta on Friday\.[\s\S]*--- FILE: spec\.txt/, "the model received the file text");
+      const threadId = new URL(page.url()).searchParams.get("thread");
+      assert.deepEqual(storedMessages(threadId)[0].usage.attachments.map(file => file.name), ["plan notes.md", "spec.txt"]);
+      await page.reload();
+      await page.locator(".message.user .attachment-chip").first().waitFor();
+      assert.deepEqual(await page.locator(".message.user .attachment-name").allTextContents(), ["plan notes.md", "spec.txt"], "attachments reload from storage");
+    });
+
+    await test("browser: a failed upload shows its error and Retry uploads it again", async () => {
+      let failures = 1;
+      await page.route("**/attachments?name=*", route => {
+        if (failures-- > 0) return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ code: "CHAT_STORAGE", error: "Storage is busy. Try again." }) });
+        return route.continue();
+      });
+      await page.locator("#file-input").setInputFiles([{ name: "retry.csv", mimeType: "text/csv", buffer: Buffer.from("a,b\n1,2\n") }]);
+      const chip = page.locator("#attachment-tray .attachment-chip", { hasText: "retry.csv" });
+      await chip.locator(".attachment-detail", { hasText: "Storage is busy. Try again." }).waitFor();
+      assert.equal(await page.locator("#send").isDisabled(), true);
+      await chip.getByRole("button", { name: "Retry retry.csv" }).click();
+      await page.locator("#attachment-tray .attachment-chip.ready", { hasText: "retry.csv" }).waitFor();
+      await page.unroute("**/attachments?name=*");
+      // A file the server refuses (not UTF-8 text) is reported and is not retryable.
+      await page.locator("#file-input").setInputFiles([{ name: "latin1.txt", mimeType: "text/plain", buffer: Buffer.from([0x63, 0x61, 0x66, 0xe9]) }]);
+      const refused = page.locator("#attachment-tray .attachment-chip.error", { hasText: "latin1.txt" });
+      await refused.locator(".attachment-detail", { hasText: "That file isn't UTF-8 text." }).waitFor();
+      assert.equal(await refused.getByRole("button", { name: /^Retry/ }).count(), 0);
+      await refused.getByRole("button", { name: "Remove latin1.txt" }).click();
+      // Removing an uploaded, unsent file deletes it on the server.
+      const threadId = new URL(page.url()).searchParams.get("thread");
+      const recordsFor = () => fs.readdirSync(path.join(ATTACHMENT_ROOT, USER_ID, threadId)).length;
+      const before = recordsFor();
+      await page.locator("#attachment-tray").getByRole("button", { name: "Remove retry.csv" }).click();
+      const deadline = Date.now() + 3000;
+      while (recordsFor() === before && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(recordsFor(), before - 1, "the unsent upload was removed from storage");
+      assert.equal(await page.locator("#attachment-tray").isHidden(), true);
+      dropExpectedResourceErrors([503, 415]);
+    });
+
+    await test("browser: files can be dropped onto the page or pasted, and sent without text", async () => {
+      await page.locator("#new-chat").click();
+      await page.locator("#empty-state").waitFor();
+      await page.evaluate(() => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File(["region,total\nwest,10\n"], "q3 sales.csv", { type: "text/csv" }));
+        document.dispatchEvent(new DragEvent("dragenter", { dataTransfer: transfer, bubbles: true, cancelable: true }));
+        window.__overlayShown = !document.getElementById("drop-overlay").hidden;
+        document.body.dispatchEvent(new DragEvent("drop", { dataTransfer: transfer, bubbles: true, cancelable: true }));
+      });
+      assert.equal(await page.evaluate(() => window.__overlayShown), true, "dragging files over the page shows the drop target");
+      assert.equal(await page.locator("#drop-overlay").isHidden(), true, "the drop target hides after the drop");
+      await page.locator("#attachment-tray .attachment-chip.ready", { hasText: "q3 sales.csv" }).waitFor();
+      await page.evaluate(() => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File(["const ready = true;\n"], "snippet.js", { type: "text/javascript" }));
+        document.getElementById("prompt").dispatchEvent(new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true }));
+      });
+      await page.locator("#attachment-tray .attachment-chip.ready", { hasText: "snippet.js" }).waitFor();
+      assert.equal(await page.locator("#prompt").inputValue(), "", "pasting files does not paste text");
+      assert.equal(await page.locator("#send").isDisabled(), false, "files alone can be sent");
+      await page.locator("#send").click();
+      const user = page.locator(".message.user").last();
+      await user.locator(".attachment-chip", { hasText: "snippet.js" }).waitFor();
+      await page.locator("#send").waitFor({ state: "visible" });
+      assert.equal(await user.locator(".bubble").isHidden(), true, "a files-only message shows just its files");
+      await page.waitForFunction(() => document.querySelector("#chat-title").textContent === "q3 sales.csv");
+      assert.match(attachedPrompt(), /CURRENT USER PROMPT\n\(The user attached files without a message\. Review them and respond helpfully\.\)\n\nATTACHED FILES[\s\S]*region,total\nwest,10[\s\S]*const ready = true;/);
+    });
+
+    // ----- Voice: SpeechRecognition and speechSynthesis are replaced with scripted mocks. -----
+    const speechMocks = () => {
+      window.__voiceLog = [];
+      window.__recognitions = [];
+      class MockRecognition {
+        constructor() { this.continuous = true; this.interimResults = false; window.__recognitions.push(this); }
+        start() { this.running = true; window.__voiceLog.push("start"); }
+        stop() { window.__voiceLog.push("stop"); this.running = false; setTimeout(() => this.onend?.(), 0); }
+        abort() { window.__voiceLog.push("abort"); this.running = false; setTimeout(() => { this.onerror?.({ error: "aborted" }); this.onend?.(); }, 0); }
+      }
+      window.SpeechRecognition = MockRecognition;
+      window.webkitSpeechRecognition = MockRecognition;
+      const result = (text, isFinal) => Object.assign([{ transcript: text, confidence: 0.9 }], { isFinal });
+      window.__say = (text, { final = true } = {}) => {
+        const recognition = window.__recognitions.at(-1);
+        recognition.onresult({ resultIndex: 0, results: [result(text, final)] });
+        if (final) { recognition.running = false; recognition.onend(); }
+      };
+      window.__recognitionError = error => {
+        const recognition = window.__recognitions.at(-1);
+        recognition.running = false;
+        recognition.onerror({ error });
+        recognition.onend();
+      };
+      window.__spoken = [];
+      window.__cancelled = 0;
+      // Like real browsers, cancel() ends the current utterance with an "interrupted" error and onend.
+      const synth = {
+        current: null,
+        speak(utterance) { this.current = utterance; window.__spoken.push(utterance.text); },
+        cancel() { window.__cancelled += 1; const utterance = this.current; this.current = null; utterance?.onerror?.({ error: "interrupted" }); utterance?.onend?.(); },
+        finish() { const utterance = this.current; this.current = null; utterance?.onend?.(); }
+      };
+      Object.defineProperty(window, "speechSynthesis", { configurable: true, get: () => synth });
+      window.SpeechSynthesisUtterance = class { constructor(text) { this.text = text; } };
+    };
+    const voiceContext = await browser.newContext({ viewport: { width: 1280, height: 820 } });
+    await voiceContext.addInitScript(speechMocks);
+    const voicePage = await voiceContext.newPage();
+    voicePage.on("pageerror", error => pageErrors.push(error.message));
+    voicePage.on("console", message => { if (message.type() === "error") pageErrors.push(message.text()); });
+    await voicePage.goto(`${base}/chat`);
+    await voicePage.locator("#empty-state").waitFor();
+    const mic = voicePage.locator("#mic");
+    const listeningNow = async () => (await mic.getAttribute("aria-pressed")) === "true";
+    const spoken = () => voicePage.evaluate(() => window.__spoken);
+    const cancelled = () => voicePage.evaluate(() => window.__cancelled);
+
+    await test("browser voice: dictation streams speech into the composer and toggles the listening state", async () => {
+      await voicePage.locator("#prompt").fill("Please");
+      await mic.click();
+      assert.equal(await listeningNow(), true);
+      assert.equal(await mic.getAttribute("aria-label"), "Stop voice input");
+      assert.match(await mic.getAttribute("class"), /\blistening\b/);
+      assert.equal(await voicePage.locator("#voice-status").textContent(), "Listening…");
+      assert.deepEqual(await voicePage.evaluate(() => { const r = window.__recognitions.at(-1); return [r.continuous, r.interimResults]; }), [false, true]);
+      await voicePage.evaluate(() => window.__say("summarize the", { final: false }));
+      assert.equal(await voicePage.locator("#prompt").inputValue(), "Please summarize the", "interim speech appears as it is heard");
+      await voicePage.evaluate(() => window.__say("summarize the release plan"));
+      assert.equal(await voicePage.locator("#prompt").inputValue(), "Please summarize the release plan");
+      assert.equal(await listeningNow(), false, "listening ends with the utterance");
+      assert.equal(await mic.getAttribute("aria-label"), "Start voice input");
+      assert.equal(await voicePage.locator("#voice-bar").isHidden(), true);
+      assert.equal(await voicePage.locator(".message").count(), 0, "outside voice mode dictation is never sent automatically");
+      assert.equal(await voicePage.locator("#send").isDisabled(), false);
+      await mic.click();
+      assert.equal(await listeningNow(), true);
+      await mic.click();
+      await voicePage.waitForFunction(() => document.getElementById("mic").getAttribute("aria-pressed") === "false");
+      assert.equal((await voicePage.evaluate(() => window.__voiceLog)).at(-1), "stop", "clicking again stops listening");
+      assert.equal(await voicePage.locator("#prompt").inputValue(), "Please summarize the release plan", "stopping keeps what was said");
+      assert.equal(await voicePage.locator(".message").count(), 0);
+      await voicePage.locator("#prompt").fill("");
+    });
+
+    await test("browser voice: Voice mode sends a spoken message and reads the completed reply aloud", async () => {
+      await voicePage.locator("#voice-mode").click();
+      assert.equal(await voicePage.locator("#voice-mode").getAttribute("aria-pressed"), "true");
+      assert.equal(await listeningNow(), true, "voice mode starts listening");
+      await voicePage.evaluate(() => window.__say("Explain the voice plan"));
+      await voicePage.locator(".message.assistant .code-block").waitFor();
+      await voicePage.waitForFunction(() => window.__spoken.length === 1);
+      assert.equal(await voicePage.locator(".message.user .bubble").textContent(), "Explain the voice plan", "the utterance was sent through the normal send path");
+      assert.equal(storedMessages(new URL(voicePage.url()).searchParams.get("thread")).length, 2);
+      assert.deepEqual(await spoken(), ["Here is bold text about Explain the voice plan. Code block omitted. item one. item two."], "the full reply is spoken as plain prose, after streaming completes");
+      assert.equal(await voicePage.locator("#stop-speaking").isVisible(), true, "Stop speaking is shown while audio plays");
+      assert.equal(await voicePage.locator("#voice-status").textContent(), "Speaking…");
+      assert.equal(await listeningNow(), false, "the microphone is off while FELTUS speaks");
+      await voicePage.evaluate(() => window.speechSynthesis.finish());
+      assert.equal(await voicePage.locator("#stop-speaking").isHidden(), true);
+      assert.equal(await listeningNow(), true, "hands-free: listening resumes after the reply is read");
+    });
+
+    await test("browser voice: Stop speaking, recording again, and switching chats cancel speech", async () => {
+      await voicePage.evaluate(() => window.__say("Second question"));
+      await voicePage.waitForFunction(() => window.__spoken.length === 2);
+      let before = await cancelled();
+      await voicePage.locator("#stop-speaking").click();
+      assert.ok(await cancelled() > before, "Stop speaking cancels speech synthesis");
+      assert.equal(await voicePage.locator("#stop-speaking").isHidden(), true);
+      assert.equal(await listeningNow(), false, "a cancelled reply does not reopen the microphone");
+      assert.equal(await voicePage.locator("#voice-mode").getAttribute("aria-pressed"), "true", "voice mode stays on");
+
+      const assistant = voicePage.locator(".message.assistant").first();
+      await assistant.hover();
+      await assistant.getByRole("button", { name: "Read aloud" }).click();
+      assert.equal((await spoken()).at(-1), "Here is bold text about Explain the voice plan. Code block omitted. item one. item two.", "Listen reads a completed reply");
+      assert.equal(await voicePage.locator("#stop-speaking").isVisible(), true);
+      before = await cancelled();
+      await mic.click();
+      assert.ok(await cancelled() > before, "starting to record cancels speech");
+      assert.equal(await voicePage.locator("#stop-speaking").isHidden(), true);
+      assert.equal(await listeningNow(), true);
+      await mic.click();
+      await voicePage.waitForFunction(() => document.getElementById("mic").getAttribute("aria-pressed") === "false");
+
+      await assistant.hover();
+      await assistant.getByRole("button", { name: "Read aloud" }).click();
+      assert.equal(await voicePage.locator("#stop-speaking").isVisible(), true);
+      before = await cancelled();
+      const currentThread = new URL(voicePage.url()).searchParams.get("thread");
+      await voicePage.locator(".thread-item:not([aria-current='page']) .thread-link").first().click();
+      await voicePage.waitForFunction(id => new URLSearchParams(location.search).get("thread") !== id, currentThread);
+      assert.ok(await cancelled() > before, "switching chats cancels speech");
+      assert.equal(await voicePage.locator("#stop-speaking").isHidden(), true);
+      assert.equal(await listeningNow(), false, "switching chats stops listening");
+      await voicePage.locator("#voice-mode").click();
+      assert.equal(await voicePage.locator("#voice-mode").getAttribute("aria-pressed"), "false");
+      assert.equal(await voicePage.locator(".message.assistant").first().getByRole("button", { name: "Read aloud" }).count(), 1, "completed replies offer Listen");
+    });
+
+    await test("browser voice: unsupported speech recognition and a blocked microphone degrade gracefully", async () => {
+      await mic.click();
+      await voicePage.evaluate(() => window.__recognitionError("not-allowed"));
+      assert.equal(await voicePage.locator("#voice-status").textContent(), "Microphone access is blocked. Allow the microphone for this site to talk to FELTUS.");
+      assert.match(await voicePage.locator("#voice-status").getAttribute("class"), /\berror\b/);
+      assert.equal(await listeningNow(), false);
+
+      const plainContext = await browser.newContext({ viewport: { width: 1280, height: 820 } });
+      await plainContext.addInitScript(() => {
+        for (const name of ["SpeechRecognition", "webkitSpeechRecognition"]) {
+          try { delete window[name]; } catch {}
+          if (window[name]) Object.defineProperty(window, name, { configurable: true, value: undefined });
+        }
+      });
+      const plain = await plainContext.newPage();
+      plain.on("pageerror", error => pageErrors.push(error.message));
+      plain.on("console", message => { if (message.type() === "error") pageErrors.push(message.text()); });
+      await plain.goto(`${base}/chat`);
+      await plain.locator("#empty-state").waitFor();
+      assert.equal(await plain.evaluate(() => Boolean(window.SpeechRecognition || window.webkitSpeechRecognition)), false);
+      await plain.locator("#mic").click();
+      assert.equal(await plain.locator("#voice-status").textContent(), "Voice input isn't supported in this browser. Try Chrome or Edge, or type your message.");
+      assert.equal(await plain.locator("#voice-bar").isVisible(), true);
+      assert.equal(await plain.locator("#mic").getAttribute("aria-pressed"), "false");
+      await plain.locator("#voice-mode").click();
+      assert.match(await plain.locator("#voice-status").textContent(), /^Voice input isn't supported in this browser, so type your messages\./);
+      await plain.locator("#prompt").fill("Typing still works");
+      assert.equal(await plain.locator("#send").isDisabled(), false, "the status never blocks typing or sending");
+      await plainContext.close();
+      await voiceContext.close();
+    });
+
     await test("browser: no page errors were raised", async () => {
       assert.deepEqual(pageErrors, []);
     });
@@ -453,6 +762,7 @@ try {
 } finally {
   await browser?.close();
   server.close();
+  fs.rmSync(ATTACHMENT_ROOT, { recursive: true, force: true });
 }
 
 const failed = results.filter(result => !result.ok).length;

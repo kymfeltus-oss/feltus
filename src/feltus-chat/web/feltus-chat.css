@@ -150,7 +150,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .continue-button { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 14px; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--surface); color: var(--text); font-size: 13px; font-weight: 600; box-shadow: 0 6px 24px #0006; }
 .continue-button:hover { background: var(--surface-2); border-color: #a855f799; }
 .continue-button svg { width: 15px; height: 15px; }
-.composer { display: flex; align-items: flex-end; gap: 8px; margin: 0 auto; width: min(780px, 100%); padding: 8px 8px 8px 16px; border: 1px solid var(--line-strong); border-radius: 22px; background: var(--surface); box-shadow: 0 10px 40px #0006; }
+.composer { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin: 0 auto; width: min(780px, 100%); padding: 8px 8px 8px 16px; border: 1px solid var(--line-strong); border-radius: 22px; background: var(--surface); box-shadow: 0 10px 40px #0006; }
 .composer:focus-within { border-color: #a855f799; }
 .composer textarea { flex: 1; min-height: 28px; max-height: 40vh; padding: 6px 0; border: 0; outline: 0; resize: none; background: transparent; line-height: 1.5; }
 .composer textarea::placeholder { color: var(--faint); }
@@ -162,6 +162,37 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .stop-button { background: var(--text); color: var(--bg); }
 .stop-button svg { fill: currentColor; stroke: none; }
 .composer-note { margin: 8px 0 0; color: var(--faint); font-size: 12px; text-align: center; }
+
+/* Attachments */
+.attach-button { display: grid; place-items: center; width: 36px; height: 36px; margin-left: -8px; border: 0; border-radius: 50%; background: transparent; color: var(--muted); }
+.attach-button:hover { background: var(--surface-3); color: var(--text); }
+.attachment-tray, .message-attachments { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.attachment-tray { flex-basis: 100%; padding: 4px 0 6px; }
+.message-attachments { justify-content: flex-end; max-width: min(85%, 620px); }
+.attachment-chip { position: relative; display: flex; align-items: center; gap: 8px; max-width: 260px; min-width: 0; padding: 7px 10px; overflow: hidden; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--surface-2); font-size: 13px; }
+.attachment-chip > svg { color: var(--accent); }
+.attachment-text { display: grid; min-width: 0; line-height: 1.3; }
+.attachment-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-detail { color: var(--faint); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-chip.error { border-color: #fb718566; }
+.attachment-chip.error .attachment-detail { color: var(--danger); white-space: normal; }
+.attachment-progress { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--accent); transition: width .15s ease; }
+.attachment-action { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); }
+.attachment-action:hover { background: var(--surface-3); color: var(--text); }
+.attachment-action svg { width: 15px; height: 15px; }
+/* Voice */
+.mic-button { display: grid; place-items: center; width: 36px; height: 36px; border: 0; border-radius: 50%; background: transparent; color: var(--muted); }
+.mic-button:hover { background: var(--surface-3); color: var(--text); }
+.mic-button.listening { background: var(--accent); color: var(--accent-ink); box-shadow: 0 0 0 4px var(--accent-soft); animation: listening-pulse 1.4s ease-in-out infinite; }
+.header-button.voice-mode[aria-pressed="true"] { border-color: #a855f799; background: var(--accent-soft); color: var(--text); }
+.header-button.voice-mode[aria-pressed="true"] svg { color: var(--accent); }
+.voice-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; margin: 0 auto 10px; width: min(780px, 100%); }
+.voice-status { color: var(--muted); font-size: 13px; }
+.voice-status.listening::before, .voice-status.speaking::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--accent); vertical-align: middle; animation: listening-pulse 1.4s ease-in-out infinite; }
+.voice-status.error { color: var(--danger); }
+@keyframes listening-pulse { 50% { opacity: .55; } }
+.drop-overlay { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; padding: 24px; background: #070711cc; pointer-events: none; }
+.drop-overlay > div { padding: 28px 36px; border: 2px dashed var(--accent); border-radius: 18px; background: var(--surface); font-size: 16px; }
 
 /* Buttons and dialog */
 .primary-button, .secondary-button, .text-button { min-height: 36px; padding: 0 14px; border-radius: 10px; font-size: 14px; font-weight: 600; }

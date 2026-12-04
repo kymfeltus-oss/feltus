@@ -7,6 +7,43 @@ const STORAGE_PREFIX = "feltus-chat:";
 const DRAFT_KEY = "draft";
 
 // ---------------------------------------------------------------------------------------
+// Attachments. These mirror the server's limits (src/feltus-chat/server/attachments.mjs) so
+// most problems are reported before upload; the server validates everything again.
+// ---------------------------------------------------------------------------------------
+export const ATTACHMENT_LIMITS = Object.freeze({ maxBytes: 1024 * 1024, maxPerMessage: 5 });
+export const ATTACHMENT_EXTENSIONS = Object.freeze([
+  ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".log", ".xml", ".yaml", ".yml", ".toml", ".ini",
+  ".html", ".css", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".py", ".sql", ".sh", ".java", ".go",
+  ".rb", ".rs", ".c", ".h", ".cpp", ".cs", ".php", ".swift", ".kt"
+]);
+const IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".heic", ".avif"];
+
+export function fileExtension(name) {
+  const base = String(name || "").split(/[\\/]/).pop();
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot).toLowerCase() : "";
+}
+
+export function formatBytes(bytes) {
+  const value = Number(bytes) || 0;
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${Math.round(value / 102.4) / 10} KB`;
+  return `${Math.round(value / 1024 / 102.4) / 10} MB`;
+}
+
+// The reason a file cannot be attached, or null when it may be uploaded.
+export function attachmentProblem(file) {
+  const extension = fileExtension(file?.name);
+  if (IMAGE_EXTENSIONS.includes(extension) || String(file?.type || "").startsWith("image/")) {
+    return "Images can't be read by the FELTUS AI model yet.";
+  }
+  if (!ATTACHMENT_EXTENSIONS.includes(extension)) return `${extension ? `${extension.slice(1).toUpperCase()} files aren't` : "This file type isn't"} supported. Use text, code, Markdown, CSV, or JSON.`;
+  if (!Number(file?.size)) return "This file is empty.";
+  if (Number(file.size) > ATTACHMENT_LIMITS.maxBytes) return `Too large (${formatBytes(file.size)}). The limit is ${formatBytes(ATTACHMENT_LIMITS.maxBytes)}.`;
+  return null;
+}
+
+// ---------------------------------------------------------------------------------------
 // Markdown (safe subset). Everything is HTML-escaped first; only the constructs below
 // produce markup. Links are limited to http(s) and mailto.
 // ---------------------------------------------------------------------------------------
@@ -135,6 +172,42 @@ export function renderMarkdown(source) {
 }
 
 // ---------------------------------------------------------------------------------------
+// Spoken replies: Markdown reduced to plain prose for speech synthesis. Code blocks are not
+// read out, link targets and formatting marks are dropped, and each line ends as a sentence.
+// ---------------------------------------------------------------------------------------
+export function speakableText(source) {
+  const lines = String(source ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const spoken = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const fence = /^\s{0,3}(`{3,}|~{3,})/.exec(lines[index]);
+    if (fence) {
+      const closing = new RegExp(`^\\s{0,3}${fence[1][0] === "`" ? "`" : "~"}{${fence[1].length},}\\s*$`);
+      index += 1;
+      while (index < lines.length && !closing.test(lines[index])) index += 1;
+      spoken.push("Code block omitted.");
+      continue;
+    }
+    let line = lines[index];
+    if (TABLE_DIVIDER.test(line) || /^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) continue;
+    line = line
+      .replace(/^\s{0,3}#{1,6}\s+/, "")
+      .replace(/^\s{0,3}(>\s?)+/, "")
+      .replace(/^\s*([-*+]|\d{1,9}[.)])\s+/, "")
+      .replace(/!\[([^\]\n]*)\]\([^)\s]*\)/g, "$1")
+      .replace(/\[([^\]\n]+)\]\([^)\s]+\)/g, "$1")
+      .replace(/\bhttps?:\/\/[^\s<>()]+/g, "link")
+      .replace(/`+([^`]*)`+/g, "$1")
+      .replace(/(\*\*|__|~~)(?=\S)([\s\S]*?\S)\1/g, "$2")
+      .replace(/(^|[^\w*])[*_](?=\S)([^*_\n]*?\S)[*_](?![\w*])/g, "$1$2");
+    if (line.includes("|")) line = splitRow(line).filter(Boolean).join(", ");
+    line = line.replace(/\s+/g, " ").trim();
+    if (!line) continue;
+    spoken.push(/[.!?:;,]$/.test(line) ? line : `${line}.`);
+  }
+  return spoken.join(" ");
+}
+
+// ---------------------------------------------------------------------------------------
 // SSE parsing: feed decoded text chunks; complete events are delivered in order.
 // ---------------------------------------------------------------------------------------
 export function createSseParser(onEvent) {
@@ -229,8 +302,12 @@ if (typeof document !== "undefined") {
     search: "",
     stream: null,
     editingId: null,
-    renamingId: null
+    renamingId: null,
+    // Files in the composer: { key, file, name, size, status: "uploading"|"ready"|"error",
+    // progress, error, retryable, attachment, threadId, request }
+    pending: []
   };
+  let pendingKey = 0;
 
   const store = {
     get(key) { try { return localStorage.getItem(STORAGE_PREFIX + key); } catch { return null; } },
@@ -299,6 +376,10 @@ if (typeof document !== "undefined") {
     edit: icon('<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>'),
     regenerate: icon('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>'),
     rename: icon('<path d="M4 20h4L19 9l-4-4L4 16z"/>'),
+    file: icon('<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>'),
+    speaker: icon('<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/>'),
+    close: icon('<path d="M6 6l12 12M18 6 6 18"/>'),
+    retry: icon('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>'),
     trash: icon('<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>')
   };
 
@@ -493,8 +574,22 @@ if (typeof document !== "undefined") {
       item.append(editBox(message));
       return item;
     }
+    const files = message.role === "user" && Array.isArray(message.usage?.attachments) ? message.usage.attachments : [];
+    if (files.length) {
+      const list = document.createElement("ul");
+      list.className = "message-attachments";
+      list.setAttribute("aria-label", "Attached files");
+      for (const file of files) {
+        const notes = [formatBytes(file.size_bytes)];
+        if (file.truncated) notes.push("beginning only");
+        if (file.redacted) notes.push("secrets redacted");
+        list.append(attachmentChip({ name: file.name, detail: notes.join(" · ") }));
+      }
+      item.append(list);
+    }
     const bubble = document.createElement("div");
     bubble.className = "bubble";
+    if (message.role === "user" && message.usage?.attachment_only) bubble.hidden = true;
     if (message.role === "assistant") {
       bubble.classList.add("markdown");
       if (message.pending && !message.content) bubble.innerHTML = '<span class="thinking" aria-label="FELTUS is thinking"><i></i><i></i><i></i></span>';
@@ -526,6 +621,9 @@ if (typeof document !== "undefined") {
     if (message.role === "user" && message.id && !busy) {
       meta.append(actionButton("Edit message", ICONS.edit, () => { state.editingId = message.id; renderMessages(); }));
     }
+    if (message.role === "assistant" && message.status === "complete" && message.content) {
+      meta.append(actionButton("Read aloud", ICONS.speaker, () => voice.speak(message.content), "Listen"));
+    }
     if (message.role === "assistant" && last && !busy) {
       meta.append(actionButton("Regenerate response", ICONS.regenerate, () => regenerate(), "Regenerate"));
     }
@@ -541,8 +639,10 @@ if (typeof document !== "undefined") {
   function editBox(message) {
     const box = document.createElement("div");
     box.className = "edit-box";
+    // An edit keeps the message's files; a files-only message starts with an empty text box.
+    const fileIds = (message.usage?.attachments || []).map(file => file.id);
     const area = document.createElement("textarea");
-    area.value = message.content;
+    area.value = message.usage?.attachment_only ? "" : message.content;
     area.maxLength = MAX_MESSAGE;
     area.setAttribute("aria-label", "Edit message");
     const actions = document.createElement("div");
@@ -558,12 +658,12 @@ if (typeof document !== "undefined") {
     save.textContent = "Send";
     const submit = () => {
       const content = area.value.trim();
-      if (!content) return;
+      if (!content && !fileIds.length) return;
       state.editingId = null;
-      send(content, { editMessageId: message.id });
+      send(content, { editMessageId: message.id, attachments: message.usage?.attachments || [] });
     };
     save.addEventListener("click", submit);
-    area.addEventListener("input", () => { save.disabled = !area.value.trim(); });
+    area.addEventListener("input", () => { save.disabled = !area.value.trim() && !fileIds.length; });
     area.addEventListener("keydown", event => {
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); submit(); }
       if (event.key === "Escape") { event.preventDefault(); cancel.click(); }
@@ -582,6 +682,8 @@ if (typeof document !== "undefined") {
 
   function newChat() {
     stopStream();
+    discardPending();
+    voice.interrupt();
     state.activeId = null;
     state.messages = [];
     state.editingId = null;
@@ -600,8 +702,11 @@ if (typeof document !== "undefined") {
   async function openThread(id) {
     if (id === state.activeId && state.messages.length) return;
     stopStream();
+    // Switching chats silences the previous chat's reply and stops listening.
+    voice.interrupt();
     try {
       const result = await api(`/api/chat/threads/${encodeURIComponent(id)}`);
+      if (result.thread.id !== state.activeId) discardPending();
       state.activeId = result.thread.id;
       state.messages = result.messages || [];
       state.editingId = null;
@@ -619,8 +724,15 @@ if (typeof document !== "undefined") {
     }
   }
 
-  async function ensureThread() {
-    if (state.activeId) return state.activeId;
+  // Several files attached at once share one new chat rather than each creating their own.
+  let creatingThread = null;
+  function ensureThread() {
+    if (state.activeId) return Promise.resolve(state.activeId);
+    creatingThread ||= createThread().finally(() => { creatingThread = null; });
+    return creatingThread;
+  }
+
+  async function createThread() {
     const result = await api("/api/chat/threads", { method: "POST", body: JSON.stringify({}) });
     const thread = result.thread;
     // Carry the draft chat's model and instructions over to the new chat.
@@ -650,7 +762,7 @@ if (typeof document !== "undefined") {
     if (state.stream) state.stream.abort();
   }
 
-  async function send(content, { editMessageId = null } = {}) {
+  async function send(content, { editMessageId = null, attachments = [] } = {}) {
     if (state.stream) return;
     hideBanner();
     let threadId;
@@ -664,8 +776,13 @@ if (typeof document !== "undefined") {
       const index = state.messages.findIndex(message => message.id === editMessageId);
       if (index >= 0) state.messages = state.messages.slice(0, index);
     }
-    state.messages.push({ id: null, role: "user", content, status: "complete", local: true });
-    await streamReply(threadId, { content, ...(editMessageId ? { edit_message_id: editMessageId } : {}) });
+    const usage = attachments.length ? { attachments, ...(content ? {} : { attachment_only: true }) } : {};
+    state.messages.push({ id: null, role: "user", content, status: "complete", usage, local: true });
+    await streamReply(threadId, {
+      content,
+      ...(editMessageId ? { edit_message_id: editMessageId } : {}),
+      ...(attachments.length || editMessageId ? { attachment_ids: attachments.map(file => file.id) } : {})
+    });
   }
 
   async function regenerate() {
@@ -767,6 +884,11 @@ if (typeof document !== "undefined") {
       if (thread) thread.updated_at = new Date().toISOString();
       renderThreads();
       if (shown) { renderMessages(); scrollToBottom(); }
+      // Voice mode reads each completed reply aloud (the whole reply, continuations joined).
+      if (shown && finished && !streamError && voice.active()) {
+        const spokenReply = foldContinuations(state.messages).at(-1);
+        if (spokenReply?.role === "assistant" && spokenReply.content) voice.speak(spokenReply.content);
+      }
       if (streamError && shown) {
         showBanner(streamError);
         // Re-read the stored conversation so the screen matches what was saved.
@@ -787,20 +909,398 @@ if (typeof document !== "undefined") {
     prompt.style.height = "auto";
     prompt.style.height = `${Math.min(prompt.scrollHeight, window.innerHeight * 0.4)}px`;
   }
+  // Files still uploading or failed hold the message back until they are retried or removed.
+  const pendingBlocked = () => state.pending.some(item => item.status !== "ready");
+  const readyFiles = () => state.pending.filter(item => item.status === "ready");
   function updateSend() {
     const value = $("prompt").value;
-    $("send").disabled = Boolean(state.stream) || !value.trim() || value.length > MAX_MESSAGE;
+    const blocked = pendingBlocked();
+    $("send").disabled = Boolean(state.stream) || blocked || (!value.trim() && !readyFiles().length) || value.length > MAX_MESSAGE;
+    $("send").title = blocked ? "Wait for files to finish uploading, or remove the ones that failed" : "Send message";
     $("char-count").textContent = value.length > MAX_MESSAGE - 1000 ? `${value.length} / ${MAX_MESSAGE}` : "";
   }
   function submitPrompt() {
     const prompt = $("prompt");
     const content = prompt.value.trim();
-    if (!content || state.stream || content.length > MAX_MESSAGE) return;
+    const files = readyFiles();
+    if ((!content && !files.length) || state.stream || content.length > MAX_MESSAGE || pendingBlocked()) return;
     prompt.value = "";
+    state.pending = [];
+    renderPending();
     autosize();
     updateSend();
-    send(content);
+    send(content, { attachments: files.map(item => item.attachment) });
   }
+
+  // ----- Attachments ---------------------------------------------------------------------
+  function attachmentChip({ name, detail, status = "ready", progress = 0 }) {
+    const chip = document.createElement("li");
+    chip.className = `attachment-chip ${status}`;
+    chip.title = name;
+    chip.innerHTML = ICONS.file;
+    const text = document.createElement("span");
+    text.className = "attachment-text";
+    const label = document.createElement("span");
+    label.className = "attachment-name";
+    label.textContent = name;
+    const info = document.createElement("span");
+    info.className = "attachment-detail";
+    info.textContent = detail;
+    text.append(label, info);
+    chip.append(text);
+    if (status === "uploading") {
+      const bar = document.createElement("span");
+      bar.className = "attachment-progress";
+      bar.style.width = `${Math.round(progress * 100)}%`;
+      chip.setAttribute("aria-busy", "true");
+      chip.append(bar);
+    }
+    return chip;
+  }
+
+  function chipButton(label, iconHtml, onClick) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "attachment-action";
+    button.innerHTML = iconHtml;
+    button.setAttribute("aria-label", label);
+    button.title = label;
+    button.addEventListener("click", onClick);
+    return button;
+  }
+
+  function renderPending() {
+    const tray = $("attachment-tray");
+    tray.replaceChildren();
+    tray.hidden = !state.pending.length;
+    for (const item of state.pending) {
+      const detail = item.status === "uploading"
+        ? `Uploading… ${Math.round(item.progress * 100)}%`
+        : item.status === "error"
+          ? item.error
+          : [formatBytes(item.size), item.attachment?.truncated ? "beginning only" : "", item.attachment?.redacted ? "secrets redacted" : ""].filter(Boolean).join(" · ");
+      const chip = attachmentChip({ name: item.name, detail, status: item.status, progress: item.progress });
+      chip.dataset.pendingKey = String(item.key);
+      if (item.status === "error" && item.retryable) chip.append(chipButton(`Retry ${item.name}`, ICONS.retry, () => uploadPending(item)));
+      chip.append(chipButton(`Remove ${item.name}`, ICONS.close, () => removePending(item)));
+      tray.append(chip);
+    }
+    updateSend();
+  }
+
+  function addFiles(fileList) {
+    const files = [...(fileList || [])];
+    if (!files.length) return;
+    hideBanner();
+    const room = ATTACHMENT_LIMITS.maxPerMessage - state.pending.length;
+    if (files.length > room) showBanner(new Error(`You can attach up to ${ATTACHMENT_LIMITS.maxPerMessage} files per message.`));
+    for (const file of files.slice(0, Math.max(0, room))) {
+      const problem = attachmentProblem(file);
+      const item = { key: (pendingKey += 1), file, name: file.name || "file", size: file.size, status: problem ? "error" : "uploading", progress: 0, error: problem, retryable: false, attachment: null, threadId: null, request: null };
+      state.pending.push(item);
+      if (!problem) uploadPending(item);
+    }
+    renderPending();
+    $("prompt").focus();
+  }
+
+  async function uploadPending(item) {
+    Object.assign(item, { status: "uploading", progress: 0, error: null, retryable: false });
+    renderPending();
+    let threadId;
+    try {
+      threadId = await ensureThread();
+    } catch (error) {
+      return failPending(item, error?.message || "Couldn't start a chat for this file.", true);
+    }
+    if (!state.pending.includes(item)) return;
+    item.threadId = threadId;
+    const request = new XMLHttpRequest();
+    item.request = request;
+    request.open("POST", `/api/chat/threads/${encodeURIComponent(threadId)}/attachments?name=${encodeURIComponent(item.name)}`);
+    request.setRequestHeader("Accept", "application/json");
+    request.setRequestHeader("Content-Type", item.file.type || "application/octet-stream");
+    request.upload.addEventListener("progress", event => {
+      if (!event.lengthComputable || item.request !== request) return;
+      item.progress = Math.min(0.99, event.loaded / Math.max(1, event.total));
+      const chip = $("attachment-tray").querySelector(`[data-pending-key="${item.key}"]`);
+      const bar = chip?.querySelector(".attachment-progress");
+      if (bar) bar.style.width = `${Math.round(item.progress * 100)}%`;
+      const detail = chip?.querySelector(".attachment-detail");
+      if (detail) detail.textContent = `Uploading… ${Math.round(item.progress * 100)}%`;
+    });
+    request.addEventListener("load", () => {
+      if (item.request !== request) return;
+      item.request = null;
+      let payload = {};
+      try { payload = JSON.parse(request.responseText || "{}"); } catch {}
+      if (request.status === 201 && payload.attachment?.id) {
+        Object.assign(item, { status: "ready", progress: 1, attachment: payload.attachment });
+        renderPending();
+        return;
+      }
+      if (request.status === 401) showBanner(Object.assign(new Error("Your FELTUS session has ended."), { status: 401 }));
+      // Validation refusals (type, size, content) won't change on retry; other failures may.
+      const retryable = request.status === 0 || request.status === 429 || request.status >= 500;
+      failPending(item, payload.error || `Upload failed (${request.status}).`, retryable);
+    });
+    request.addEventListener("error", () => { if (item.request === request) { item.request = null; failPending(item, "Upload failed. Check your connection.", true); } });
+    request.addEventListener("abort", () => { if (item.request === request) item.request = null; });
+    request.send(item.file);
+  }
+
+  function failPending(item, message, retryable) {
+    if (!state.pending.includes(item)) return;
+    Object.assign(item, { status: "error", error: message, retryable });
+    renderPending();
+  }
+
+  function forgetUpload(item) {
+    item.request?.abort();
+    item.request = null;
+    // An uploaded but unsent file is removed from the server (best effort).
+    if (item.status === "ready" && item.attachment?.id && item.threadId) {
+      fetch(`/api/chat/threads/${encodeURIComponent(item.threadId)}/attachments/${encodeURIComponent(item.attachment.id)}`, { method: "DELETE", credentials: "same-origin" }).catch(() => {});
+    }
+  }
+
+  function removePending(item) {
+    forgetUpload(item);
+    state.pending = state.pending.filter(entry => entry !== item);
+    renderPending();
+    $("prompt").focus();
+  }
+
+  function discardPending() {
+    if (!state.pending.length) return;
+    for (const item of state.pending) forgetUpload(item);
+    state.pending = [];
+    renderPending();
+  }
+
+  const draggingFiles = event => [...(event.dataTransfer?.types || [])].includes("Files");
+  function bindFileDrop() {
+    let depth = 0;
+    const overlay = $("drop-overlay");
+    document.addEventListener("dragenter", event => {
+      if (!draggingFiles(event)) return;
+      event.preventDefault();
+      depth += 1;
+      overlay.hidden = false;
+    });
+    document.addEventListener("dragover", event => {
+      if (!draggingFiles(event)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+    });
+    document.addEventListener("dragleave", event => {
+      if (!draggingFiles(event)) return;
+      depth = Math.max(0, depth - 1);
+      if (!depth) overlay.hidden = true;
+    });
+    document.addEventListener("drop", event => {
+      if (!draggingFiles(event)) return;
+      event.preventDefault();
+      depth = 0;
+      overlay.hidden = true;
+      addFiles(event.dataTransfer.files);
+    });
+  }
+
+  // ----- Voice -----------------------------------------------------------------------------
+  // Dictation uses the browser's SpeechRecognition; spoken replies use speechSynthesis.
+  // Either may be missing or refused: that is reported in the voice bar and never thrown.
+  const voice = (() => {
+    let mode = false;
+    let recognition = null;
+    let listening = false;
+    let speaking = false;
+    // Bumped on every new or cancelled utterance so a late onend from a cancelled one
+    // (browsers fire it on cancel) never resumes listening.
+    let speechToken = 0;
+    let statusTimer = null;
+
+    const Recognition = () => window.SpeechRecognition || window.webkitSpeechRecognition || null;
+    const synth = () => (typeof window.speechSynthesis?.speak === "function" && typeof window.SpeechSynthesisUtterance === "function" ? window.speechSynthesis : null);
+
+    function status(text, kind = "") {
+      clearTimeout(statusTimer);
+      const node = $("voice-status");
+      node.textContent = text;
+      node.className = `voice-status${kind ? ` ${kind}` : ""}`;
+      // Problems clear themselves; they never block typing or sending.
+      if (kind === "error") statusTimer = setTimeout(() => { if (node.classList.contains("error")) status(""); }, 8000);
+      renderBar();
+    }
+    function renderBar() {
+      $("stop-speaking").hidden = !speaking;
+      $("voice-bar").hidden = !speaking && !$("voice-status").textContent;
+    }
+    function renderMic() {
+      const mic = $("mic");
+      mic.classList.toggle("listening", listening);
+      mic.setAttribute("aria-pressed", String(listening));
+      const label = listening ? "Stop voice input" : "Start voice input";
+      mic.setAttribute("aria-label", label);
+      mic.title = label;
+      const toggle = $("voice-mode");
+      toggle.setAttribute("aria-pressed", String(mode));
+      toggle.title = mode ? "Turn off voice mode" : "Voice mode: speak your message and hear FELTUS reply";
+    }
+
+    function listen() {
+      stopSpeaking();
+      if (listening) return;
+      const Constructor = Recognition();
+      if (!Constructor) {
+        status(mode
+          ? "Voice input isn't supported in this browser, so type your messages. Replies will still be read aloud."
+          : "Voice input isn't supported in this browser. Try Chrome or Edge, or type your message.", "error");
+        return;
+      }
+      const prompt = $("prompt");
+      const base = prompt.value.replace(/\s+$/, "");
+      let heard = "";
+      let failed = false;
+      let cancelled = false;
+      let instance;
+      try {
+        instance = new Constructor();
+        instance.continuous = false;
+        instance.interimResults = true;
+        instance.lang = navigator.language || "en-US";
+      } catch {
+        status("Voice input couldn't start in this browser.", "error");
+        return;
+      }
+      instance.onresult = event => {
+        let finalText = "";
+        let interim = "";
+        for (let index = 0; index < event.results.length; index += 1) {
+          const result = event.results[index];
+          if (result.isFinal) finalText += result[0].transcript;
+          else interim += result[0].transcript;
+        }
+        heard = (finalText + interim).trim();
+        prompt.value = [base, heard].filter(Boolean).join(" ").slice(0, MAX_MESSAGE);
+        autosize();
+        updateSend();
+      };
+      instance.onerror = event => {
+        if (event?.error === "aborted") return;
+        failed = true;
+        const messages = {
+          "not-allowed": "Microphone access is blocked. Allow the microphone for this site to talk to FELTUS.",
+          "service-not-allowed": "Voice input isn't allowed in this browser. Type your message instead.",
+          "no-speech": "No speech was heard. Try again.",
+          "audio-capture": "No microphone was found.",
+          network: "Voice input needs a network connection. Try again."
+        };
+        status(messages[event?.error] || "Voice input stopped unexpectedly. Try again.", "error");
+      };
+      instance.onend = () => {
+        if (recognition !== instance) return;
+        recognition = null;
+        listening = false;
+        renderMic();
+        if (!failed) status("");
+        // Voice mode: a finished utterance is sent like a typed message.
+        if (mode && !failed && !cancelled && heard) submitPrompt();
+      };
+      instance.cancelUtterance = () => { cancelled = true; };
+      recognition = instance;
+      try {
+        instance.start();
+      } catch {
+        recognition = null;
+        status("Voice input couldn't start. Try again.", "error");
+        return;
+      }
+      listening = true;
+      renderMic();
+      status(mode ? "Listening… speak, and FELTUS will answer when you pause." : "Listening…", "listening");
+    }
+
+    // Stopping by hand keeps the words in the composer without sending them.
+    function stopListening({ abort = false } = {}) {
+      const instance = recognition;
+      if (!instance) return;
+      instance.cancelUtterance?.();
+      try { abort ? instance.abort() : instance.stop(); } catch {}
+      if (abort) {
+        recognition = null;
+        listening = false;
+        renderMic();
+        status("");
+      }
+    }
+
+    function speak(markdown) {
+      const engine = synth();
+      if (!engine) { status("Spoken replies aren't supported in this browser.", "error"); return; }
+      const text = speakableText(markdown);
+      if (!text) return;
+      stopListening({ abort: true });
+      stopSpeaking();
+      const token = (speechToken += 1);
+      const utterance = new window.SpeechSynthesisUtterance(text);
+      utterance.lang = navigator.language || "en-US";
+      const finish = ({ resume }) => {
+        if (token !== speechToken) return;
+        speaking = false;
+        status("");
+        // Hands-free: listen for the next question once the reply has been read.
+        if (resume && mode && !state.stream) listen();
+      };
+      utterance.onend = () => finish({ resume: true });
+      utterance.onerror = event => {
+        if (token !== speechToken) return;
+        if (event?.error && !["interrupted", "canceled"].includes(event.error)) {
+          speaking = false;
+          status("The reply couldn't be read aloud.", "error");
+          return;
+        }
+        finish({ resume: false });
+      };
+      speaking = true;
+      status("Speaking…", "speaking");
+      try {
+        engine.speak(utterance);
+      } catch {
+        speaking = false;
+        status("The reply couldn't be read aloud.", "error");
+      }
+    }
+
+    function stopSpeaking() {
+      speechToken += 1;
+      const wasSpeaking = speaking;
+      speaking = false;
+      try { synth()?.cancel(); } catch {}
+      if (wasSpeaking) status("");
+      renderBar();
+    }
+
+    function setMode(on) {
+      mode = Boolean(on);
+      renderMic();
+      if (mode) listen();
+      else { stopListening({ abort: true }); stopSpeaking(); status(""); }
+    }
+
+    return {
+      active: () => mode,
+      listening: () => listening,
+      speaking: () => speaking,
+      toggleMic: () => (listening ? stopListening() : listen()),
+      toggleMode: () => setMode(!mode),
+      speak,
+      stopSpeaking,
+      // Leaving a chat: silence the reply and stop listening, but keep voice mode on.
+      interrupt() { stopListening({ abort: true }); stopSpeaking(); },
+      render: renderMic
+    };
+  })();
 
   // ----- Wiring ----------------------------------------------------------------------------
   function bind() {
@@ -809,6 +1309,18 @@ if (typeof document !== "undefined") {
     $("prompt").addEventListener("keydown", event => {
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); submitPrompt(); }
     });
+    $("attach").addEventListener("click", () => $("file-input").click());
+    $("file-input").accept = ATTACHMENT_EXTENSIONS.join(",");
+    $("file-input").addEventListener("change", event => { addFiles(event.target.files); event.target.value = ""; });
+    // Pasting files (or a screenshot) attaches them; pasted text is left to the textarea.
+    $("prompt").addEventListener("paste", event => {
+      const files = event.clipboardData?.files;
+      if (files?.length) { event.preventDefault(); addFiles(files); }
+    });
+    bindFileDrop();
+    $("mic").addEventListener("click", () => voice.toggleMic());
+    $("voice-mode").addEventListener("click", () => voice.toggleMode());
+    $("stop-speaking").addEventListener("click", () => voice.stopSpeaking());
     $("stop").addEventListener("click", stopStream);
     $("continue-generating").addEventListener("click", () => continueReply());
     $("new-chat").addEventListener("click", () => { newChat(); if (narrow()) setSidebar(false, false); });
@@ -845,6 +1357,7 @@ if (typeof document !== "undefined") {
     document.addEventListener("keydown", event => {
       if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "o") { event.preventDefault(); newChat(); }
       if (event.key === "Escape" && state.stream && document.activeElement === $("prompt")) stopStream();
+      else if (event.key === "Escape" && voice.speaking()) voice.stopSpeaking();
     });
     window.addEventListener("resize", () => { $("sidebar-scrim").hidden = !(narrow() && $("chat-app").dataset.sidebar === "open"); });
   }
