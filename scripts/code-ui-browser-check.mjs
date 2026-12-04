@@ -10,6 +10,7 @@
 //   - workspace boot retries and cancellation of an agent execution after reconnect
 //   - cancellation of Preview startup and dependency installation
 //   - file conflict recovery, draft confirmations, and closing file tabs
+//   - remaining-change review, exact checkpoint selection, and the Builds handoff
 //
 // Agent requests are intercepted in the browser, so the check never calls the AI model
 // and never changes workspace files. It only runs against a loopback host.
@@ -416,6 +417,162 @@ async function checkEditorDraftSafety(page, frame) {
     await openFile(sourcePath);
     await closeTab(sourcePath).click();
     check(await tabs.locator(".file-tab").count() === 0 && await editor.isDisabled() && await editor.inputValue() === "", "Closing the last tab clears and disables the editor");
+  } finally {
+    for (const [pattern, handler] of Object.entries(routes)) await context.unroute(pattern, handler);
+  }
+}
+
+async function checkWorkflowCompletion(page, frame) {
+  const context = page.context();
+  const proposal = { id: UI_EXECUTION_ID, summary: "Update two files", operations: [
+    { id: "heading", type: "update", path: "index.html", content: "<h1>Welcome</h1>" },
+    { id: "notes", type: "update", path: "notes.txt", content: "Updated notes\n" }
+  ] };
+  const executionRequests = [];
+  const reviewed = [];
+  const applied = [];
+  const appliedRequests = [];
+  const staged = [];
+  const checkpoints = [];
+  const gitEvents = [];
+  const chosenPath = "src/new.js";
+  const unrelatedPath = "docs/notes -> old.md";
+  const blueprint = { id: "fixture-blueprint", version: 3, state_hash: "fixture-state" };
+  const commit = "e".repeat(40);
+  let gitIndex = [];
+  let stageMode = "different-paths";
+  let artifact = null;
+  const routes = {
+    "**/api/code/ai/studio-agent?**": route => route.fulfill({
+      headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+      body: sseBody([
+        ["thread.started", { execution_id: UI_EXECUTION_ID }],
+        ["turn.completed", { execution_id: UI_EXECUTION_ID, status: "awaiting_approval", result: {
+          execution_id: UI_EXECUTION_ID, status: "awaiting_approval", pending_approval: { change_set: proposal }
+        } }]
+      ])
+    }),
+    "**/api/code/change-set/review?**": route => {
+      const { change_set: changeSet } = route.request().postDataJSON();
+      reviewed.push(changeSet);
+      return route.fulfill({ json: { ok: true, result: {
+        ...changeSet,
+        operations: changeSet.operations.map(operation => ({ ...operation, before_content: `Source at review ${reviewed.length}` }))
+      } } });
+    },
+    "**/api/code/change-set/apply?**": route => {
+      const request = route.request().postDataJSON();
+      const { selected_ids: ids } = request;
+      appliedRequests.push(request);
+      applied.push(...ids);
+      return route.fulfill({ json: { ok: true, result: {
+        summary: "Applied the selection", undo_token: "fixture-partial-undo", applied: proposal.operations.filter(operation => ids.includes(operation.id))
+      } } });
+    },
+    "**/api/code/ai/execution?**": route => {
+      executionRequests.push(new URL(route.request().url()).searchParams.get("execution_id"));
+      return route.fulfill({ json: { ok: true, execution: {
+        execution_id: UI_EXECUTION_ID, status: "awaiting_approval",
+        applied: { ids: applied }, result: { pending_approval: { change_set: proposal } }
+      } } });
+    },
+    "**/api/code/git/status?**": route => {
+      gitEvents.push("status");
+      const rows = ["## main", ` M "${unrelatedPath}"`];
+      if (!gitIndex.includes(chosenPath) && !checkpoints.length) rows.push("?? src/");
+      for (const path of gitIndex) rows.push(`A  ${path}`);
+      return route.fulfill({ json: { ok: true, stdout: `${rows.join("\n")}\n` } });
+    },
+    "**/api/code/tree?**": route => {
+      if (new URL(route.request().url()).searchParams.get("path") !== "src") return route.continue();
+      return route.fulfill({ json: { ok: true, items: [{ name: "new.js", path: chosenPath, type: "file" }] } });
+    },
+    "**/api/code/file?**": route => route.fulfill({ json: { ok: true, content: "Updated notes\n" } }),
+    "**/api/code/checkpoints?**": route => route.fulfill({ json: { ok: true, checkpoints: [] } }),
+    "**/api/code/git/stage?**": route => {
+      gitEvents.push("stage");
+      const { paths } = route.request().postDataJSON();
+      staged.push(paths);
+      if (stageMode === "extra-in-index") gitIndex = [...paths, "unexpected.js"];
+      else if (stageMode === "matches") gitIndex = paths;
+      return route.fulfill({ json: { ok: true, paths: stageMode === "different-paths" ? ["unexpected.js"] : paths } });
+    },
+    "**/api/code/git/checkpoint?**": route => {
+      gitEvents.push("checkpoint");
+      checkpoints.push(route.request().postDataJSON());
+      gitIndex = [];
+      return route.fulfill({ json: { ok: true, commit } });
+    },
+    "**/api/code/preview/status?**": route => route.fulfill({ json: { ok: true, preview: { status: "stopped", available: true, errors: [] } } }),
+    "**/api/apps/*/state": route => route.fulfill({ json: { ok: true, latest_blueprint: blueprint } }),
+    "**/api/apps/*/environments": route => route.fulfill({ json: { ok: true, environments: [{ kind: "staging", available_artifact: artifact }] } }),
+    "**/api/code/release-readiness?**": route => route.fulfill({ json: { ok: true, readiness: { state: "READY", build_eligibility: { eligible: true } } } })
+  };
+  for (const [pattern, handler] of Object.entries(routes)) await context.route(pattern, handler);
+  try {
+    await frame.locator("#close-panel").click();
+    await frame.locator('.composer-modes button[data-ai-mode="Build"]').click();
+    await frame.locator("#prompt").fill("Update two files and review them separately.");
+    await frame.locator("#send-ai").click();
+    await frame.getByRole("checkbox", { name: "Select notes.txt" }).uncheck();
+    await respondToConfirmation(page, frame.locator("#apply-selected"), true);
+    await frame.locator("#status", { hasText: "1 reviewed change(s) applied" }).waitFor({ state: "visible" });
+    const reviewRemaining = frame.getByRole("button", { name: "Review remaining changes" });
+    check(await reviewRemaining.isVisible() && applied.join() === "heading", "Partial apply keeps a Review remaining changes action in Review");
+    await reviewRemaining.click();
+    await frame.locator("#change-files", { hasText: "notes.txt" }).waitFor({ state: "visible" });
+    check(executionRequests.join() === UI_EXECUTION_ID && reviewed.length === 2 && reviewed.at(-1).execution_id === UI_EXECUTION_ID && reviewed.at(-1).operations.map(operation => operation.id).join() === "notes", "Review remaining changes reads the execution and re-reviews only unapplied operations");
+    check(await frame.locator("#change-files .change-card").count() === 1 && await frame.getByRole("checkbox", { name: "Select notes.txt" }).isChecked(), "Refreshed review displays only the remaining file");
+    await respondToConfirmation(page, frame.locator("#apply-all"), true);
+    await frame.locator("#status", { hasText: "1 reviewed change(s) applied" }).waitFor({ state: "visible" });
+    const lastApply = appliedRequests.at(-1);
+    check(appliedRequests.length === 2 && lastApply.selected_ids.join() === "notes" && lastApply.change_set.operations.length === 2 && !(await reviewRemaining.isVisible()), "Applying the remainder sends only its ID and retains the original scope for subset validation");
+    await frame.locator('#panel-tabs [data-workspace-tab="changes"]').click();
+
+    await frame.locator("#create-checkpoint").click();
+    const review = frame.locator("#checkpoint-review");
+    const included = review.getByRole("checkbox", { name: chosenPath, exact: true });
+    const excluded = review.getByRole("checkbox", { name: unrelatedPath, exact: true });
+    const create = review.getByRole("button", { name: "Stage and create checkpoint" });
+    await review.waitFor({ state: "visible" });
+    check(await included.isChecked() && await excluded.isChecked(), "Manual checkpoint lists exact file paths checked by default, including files under a new directory");
+    await included.uncheck();
+    await excluded.uncheck();
+    check(await create.isDisabled() && await review.getByText("Select at least one file.", { exact: true }).isVisible(), "Checkpoint confirmation is disabled with zero selected paths");
+    await included.check();
+
+    const confirmations = [];
+    const answerCheckpoint = async dialog => {
+      if (dialog.type() === "prompt") await dialog.accept("UI fixture checkpoint");
+      else { confirmations.push(dialog.message()); await dialog.accept(); }
+    };
+    page.on("dialog", answerCheckpoint);
+    try {
+      await create.click();
+      await review.getByText(/Git staged different paths/).waitFor({ state: "visible" });
+      check(staged.length === 1 && checkpoints.length === 0, "A stage response that differs from the selection blocks checkpoint creation");
+      stageMode = "extra-in-index";
+      await create.click();
+      await review.getByText(/The Git staged files do not match your selection/).waitFor({ state: "visible" });
+      check(staged.length === 2 && checkpoints.length === 0, "An unexpected file in the full staged index blocks checkpoint creation");
+      gitIndex = [];
+      stageMode = "matches";
+      await create.click();
+      await frame.locator("#status", { hasText: `Checkpoint ${commit} created.` }).waitFor({ state: "visible" });
+    } finally {
+      page.off("dialog", answerCheckpoint);
+    }
+    check(staged.length === 3 && staged.every(paths => paths.join() === chosenPath) && confirmations.every(message => message.includes(chosenPath) && !message.includes(unrelatedPath)), "Manual checkpoint confirms and stages only the selected file");
+    check(checkpoints.length === 1 && checkpoints[0].confirm === true && gitEvents.slice(gitEvents.lastIndexOf("stage") + 1, gitEvents.indexOf("checkpoint")).includes("status"), "Checkpoint creation follows stage and full-index verification");
+
+    await frame.locator('#panel-tabs [data-workspace-tab="launch"]').click();
+    const builds = frame.getByRole("link", { name: "Open Builds" });
+    const appId = new URL(frame.url()).searchParams.get("app_id");
+    check(await builds.isVisible() && await builds.getAttribute("href") === `/apps/${encodeURIComponent(appId)}/builds` && await frame.locator("#send-testing").isDisabled(), "Launch offers the app-scoped Builds link while a verified artifact is missing");
+    artifact = { id: "fixture-artifact", blueprint_id: blueprint.id };
+    await frame.locator("#refresh-version").click();
+    await builds.waitFor({ state: "hidden" });
+    check(!(await builds.isVisible()), "Launch hides Open Builds once a matching verified artifact is available");
   } finally {
     for (const [pattern, handler] of Object.entries(routes)) await context.unroute(pattern, handler);
   }
@@ -862,6 +1019,7 @@ async function run() {
         await checkNoOverflow(frame, "workspace iframe after messages");
         if (viewport.name === VIEWPORTS[0].name) {
           await checkEditorDraftSafety(page, frame);
+          await checkWorkflowCompletion(page, frame);
           await checkPreviewCancellation(page, frame);
           await checkPreviewFramesStayLoaded(page, frame);
         }
@@ -884,7 +1042,7 @@ async function run() {
     console.error(`\nFAIL FELTUS CODE browser UI check: ${failures.length} assertion(s) failed.`);
     process.exit(1);
   }
-  console.log("\nPASS FELTUS CODE browser UI check: navigation, layout, contrast, stream-failure handling, workspace retry, cancellation, and editor draft safety");
+  console.log("\nPASS FELTUS CODE browser UI check: navigation, layout, contrast, stream-failure handling, workspace retry, cancellation, editor draft safety, and review, checkpoint, and Builds workflows");
 }
 
 await run();

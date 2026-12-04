@@ -11,6 +11,7 @@ if (projectId) {
   $("connections-link").href = `${appPath}/relationships`;
   $("my-app-link").href = appPath;
   $("code-source-link").href = `${appPath}/source`;
+  $("open-builds").href = `${appPath}/builds`;
 }
 let previewHeartbeatTimer = null;
 let previewHeartbeatBusy = false;
@@ -33,6 +34,8 @@ const state = {
   applicationCreated: false,
   appliedSummary: "",
   changeSet: null,
+  changeSetApplyOperations: null,
+  remainingChangeSet: null,
   selectedChangeIds: new Set(),
   contextReferences: [],
   approvalMode: "auto_edit",
@@ -53,6 +56,7 @@ const state = {
   dependencyInstallRequest: null,
   undo: null,
   approvedCheckpoints: [],
+  checkpointBusy: false,
   lastAppliedPaths: [],
   gitStatus: "",
   version: null,
@@ -382,7 +386,7 @@ function applyPermissions() {
   $("chat-start-preview").disabled = previewStartDisabled();
   $("apply-all").disabled = !can.canApplyAIChanges;
   $("apply-selected").disabled = !can.canApplyAIChanges;
-  $("create-checkpoint").disabled = !can.canEditCode;
+  updateCheckpointControls();
   $("design-initialize").disabled = !can.canEditCode || state.designBusy;
   $("design-reconcile").disabled = !can.canEditCode || state.designBusy;
   $("design-undo").disabled = !can.canApplyAIChanges || state.designBusy;
@@ -391,7 +395,10 @@ function applyPermissions() {
   $("design-select-recipe").disabled = !can.canEditCode || state.designBusy;
   $("design-save-guardrails").disabled = !can.canEditCode || state.designBusy;
   $("prepare-version").disabled = !can.canPrepareVersion || state.versionBusy;
-  $("send-testing").disabled = !can.canDeployTesting || state.deploymentBusy || !availableTestingArtifact();
+  const testingArtifact = availableTestingArtifact();
+  $("send-testing").disabled = !can.canDeployTesting || state.deploymentBusy || !testingArtifact;
+  $("open-builds").hidden = !projectId || Boolean(testingArtifact) ||
+    !Boolean(state.version?.latest_blueprint?.id || state.releaseReadiness?.build_eligibility?.eligible);
   $("apply-schema").disabled = !can.canManageSchema || state.schemaBusy;
   $("run-release-checks").disabled = !can.canRunAgent || state.productionizationBusy;
   $("propose-normalization").disabled = !can.canRunAgent || state.aiRequest !== null || state.productionizationPlanning || state.productionizationBusy;
@@ -897,13 +904,17 @@ function changePath(operation) {
   return operation.type === "rename" ? `${operation.from} → ${operation.to}` : operation.path;
 }
 
-function renderChangeSet(changeSet, { readOnly = false } = {}) {
+function renderChangeSet(changeSet, { readOnly = false, remaining = null, applyOperations = null } = {}) {
   state.changeSet = readOnly ? null : changeSet;
+  state.changeSetApplyOperations = applyOperations;
+  state.remainingChangeSet = remaining;
   state.selectedChangeIds = new Set(readOnly ? [] : (changeSet?.operations || []).map(operation => operation.id));
   const count = changeSet?.operations?.length || 0;
-  $("change-count").hidden = !count;
-  $("change-count").textContent = count;
-  $("changes-empty").hidden = Boolean(count);
+  const pendingCount = remaining?.operations.length || count;
+  $("change-count").hidden = !pendingCount;
+  $("change-count").textContent = pendingCount;
+  $("changes-empty").hidden = Boolean(pendingCount);
+  $("remaining-changes").hidden = !remaining;
   $("changes-review").hidden = !count;
   $("change-files").replaceChildren();
   $("changes-review").querySelector(".sticky-actions").hidden = readOnly;
@@ -2067,6 +2078,62 @@ async function cancelActiveExecution() {
   }
 }
 
+function pendingExecutionChanges(execution) {
+  const pending = execution?.result?.pending_approval?.change_set;
+  if (execution?.status !== "awaiting_approval" || !pending?.operations?.length) return null;
+  const appliedIds = new Set(execution.applied?.ids || []);
+  const operations = pending.operations.filter(operation => !appliedIds.has(operation.id));
+  return operations.length ? { ...pending, operations, execution_id: execution.execution_id } : null;
+}
+
+async function reviewCurrentChanges(changeSet) {
+  const reviewed = await api(projectQuery("/api/code/change-set/review"), {
+    method: "POST",
+    body: JSON.stringify({ app_id: projectId, change_set: changeSet })
+  });
+  return { ...reviewed.result, execution_id: changeSet.execution_id || null };
+}
+
+function renderReviewedExecutionChanges(reviewed, execution) {
+  // Keep the execution's original operation count in the Apply request so the server
+  // still validates a partial approval, even when only the remaining files are shown.
+  const original = execution?.result?.pending_approval?.change_set?.operations;
+  const refreshed = new Map(reviewed.operations.map(operation => [operation.id, operation]));
+  const applyOperations = original?.map(operation => refreshed.get(operation.id) || operation) || null;
+  renderChangeSet(reviewed, { applyOperations });
+}
+
+async function reviewRemainingChanges() {
+  const pending = state.remainingChangeSet;
+  const button = $("review-remaining-changes");
+  if (!pending || button.disabled) return;
+  button.disabled = true;
+  try {
+    let remaining = pending;
+    let execution = null;
+    if (pending.execution_id) {
+      ({ execution } = await api(projectQuery(`/api/code/ai/execution?execution_id=${encodeURIComponent(pending.execution_id)}`)));
+      remaining = pendingExecutionChanges(execution);
+      if (remaining) {
+        const remainingIds = new Set(pending.operations.map(operation => operation.id));
+        remaining.operations = remaining.operations.filter(operation => remainingIds.has(operation.id));
+      }
+    }
+    if (state.remainingChangeSet !== pending) return;
+    if (!remaining?.operations.length) {
+      renderChangeSet(null);
+      setStatus("There are no remaining changes awaiting approval.");
+      return;
+    }
+    const reviewed = await reviewCurrentChanges(remaining);
+    if (state.remainingChangeSet !== pending) return;
+    renderReviewedExecutionChanges(reviewed, execution);
+    setStatus(`${remaining.operations.length} remaining change(s) ready for review.`);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 // After a refresh or reconnect, show the authoritative state of the latest execution.
 async function reconcileExecutions() {
   if (state.aiRequest) return;
@@ -2133,14 +2200,10 @@ async function reconcileExecutions() {
     setStatus(`${executionStatusLabel(latest.status)}: ${latest.result?.blocker || latest.error?.message || "saved work can be resumed."}`, true);
     return;
   }
-  const pending = latest.result?.pending_approval?.change_set;
-  if (latest.status === "awaiting_approval" && pending?.operations?.length) {
-    const appliedIds = new Set(latest.applied?.ids || []);
-    const remaining = { ...pending, operations: pending.operations.filter(operation => !appliedIds.has(operation.id)) };
-    if (!remaining.operations.length) return;
+  const remaining = pendingExecutionChanges(latest);
+  if (remaining) {
     try {
-      const reviewed = await api(projectQuery("/api/code/change-set/review"), { method: "POST", body: JSON.stringify({ app_id: projectId, change_set: remaining }) });
-      renderChangeSet({ ...reviewed.result, execution_id: latest.execution_id });
+      renderReviewedExecutionChanges(await reviewCurrentChanges(remaining), latest);
       setStatus(`${remaining.operations.length} change(s) from the last agent execution are waiting for your approval.`);
     } catch (error) {
       setStatus(`Pending agent changes could not be reloaded: ${errorMessage(error)}`, true);
@@ -2163,7 +2226,8 @@ async function handleAI() {
 }
 
 async function applyChanges(selectedOnly) {
-  if (!state.changeSet) return;
+  const changeSet = state.changeSet;
+  if (!changeSet) return;
   if (state.lastAppliedProductionizationRunId && !state.changeSet.productionization) {
     throw new Error("Checkpoint or undo the validated productionization before applying another change set.");
   }
@@ -2201,7 +2265,7 @@ async function applyChanges(selectedOnly) {
     method: "POST",
     body: JSON.stringify({
       app_id: projectId,
-      change_set: state.changeSet,
+      change_set: state.changeSetApplyOperations ? { ...changeSet, operations: state.changeSetApplyOperations } : changeSet,
       selected_ids: selectedIds,
       confirm_destructive: destructive,
       ...(productionization && mediumPaths.length ? { confirm_review_required: true, reviewed_medium_paths: mediumPaths } : {}),
@@ -2216,24 +2280,26 @@ async function applyChanges(selectedOnly) {
   }
   state.undo = { token: result.result.undo_token, summary: result.result.summary };
   state.applicationCreated = true;
-  state.appliedSummary = result.result.summary || state.changeSet.summary || "";
+  state.appliedSummary = result.result.summary || changeSet.summary || "";
   state.lastAppliedPaths = result.result.applied.flatMap(operation => operation.type === "rename" ? [operation.from, operation.to] : [operation.path]);
   $("undo-section").hidden = false;
   $("undo-description").textContent = result.result.summary;
   discardFileBuffers(state.lastAppliedPaths, drafts);
-  state.changeSet = null;
-  renderChangeSet(null);
+  const appliedIds = new Set(selectedIds);
+  const operations = changeSet.operations.filter(operation => !appliedIds.has(operation.id));
+  const remaining = operations.length ? { ...changeSet, operations } : null;
+  if (state.changeSet === changeSet) renderChangeSet(null, { remaining });
   renderTabs();
   renderEditor();
   const taskCatalogPromise = api(projectQuery("/api/code/tasks"));
   await Promise.all([loadTree(), refreshGitStatus(), loadCheckpoints(), refreshStudioActivity(), loadProductionization(), loadReleaseReadiness(), loadPreviewStatus()]);
   renderTasks(await taskCatalogPromise);
   const firstAppliedPath = state.lastAppliedPaths.find(path => !selectedOperations.some(operation => operation.type === "delete" && operation.path === path));
-  if (firstAppliedPath) await openFile(firstAppliedPath).catch(() => {});
+  if (!remaining && firstAppliedPath) await openFile(firstAppliedPath).catch(() => {});
   if (state.preview.status === "running") await restartPreview();
   renderApplicationResult();
   setStatus(`${result.result.applied.length} reviewed change(s) applied. Undo remains available until those files change again.${result.warnings?.length ? ` Note: ${result.warnings.join(" ")}` : ""}`);
-  switchPane("chat");
+  switchPane(remaining && state.remainingChangeSet === remaining ? "changes" : "chat");
   appendMessage("assistant", "FELTUS", `${result.result.summary} was applied by you.`);
   for (const issue of await syncLocalFolderAfterChange()) setStatus(issue, true);
   if (productionizationRunId) {
@@ -3085,17 +3151,110 @@ async function restoreCheckpoint(commit) {
   setStatus(`Restored ${result.paths?.length || 0} file(s) from checkpoint ${commit}.`);
 }
 
-function changedPathsFromStatus() {
-  if (state.lastAppliedPaths.length) return [...new Set(state.lastAppliedPaths)];
-  return state.gitStatus.split(/\r?\n/).slice(1).map(line => line.slice(3).trim()).filter(Boolean).flatMap(value => value.includes(" -> ") ? value.split(" -> ") : [value]);
+function decodeGitStatusPath(path) {
+  if (!path.startsWith('"')) return path;
+  const escapes = { a: "\u0007", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r" };
+  return path.slice(1, -1).replace(/(?:\\[0-7]{3})+|\\./g, escaped => {
+    if (escaped.length === 2) return escapes[escaped[1]] ?? escaped[1];
+    const bytes = [...escaped.matchAll(/\\([0-7]{3})/g)].map(match => Number.parseInt(match[1], 8));
+    return new TextDecoder().decode(Uint8Array.from(bytes));
+  });
 }
 
-async function createCheckpoint({ messageOverride = null } = {}) {
-  const paths = changedPathsFromStatus();
-  if (!paths.length) throw new Error("There are no project changes to checkpoint.");
-  const message = messageOverride || window.prompt("Checkpoint name:", state.changeSet?.summary || "Build Studio checkpoint");
-  if (!message || !window.confirm(`Stage ${paths.length} changed file(s) and create this checkpoint?`)) return false;
+function gitStatusEntries(stdout) {
+  return (stdout || "").split(/\r?\n/).filter(line => line.length > 3 && !line.startsWith("## ")).map(line => {
+    const status = line.slice(0, 2);
+    const value = line.slice(3);
+    if (/[RC]/.test(status)) {
+      const paths = /^("(?:[^"\\]|\\.)*"|.*?) -> (.+)$/.exec(value);
+      if (!paths) throw new Error("FELTUS could not read the renamed or copied Git path.");
+      const renameSource = status.includes("R") ? decodeGitStatusPath(paths[1]) : null;
+      const destination = decodeGitStatusPath(paths[2]);
+      // An already-staged rename's source is gone from the index, so Git cannot add it again.
+      const candidates = renameSource && status[0] !== "R" ? [renameSource, destination] : [destination];
+      return { status, paths: candidates, renameSource };
+    }
+    return { status, paths: [decodeGitStatusPath(value)] };
+  });
+}
+
+function stagedCheckpointPaths(stdout, selectedPaths) {
+  return gitStatusEntries(stdout).filter(entry => ![" ", "?", "!"].includes(entry.status[0])).flatMap(entry => {
+    // Git may collapse a selected deletion and addition into one staged rename.
+    if (entry.status[0] === "R" && selectedPaths.includes(entry.renameSource)) return [...entry.paths, entry.renameSource];
+    return entry.paths;
+  });
+}
+
+function sameCheckpointPaths(expected, actual) {
+  if (!Array.isArray(actual)) return false;
+  const paths = new Set(actual);
+  return paths.size === expected.length && expected.every(path => paths.has(path));
+}
+
+function updateCheckpointControls() {
+  const inputs = $$("input[type=checkbox]", $("checkpoint-paths"));
+  const selected = inputs.filter(input => input.checked).map(input => input.value);
+  const disabled = state.checkpointBusy || !state.capabilities.canEditCode;
+  $("create-checkpoint").disabled = disabled;
+  $("confirm-checkpoint").disabled = disabled || !selected.length || selected.length > 100;
+  $("cancel-checkpoint").disabled = state.checkpointBusy;
+  for (const input of inputs) input.disabled = disabled;
+  $("checkpoint-selection-status").textContent = !selected.length ? "Select at least one file." :
+    selected.length > 100 ? "Select at most 100 files." : `${selected.length} file(s) selected.`;
+  return selected;
+}
+
+async function openCheckpointReview() {
+  if (!state.capabilities.canEditCode || state.checkpointBusy) return;
+  const form = $("checkpoint-review");
+  form.hidden = true;
+  state.checkpointBusy = true;
+  updateCheckpointControls();
+  try {
+    const status = await api(projectQuery("/api/code/git/status"));
+    const pending = gitStatusEntries(status.stdout).flatMap(entry => entry.paths);
+    const files = new Set();
+    // The short status may group new files under a directory. Review individual paths.
+    for (let index = 0; index < pending.length; index += 1) {
+      const path = pending[index];
+      if (path.endsWith("/")) {
+        const { items } = await api(projectQuery(`/api/code/tree?path=${encodeURIComponent(path.slice(0, -1))}`));
+        for (const item of items || []) pending.push(item.type === "directory" ? `${item.path}/` : item.path);
+      } else {
+        files.add(path);
+      }
+    }
+    if (!files.size) throw new Error("There are no project changes to checkpoint.");
+    const list = $("checkpoint-paths");
+    list.replaceChildren();
+    for (const path of [...files].sort()) {
+      const label = document.createElement("label");
+      label.className = "action-row";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = true;
+      checkbox.value = path;
+      checkbox.onchange = updateCheckpointControls;
+      label.append(checkbox, path);
+      list.append(label);
+    }
+    if (!state.lastAppliedProductionizationRunId) form.hidden = false;
+  } finally {
+    state.checkpointBusy = false;
+    updateCheckpointControls();
+  }
+  if (!form.hidden) $("checkpoint-paths").querySelector("input")?.focus();
+}
+
+async function createCheckpoint({ paths: selectedPaths = null, messageOverride = null } = {}) {
+  if (!state.capabilities.canEditCode || state.checkpointBusy) return false;
   const productionizationRunId = state.lastAppliedProductionizationRunId;
+  if (productionizationRunId && selectedPaths) throw new Error("Reopen Create checkpoint to checkpoint the exact validated productionization paths.");
+  const paths = [...new Set(productionizationRunId ? state.lastAppliedPaths : selectedPaths || [])].sort();
+  if (!paths.length || paths.length > 100) throw new Error("Select between 1 and 100 files for the checkpoint.");
+  const message = messageOverride || window.prompt("Checkpoint name:", state.changeSet?.summary || "Build Studio checkpoint");
+  if (!message || !window.confirm(`Stage these files and create this checkpoint?\n\n${paths.join("\n")}`)) return false;
   const latestRun = state.productionization?.latest_run || null;
   const productionizationFields = productionizationRunId ? {
     productionization_run_id: productionizationRunId,
@@ -3103,18 +3262,36 @@ async function createCheckpoint({ messageOverride = null } = {}) {
     source_snapshot_sha256: latestRun?.after_source_snapshot_sha256 || null,
     change_set_sha256: latestRun?.change_set_sha256 || null
   } : {};
-  await api(projectQuery("/api/code/git/stage"), { method: "POST", body: JSON.stringify({ app_id: projectId, paths, ...productionizationFields }) });
-  const result = await api(projectQuery("/api/code/git/checkpoint"), { method: "POST", body: JSON.stringify({
-    app_id: projectId,
-    message,
-    confirm: true,
-    ...productionizationFields
-  }) });
-  state.lastAppliedPaths = [];
-  state.lastAppliedProductionizationRunId = null;
-  await Promise.all([refreshGitStatus(), loadCheckpoints(), loadVersion(), refreshStudioActivity(), loadProductionization(), loadReleaseReadiness()]);
-  setStatus(`Checkpoint ${result.commit} created.`);
-  return true;
+  state.checkpointBusy = true;
+  updateCheckpointControls();
+  try {
+    if (!productionizationRunId) {
+      const { stdout } = await api(projectQuery("/api/code/git/status"));
+      const excluded = stagedCheckpointPaths(stdout, paths).filter(path => !paths.includes(path));
+      if (excluded.length) throw new Error(`Other files are already staged. Review these paths before creating a checkpoint: ${excluded.join(", ")}`);
+    }
+    const staged = await api(projectQuery("/api/code/git/stage"), { method: "POST", body: JSON.stringify({ app_id: projectId, paths, ...productionizationFields }) });
+    if (!sameCheckpointPaths(paths, staged.paths)) throw new Error("Git staged different paths than those selected. Review the Git state before trying again.");
+    if (!productionizationRunId) {
+      const { stdout } = await api(projectQuery("/api/code/git/status"));
+      if (!sameCheckpointPaths(paths, stagedCheckpointPaths(stdout, paths))) throw new Error("The Git staged files do not match your selection. Review the Git state before trying again.");
+    }
+    const result = await api(projectQuery("/api/code/git/checkpoint"), { method: "POST", body: JSON.stringify({
+      app_id: projectId,
+      message,
+      confirm: true,
+      ...productionizationFields
+    }) });
+    $("checkpoint-review").hidden = true;
+    state.lastAppliedPaths = [];
+    state.lastAppliedProductionizationRunId = null;
+    await Promise.all([refreshGitStatus(), loadCheckpoints(), loadVersion(), refreshStudioActivity(), loadProductionization(), loadReleaseReadiness()]);
+    setStatus(`Checkpoint ${result.commit} created.`);
+    return true;
+  } finally {
+    state.checkpointBusy = false;
+    updateCheckpointControls();
+  }
 }
 
 function availableTestingArtifact() {
@@ -3307,6 +3484,7 @@ function renderReleaseReadiness(value) {
     executive.textContent = "Evaluate this source to see whether it is ready to release.";
     categories.textContent = "Category summary appears after evaluation.";
     detail.textContent = "Technical evidence stays here until you need it.";
+    applyPermissions();
     return;
   }
   const headline = document.createElement("p");
@@ -3912,6 +4090,7 @@ function bindEvents() {
   $("dismiss-plan").onclick = () => renderPlan(null);
   $("apply-all").onclick = () => applyChanges(false).catch(showError);
   $("apply-selected").onclick = () => applyChanges(true).catch(showError);
+  $("review-remaining-changes").onclick = () => reviewRemainingChanges().catch(showError);
   $("reject-changes").onclick = () => rejectChanges().catch(showError);
   $("undo-changes").onclick = () => undoChanges().catch(showError);
   $("run-task").onclick = () => runTask($("agent-task").value).catch(showError);
@@ -3920,7 +4099,20 @@ function bindEvents() {
   $("working-diff").onclick = () => compareDiff(false).catch(showError);
   $("staged-diff").onclick = () => compareDiff(true).catch(showError);
   $("git-log").onclick = () => { switchPane("changes"); loadCheckpoints().catch(showError); };
-  $("create-checkpoint").onclick = () => createCheckpoint().catch(showError);
+  $("create-checkpoint").onclick = () => (state.lastAppliedProductionizationRunId ? createCheckpoint() : openCheckpointReview()).catch(showError);
+  $("cancel-checkpoint").onclick = () => {
+    $("checkpoint-review").hidden = true;
+    $("create-checkpoint").focus();
+  };
+  $("checkpoint-review").onsubmit = event => {
+    event.preventDefault();
+    const paths = updateCheckpointControls();
+    if ($("confirm-checkpoint").disabled) return;
+    createCheckpoint({ paths }).catch(error => {
+      $("checkpoint-selection-status").textContent = error.message;
+      showError(error);
+    });
+  };
   $("start-preview").onclick = () => startPreview().catch(showError);
   $("install-dependencies").onclick = () => installDependencies().catch(showError);
   $("cancel-dependency-install").onclick = () => state.dependencyInstallRequest?.abort();

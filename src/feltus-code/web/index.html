@@ -210,7 +210,7 @@
 
           <section id="pane-launch" class="workspace-pane launch-pane" data-pane="launch" hidden>
           <div class="pane-heading"><div><p class="eyebrow">Advanced · Release tools</p><h1>Version and validation tools</h1><p>Existing checks and testing controls for this application.</p></div></div>
-            <section class="version-card"><div class="mini-heading"><strong>Version readiness</strong><button id="refresh-version" type="button">Refresh</button></div><div id="version-state"><p>Loading current version…</p></div><button id="prepare-version" type="button">Prepare version</button><button id="send-testing" class="primary" type="button" disabled>Send to testing</button><p class="assistant-note">Testing uses the existing FELTUS flow. Production is not available here.</p>
+            <section class="version-card"><div class="mini-heading"><strong>Version readiness</strong><button id="refresh-version" type="button">Refresh</button></div><div id="version-state"><p>Loading current version…</p></div><div class="action-row"><button id="prepare-version" type="button">Prepare version</button><button id="send-testing" class="primary" type="button" disabled>Send to testing</button><a id="open-builds" target="_top" hidden>Open Builds</a></div><p class="assistant-note">Testing uses the existing FELTUS flow. Production is not available here.</p>
               <section class="productionization-card" aria-labelledby="productionization-heading">
                 <div class="mini-heading"><strong id="productionization-heading">App quality</strong></div>
                 <div id="productionization-state" role="status" aria-live="polite"><p>Checking your app…</p></div>
@@ -316,11 +316,20 @@
           <section id="pane-changes" class="workspace-pane" data-pane="changes" hidden>
             <div class="pane-heading"><div><p class="eyebrow">Review</p><h1>Changes</h1><p>Nothing is applied until you review and approve it.</p></div><div class="action-row"><button id="working-diff" type="button">Working diff</button><button id="staged-diff" type="button">Staged diff</button></div></div>
             <div id="changes-empty" class="empty-card"><span class="empty-icon">⑂</span><strong>No proposed changes</strong><p>Ask FELTUS to edit or build something. The full change set will appear here.</p></div>
+            <div id="remaining-changes" class="empty-card" hidden><strong>There are changes left to review</strong><button id="review-remaining-changes" class="primary" type="button">Review remaining changes</button></div>
             <div id="changes-review" hidden>
               <div id="changes-summary" class="changes-summary"></div><div id="change-files" class="change-files"></div>
               <div class="sticky-actions"><button id="apply-all" class="primary" type="button">Apply all</button><button id="apply-selected" type="button">Apply selected</button><button id="reject-changes" class="danger" type="button">Reject</button></div>
             </div>
-            <section class="checkpoint-section"><div class="mini-heading"><div><strong>Checkpoints</strong><small>Safe Git snapshots for this project</small></div><button id="create-checkpoint" type="button">Create checkpoint</button></div><div id="checkpoint-list" class="checkpoint-list"><p>No checkpoints yet.</p></div></section>
+            <section class="checkpoint-section">
+              <div class="mini-heading"><div><strong>Checkpoints</strong><small>Safe Git snapshots for this project</small></div><button id="create-checkpoint" type="button">Create checkpoint</button></div>
+              <form id="checkpoint-review" hidden>
+                <div id="checkpoint-paths" class="checkpoint-list" role="group" aria-label="Checkpoint files"></div>
+                <p id="checkpoint-selection-status" class="assistant-note" role="status"></p>
+                <div class="action-row"><button id="confirm-checkpoint" class="primary" type="submit" disabled>Stage and create checkpoint</button><button id="cancel-checkpoint" type="button">Cancel</button></div>
+              </form>
+              <div id="checkpoint-list" class="checkpoint-list"><p>No checkpoints yet.</p></div>
+            </section>
             <section class="checkpoint-section"><div class="mini-heading"><div><strong>Recent activity</strong><small>Who changed this project and when</small></div></div><div id="studio-activity" class="checkpoint-list"><p>Loading recent activity…</p></div></section>
             <section id="undo-section" class="undo-section" hidden><strong>Last applied change set</strong><p id="undo-description"></p><button id="undo-changes" type="button">Undo applied changes</button></section>
           </section>
